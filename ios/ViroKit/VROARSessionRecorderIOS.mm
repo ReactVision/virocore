@@ -21,6 +21,7 @@
 
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <CoreImage/CoreImage.h>
 #include <cstring>
 #include <memory>
 
@@ -39,6 +40,41 @@ static const double kDepthMinIntervalSeconds = 0.1;
 
 // Depth frames waiting to be written before new ones are dropped.
 static const int kMaxPendingDepthFrames = 12;
+
+// Video bitrate when VROARRecordingConfig::bitrate is 0.
+static const int kDefaultVideoBitrate = 11000000;
+
+// High-resolution stills waiting to be encoded before new ones are dropped (each
+// holds a 12 MP pixel buffer).
+static const int kMaxPendingStills = 3;
+
+static bool hevcEncoderAvailable() {
+    return [[AVOutputSettingsAssistant availableOutputSettingsPresets]
+               containsObject:AVOutputSettingsPresetHEVC1920x1080];
+}
+
+// ARKit's tracking state and reason as session.jsonl spells them.
+static std::string trackingFields(ARCamera *camera) {
+    const char *state = "normal";
+    const char *reason = nullptr;
+    switch (camera.trackingState) {
+        case ARTrackingStateNotAvailable: state = "not_available"; break;
+        case ARTrackingStateLimited: state = "limited"; break;
+        case ARTrackingStateNormal: state = "normal"; break;
+    }
+    if (camera.trackingState == ARTrackingStateLimited) {
+        switch (camera.trackingStateReason) {
+            case ARTrackingStateReasonInitializing: reason = "initializing"; break;
+            case ARTrackingStateReasonExcessiveMotion: reason = "excessive_motion"; break;
+            case ARTrackingStateReasonInsufficientFeatures: reason = "insufficient_features"; break;
+            case ARTrackingStateReasonRelocalizing: reason = "relocalizing"; break;
+            default: break;
+        }
+    }
+    std::string out = std::string(",\"tracking\":\"") + state + "\",\"tracking_reason\":";
+    out += reason ? std::string("\"") + reason + "\"" : std::string("null");
+    return out;
+}
 
 // Writes tightly packed grayscale pixels as a PNG. bitsPerComponent is 8 or 16;
 // 16-bit samples are host-endian (little) and ImageIO stores them big-endian.
@@ -92,6 +128,15 @@ VROARSessionRecorderIOS::VROARSessionRecorderIOS() :
     _depthPending(0),
     _depthWritten(0),
     _depthBytes(0),
+    _maxExposureSeconds(0),
+    _torch(false),
+    _hevc(false),
+    _bitrate(kDefaultVideoBitrate),
+    _stillsRequested(false),
+    _stillQueue(nil),
+    _stillPending(0),
+    _stillCount(0),
+    _stillWritten(0),
     _motionManager(nil),
     _imuQueue(nil),
     _wroteHeader(false) {
@@ -140,6 +185,41 @@ bool VROARSessionRecorderIOS::start(const VROARRecordingConfig &config,
     _depthPending = 0;
     _depthWritten = 0;
     _depthBytes = 0;
+
+    _maxExposureSeconds = config.maxExposureSeconds > 0 ? config.maxExposureSeconds : 0;
+    _torch = config.torch;
+    _bitrate = config.bitrate > 0 ? config.bitrate : kDefaultVideoBitrate;
+    _hevc = config.hevc && hevcEncoderAvailable();
+    if (config.hevc && !_hevc) {
+        pinfo("VROARSessionRecorderIOS: no HEVC encoder on this device, recording H.264");
+    }
+
+    _stillsRequested = false;
+    _stillPending = 0;
+    _stillCount = 0;
+    _stillWritten = 0;
+    if (config.stills) {
+        if (@available(iOS 16.0, *)) {
+            NSError *stillDirError = nil;
+            NSString *stillDir = [dir stringByAppendingPathComponent:@"stills"];
+            if (![[NSFileManager defaultManager] createDirectoryAtPath:stillDir
+                                            withIntermediateDirectories:YES
+                                                             attributes:nil
+                                                                  error:&stillDirError]) {
+                perr("VROARSessionRecorderIOS: could not create stills directory (%s), recording without stills",
+                     [stillDirError.localizedDescription UTF8String]);
+            } else {
+                _stillsRequested = true;
+                if (!_stillQueue) {
+                    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+                        DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+                    _stillQueue = dispatch_queue_create("com.viro.ar.recorder.stills", attr);
+                }
+            }
+        } else {
+            pinfo("VROARSessionRecorderIOS: stills need iOS 16, recording without them");
+        }
+    }
 
     _depthRequested = config.depth;
     if (_depthRequested) {
@@ -262,6 +342,10 @@ VROARRecordingResult VROARSessionRecorderIOS::stop() {
     if (_depthQueue) {
         dispatch_sync(_depthQueue, ^{});
     }
+    // Stills likewise: their `still` lines go into the buffered sidecar.
+    if (_stillQueue) {
+        dispatch_sync(_stillQueue, ^{});
+    }
 
     if (_motionManager) {
         [_motionManager stopAccelerometerUpdates];
@@ -307,6 +391,7 @@ VROARRecordingResult VROARSessionRecorderIOS::stop() {
         result.durationSec = _poseCount > 0 ? _lastPoseTimestamp - _startTimestamp : 0;
     }
     result.depthFrames = _depthWritten.load();
+    result.stills = _stillWritten.load();
 
     NSFileManager *fileManager = [NSFileManager defaultManager];
     NSString *dir = [NSString stringWithUTF8String:_outputDir.c_str()];
@@ -351,15 +436,25 @@ void VROARSessionRecorderIOS::writeHeaderIfNeeded(ARFrame *frame) {
     matrix_float3x3 intrinsics = frame.camera.intrinsics;
     CGSize res = frame.camera.imageResolution;
 
-    char buf[640];
+    char maxExposure[32];
+    if (_maxExposureSeconds > 0) {
+        snprintf(maxExposure, sizeof(maxExposure), "%.6f", _maxExposureSeconds);
+    } else {
+        snprintf(maxExposure, sizeof(maxExposure), "null");
+    }
+
+    char buf[896];
     // Extrinsics default to identity — a safe fallback; iOS
     // does not expose a per-device IMU/camera calibration to do better here.
     snprintf(buf, sizeof(buf),
         "{\"type\":\"header\",\"intrinsics\":{\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,\"width\":%d,\"height\":%d},"
-        "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0},\"depth\":%s}",
+        "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0},\"depth\":%s,"
+        "\"capture\":{\"codec\":\"%s\",\"bitrate\":%d,\"max_exposure\":%s,\"torch\":%s,\"stills\":%s}}",
         intrinsics.columns[0][0], intrinsics.columns[1][1],
         intrinsics.columns[2][0], intrinsics.columns[2][1],
-        (int)res.width, (int)res.height, _depthRequested ? "true" : "false");
+        (int)res.width, (int)res.height, _depthRequested ? "true" : "false",
+        _hevc ? "hevc" : "h264", _bitrate, maxExposure, _torch ? "true" : "false",
+        _stillsRequested ? "true" : "false");
 
     std::lock_guard<std::mutex> lock(_sidecarMutex);
     _sidecar << buf << "\n";
@@ -394,7 +489,7 @@ void VROARSessionRecorderIOS::setLocationReading(const VROARRecordingGeoReading 
     _pendingGeo = reading;
 }
 
-void VROARSessionRecorderIOS::writePoseLine(ARFrame *frame) {
+void VROARSessionRecorderIOS::writePoseLine(ARFrame *frame, double iso) {
     VROMatrix4f transform = VROConvert::toMatrix4f(frame.camera.transform);
     VROMatrix4f rotationOnly = transform;
     rotationOnly[12] = 0; rotationOnly[13] = 0; rotationOnly[14] = 0;
@@ -427,6 +522,34 @@ void VROARSessionRecorderIOS::writePoseLine(ARFrame *frame) {
         gravity.y * kGravityMetresPerSecondSquared,
         gravity.z * kGravityMetresPerSecondSquared);
     std::string line(buf);
+
+    // What ViroScan needs to judge low light and motion blur: the sensor's exposure
+    // (and ISO, when the session could read it), ARKit's light estimate and the
+    // tracking state. Each field is left out when the platform gives nothing.
+    std::string conditions;
+    if (@available(iOS 13.0, *)) {
+        NSTimeInterval exposure = frame.camera.exposureDuration;
+        if (exposure > 0) {
+            char isoField[32];
+            if (iso > 0) {
+                snprintf(isoField, sizeof(isoField), "%.1f", iso);
+            } else {
+                snprintf(isoField, sizeof(isoField), "null");
+            }
+            char expBuf[128];
+            snprintf(expBuf, sizeof(expBuf), ",\"exposure\":{\"duration\":%.6f,\"iso\":%s,\"offset\":%.3f}",
+                     exposure, isoField, frame.camera.exposureOffset);
+            conditions += expBuf;
+        }
+    }
+    if (frame.lightEstimate) {
+        char lightBuf[96];
+        snprintf(lightBuf, sizeof(lightBuf), ",\"light\":{\"intensity\":%.1f,\"unit\":\"lumen\"}",
+                 frame.lightEstimate.ambientIntensity);
+        conditions += lightBuf;
+    }
+    conditions += trackingFields(frame.camera);
+    line.insert(line.size() - 1, conditions); // before the closing '}'
 
     // A position without a valid heading is still written, with the heading
     // fields null: the reader judges position and heading separately.
@@ -605,7 +728,7 @@ void VROARSessionRecorderIOS::flushBufferedLinesSorted() {
     _bufferedLines.clear();
 }
 
-void VROARSessionRecorderIOS::recordFrame(ARFrame *frame) {
+void VROARSessionRecorderIOS::recordFrame(ARFrame *frame, double iso) {
     // Held for the whole call (including appendPixelBuffer below) so this can
     // never interleave with stop()'s status-flip + markAsFinished — see the
     // _stateMutex comment in the header.
@@ -623,8 +746,6 @@ void VROARSessionRecorderIOS::recordFrame(ARFrame *frame) {
     if (_startTimestamp == 0) {
         _startTimestamp = frame.timestamp;
     }
-
-    writeHeaderIfNeeded(frame);
 
     if (_depthRequested) {
         recordDepth(frame);
@@ -663,11 +784,21 @@ void VROARSessionRecorderIOS::recordFrame(ARFrame *frame) {
                 }
 
                 NSDictionary *videoSettings = @{
-                    AVVideoCodecKey: AVVideoCodecTypeH264,
+                    AVVideoCodecKey: _hevc ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
                     AVVideoWidthKey: @(width),
                     AVVideoHeightKey: @(height),
-                    AVVideoCompressionPropertiesKey: @{ AVVideoAverageBitRateKey: @(11000000) }
+                    AVVideoCompressionPropertiesKey: @{ AVVideoAverageBitRateKey: @(_bitrate) }
                 };
+                if (_hevc && ![_videoWriter canApplyOutputSettings:videoSettings forMediaType:AVMediaTypeVideo]) {
+                    pinfo("VROARSessionRecorderIOS: HEVC refused at %zux%zu, recording H.264", width, height);
+                    _hevc = false;
+                    videoSettings = @{
+                        AVVideoCodecKey: AVVideoCodecTypeH264,
+                        AVVideoWidthKey: @(width),
+                        AVVideoHeightKey: @(height),
+                        AVVideoCompressionPropertiesKey: @{ AVVideoAverageBitRateKey: @(_bitrate) }
+                    };
+                }
                 _videoWriterInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                                                         outputSettings:videoSettings];
                 _videoWriterInput.expectsMediaDataInRealTime = YES;
@@ -736,10 +867,84 @@ void VROARSessionRecorderIOS::recordFrame(ARFrame *frame) {
     // the encoder must not leave a pose behind. The exception is a session with no
     // video at all (writer failed, or an unexpected pixel format): nothing to pair
     // with, and the IMU/pose sidecar is still worth keeping on its own.
+    // The header goes after the writer is made, so it names the codec the video
+    // really has. Every other line is buffered and sorted at stop(), so it still
+    // comes first in session.jsonl.
+    writeHeaderIfNeeded(frame);
+
     bool videoActive = !_videoDisabled && !_loggedPixelFormatMismatch;
     if (!videoActive || appended) {
-        writePoseLine(frame);
+        writePoseLine(frame, iso);
     }
+}
+
+void VROARSessionRecorderIOS::recordStill(ARFrame *frame) {
+    if (@available(iOS 16.0, *)) {
+    } else {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_status != VROARRecordingStatus::Recording || !_stillsRequested || !frame || !frame.capturedImage) {
+        return;
+    }
+    if (_stillPending >= kMaxPendingStills) {
+        pwarn("VROARSessionRecorderIOS: %d stills still encoding, dropping this one", (int)_stillPending);
+        return;
+    }
+
+    // Everything the line needs is read now, on the caller's thread; the block only
+    // encodes and writes.
+    VROMatrix4f transform = VROConvert::toMatrix4f(frame.camera.transform);
+    VROMatrix4f rotationOnly = transform;
+    rotationOnly[12] = 0; rotationOnly[13] = 0; rotationOnly[14] = 0;
+    VROQuaternion q(rotationOnly);
+    const float *m = transform.getArray();
+    matrix_float3x3 K = frame.camera.intrinsics;
+    CGSize res = frame.camera.imageResolution;
+    int64_t tNs = (int64_t)(frame.timestamp * 1e9);
+    int index = ++_stillCount;
+
+    char nameBuf[64];
+    snprintf(nameBuf, sizeof(nameBuf), "stills/still_%06d.jpg", index);
+    std::string relative(nameBuf);
+    char lineBuf[512];
+    snprintf(lineBuf, sizeof(lineBuf),
+        "{\"type\":\"still\",\"t\":%lld,\"file\":\"%s\","
+        "\"intrinsics\":{\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,\"width\":%d,\"height\":%d},"
+        "\"orientation\":[%.6f,%.6f,%.6f,%.6f],\"position\":[%.6f,%.6f,%.6f]}",
+        (long long)tNs, relative.c_str(),
+        K.columns[0][0], K.columns[1][1], K.columns[2][0], K.columns[2][1],
+        (int)res.width, (int)res.height, q.X, q.Y, q.Z, q.W, m[12], m[13], m[14]);
+    std::string line(lineBuf);
+    std::string path = _outputDir + "/" + relative;
+
+    CVPixelBufferRef pixels = CVPixelBufferRetain(frame.capturedImage);
+    _stillPending++;
+    dispatch_async(_stillQueue, ^{
+        static CIContext *context = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            context = [CIContext contextWithOptions:nil];
+        });
+        // Sensor-native orientation, like video.mp4, so the intrinsics apply as written.
+        CIImage *image = [CIImage imageWithCVPixelBuffer:pixels];
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        NSData *jpeg = [context JPEGRepresentationOfImage:image
+                                               colorSpace:srgb
+                                                  options:@{ (id)kCGImageDestinationLossyCompressionQuality: @0.92 }];
+        CGColorSpaceRelease(srgb);
+        CVPixelBufferRelease(pixels);
+        if (jpeg && [jpeg writeToFile:[NSString stringWithUTF8String:path.c_str()] atomically:NO]) {
+            std::lock_guard<std::mutex> sidecarLock(_sidecarMutex);
+            if (_sidecar.is_open()) {
+                _bufferedLines.push_back({tNs, line});
+                _stillWritten++;
+            }
+        } else {
+            perr("VROARSessionRecorderIOS: could not write %s", path.c_str());
+        }
+        _stillPending--;
+    });
 }
 
 #endif /* __IPHONE_OS_VERSION_MAX_ALLOWED >= 110000 */
