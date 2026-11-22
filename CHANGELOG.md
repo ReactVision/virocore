@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## Unreleased
+
+### Added
+
+- **Scans in low light: what the camera did on every recorded frame (`VROARSessionRecorderIOS`, `ARSessionRecorder`).** Each `pose` line in session.jsonl now carries the sensor's `exposure` (duration, and ISO and exposure offset where the platform gives them), the `light` estimate (ARKit's ambient intensity in lumens, ARCore's pixel intensity) and the `tracking` state with its reason. In low light the camera exposes up to a whole frame, and turning the phone smears the photo; with the exposure and the poses, ViroScan can predict each frame's motion blur, drop the smeared ones and tell a dark scan apart. The header gains a `capture` block with the codec, bitrate, exposure cap, torch and stills. Older readers ignore the new fields.
+- **`VROARRecordingConfig` takes capture settings for the recording:**
+  - `maxExposureSeconds` caps the sensor's exposure through ARKit's configurable capture device (iOS 16 and later), trading motion blur for noise. ARCore has no exposure control, so Android ignores it.
+  - `torch` turns the torch on while recording, and off when it stops. On Android it reconfigures ARCore once, before the first frame.
+  - `hevc` encodes video.mp4 as HEVC where the device has an encoder (H.264 otherwise, and the header says which); `bitrate` sets the video bitrate (default 11 Mbps).
+  - `stills` (iOS 16 and later) takes a high-resolution still with `captureHighResolutionFrame` every 20 cm or 8 degrees of camera motion, at most twice a second, written as `stills/still_NNNNNN.jpg` with a `still` line carrying its own pose and intrinsics. `VROARRecordingResult::stills` counts them.
+- **`VROARSession::getCaptureConditions()`** reports, every frame and whether recording or not, the exposure, ISO, light, tracking, how fast the camera is turning and the motion blur that gives at a 1440 px photo width, and whether the scene is dark (an exposure of 1/45 s or longer, or a low light estimate). The thresholds are a first guess, to be tuned with recordings at measured light levels. `VROARCaptureMonitor` computes it the same way on iOS and Android.
+- **Android: `ARScene.RecordingOptions` and `ARScene.getCaptureConditions()`;** `arcore::Frame::getExposure` reads the camera image's exposure time and ISO from its capture metadata, and `arcore::Config::setTorchEnabled` sets ARCore's flash mode.
+
 ## v3.2.3 — 21 November 2026
 
 Web-only: iOS and Android behave as in 3.2.2. The one shared change is a new setter, `VROTexture::setStereoMode`.
