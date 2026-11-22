@@ -216,6 +216,10 @@ namespace arcore {
         virtual void setAugmentedImageDatabase(AugmentedImageDatabase *database) = 0;
         // Enable face tracking (uses front camera automatically).
         virtual void setAugmentedFaceMode(bool enabled) = 0;
+        /*
+         Torch on or off. Takes effect when the session is configured with this config.
+         */
+        virtual void setTorchEnabled(bool enabled) = 0;
     };
 
     class AugmentedImageDatabase {
@@ -345,6 +349,12 @@ namespace arcore {
         virtual TrackingState getTrackingState() = 0;
         virtual TrackingFailureReason getTrackingFailureReason() = 0;
         virtual void getLightEstimate(LightEstimate *outLightEstimate) = 0;
+        /*
+         The camera image's exposure time (nanoseconds) and sensitivity (ISO) from its
+         capture metadata; -1 where the camera did not report one. False when the frame
+         has no metadata (common for a few frames after resume).
+         */
+        virtual bool getExposure(int64_t *outExposureNs, int32_t *outIso) = 0;
         virtual bool hasDisplayGeometryChanged() = 0;
         virtual void hitTest(float x, float y, HitResultList *outList) = 0;
         virtual void hitTest(float px, float py, float pz, float qx, float qy, float qz, HitResultList *outList) = 0;

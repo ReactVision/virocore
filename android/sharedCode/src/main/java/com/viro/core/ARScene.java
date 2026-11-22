@@ -217,6 +217,61 @@ public class ARScene extends Scene {
     }
 
     /**
+     * Options for {@link #startRecording(String, Context, RecordingOptions, RecordingStartListener)}.
+     */
+    public static final class RecordingOptions {
+        /** Also record ARCore's depth; see {@link #startRecording(String, Context, boolean, RecordingStartListener)}. */
+        public boolean depth;
+        /**
+         * Longest exposure in seconds; 0 for the camera's own. ARCore cannot set the exposure,
+         * so this is ignored on Android; it exists so one set of options fits both platforms.
+         */
+        public double maxExposureSeconds;
+        /**
+         * Turn the torch on while recording. Setting it reconfigures ARCore once, before the
+         * first frame. It lights only a few metres and moves with the phone.
+         */
+        public boolean torch;
+        /** Encode video.mp4 as HEVC where the device has an encoder for the camera's size. */
+        public boolean hevc;
+        /** Video bitrate in bits per second; 0 for the default (11 Mbps). */
+        public int bitrate;
+    }
+
+    /**
+     * The camera's conditions for a scan at the last frame. See
+     * {@link #getCaptureConditions()}. Values below zero are unknown.
+     */
+    public static final class CaptureConditions {
+        /** False until a frame has been seen. */
+        public final boolean valid;
+        /** Sensor exposure of the last frame, in seconds. */
+        public final double exposureSeconds;
+        /** Sensor sensitivity (ISO). */
+        public final double iso;
+        /** ARCore's pixel intensity (0..1, about 0.5 when well lit). */
+        public final double lightIntensity;
+        public final boolean trackingNormal;
+        /** Camera turning speed, smoothed over about 0.3 s. */
+        public final double angularSpeedDegPerSec;
+        /** Motion blur from turning at this exposure, in pixels of a 1440 px wide photo. */
+        public final double predictedBlurPx;
+        /** Exposure or light says the scene is dark. */
+        public final boolean dark;
+
+        CaptureConditions(double[] v) {
+            valid = v != null && v.length >= 9 && v[0] != 0;
+            exposureSeconds = valid ? v[1] : -1;
+            iso = valid ? v[2] : -1;
+            lightIntensity = valid ? v[3] : -1;
+            trackingNormal = !valid || v[5] != 0;
+            angularSpeedDegPerSec = valid ? v[6] : 0;
+            predictedBlurPx = valid ? v[7] : -1;
+            dark = valid && v[8] != 0;
+        }
+    }
+
+    /**
      * Callback interface for {@link #startRecording(String, Context, RecordingStartListener)}.
      */
     public interface RecordingStartListener {
@@ -1122,6 +1177,20 @@ public class ARScene extends Scene {
      * @param depth Also record the device's depth.
      */
     public void startRecording(String outputDir, Context context, boolean depth, RecordingStartListener listener) {
+        RecordingOptions options = new RecordingOptions();
+        options.depth = depth;
+        startRecording(outputDir, context, options, listener);
+    }
+
+    /**
+     * Same as {@link #startRecording(String, Context, RecordingStartListener)}, with the
+     * capture settings in options (depth, torch, codec, bitrate).
+     */
+    public void startRecording(String outputDir, Context context, RecordingOptions options,
+                               RecordingStartListener listener) {
+        if (options == null) {
+            options = new RecordingOptions();
+        }
         if (mNativeRef == 0) {
             if (listener != null) listener.onFailure(DISPOSED_ERROR);
             return;
@@ -1142,7 +1211,7 @@ public class ARScene extends Scene {
             mSessionRecorder = recorder;
         }
         try {
-            recorder.start(outputDir);
+            recorder.start(outputDir, options.hevc, options.bitrate, options.torch);
         } catch (Exception e) {
             synchronized (mRecorderLock) {
                 if (mSessionRecorder == recorder) {
@@ -1155,7 +1224,19 @@ public class ARScene extends Scene {
             return;
         }
         mRecordingStartListener = listener;
-        nativeStartRecording(mNativeRef, outputDir, depth);
+        nativeStartRecording(mNativeRef, outputDir, options.depth, options.maxExposureSeconds, options.torch);
+    }
+
+    /**
+     * The camera's conditions for a scan at the last frame: exposure, light, tracking,
+     * turning speed and the motion blur it gives, for telling the user to add light or
+     * move slower. Updated every frame, recording or not.
+     */
+    public CaptureConditions getCaptureConditions() {
+        if (mNativeRef == 0) {
+            return new CaptureConditions(null);
+        }
+        return new CaptureConditions(nativeGetCaptureConditions(mNativeRef));
     }
 
     /**
@@ -1238,10 +1319,11 @@ public class ARScene extends Scene {
     // the actual encode/sidecar-write work.
     void onRecordingFrame(byte[] y, byte[] u, byte[] v, int[] dims, long timestampNs, float[] pose,
                           double[] geo, byte[] depth, byte[] depthConfidence, int[] depthDims,
-                          long depthTimestampNs) {
+                          long depthTimestampNs, double[] conditions) {
         if (mSessionRecorder != null) {
             mSessionRecorder.onRecordingFrame(y, u, v, dims, timestampNs, pose, geo,
-                                              depth, depthConfidence, depthDims, depthTimestampNs);
+                                              depth, depthConfidence, depthDims, depthTimestampNs,
+                                              conditions);
         }
     }
 
@@ -2600,7 +2682,9 @@ public class ARScene extends Scene {
                                                   float restitution,
                                                   String collisionTag,
                                                   boolean debugDrawEnabled);
-    private native void nativeStartRecording(long sceneControllerRef, String outputDir, boolean depth);
+    private native void nativeStartRecording(long sceneControllerRef, String outputDir, boolean depth,
+                                             double maxExposureSeconds, boolean torch);
+    private native double[] nativeGetCaptureConditions(long sceneControllerRef);
     private native void nativeStopRecording(long sceneControllerRef);
     private native int nativeGetRecordingStatus(long sceneControllerRef);
     private native boolean nativeIsRecordingSupported(long sceneControllerRef, boolean depth);

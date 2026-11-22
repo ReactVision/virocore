@@ -322,6 +322,7 @@ public:
      session was measuring depth. Valid from the startRecording() success callback.
      */
     bool isRecordingDepth() const { return _recordingDepth; }
+    VROARCaptureConditions getCaptureConditions() const override;
 
     /*
      Android-only, not part of VROARSession's shared interface: the JNI layer
@@ -409,6 +410,26 @@ private:
      thread.
      */
     bool _recordingDepth = false;
+
+    /*
+     The torch is on for the running recording (VROARRecordingConfig::torch), and goes
+     off when it stops. _torchEnabled is what the ARCore config asks for.
+     */
+    bool _recordingTorch = false;
+    bool _torchEnabled = false;
+
+    /*
+     Capture conditions for the last frame (see VROARCaptureConditions), updated in
+     updateFrame() and read from any thread. The raw values also go to the recorder.
+     */
+    void updateCaptureConditions(VROARFrameARCore *arFrame);
+    VROARCaptureMonitor _captureMonitor;
+    mutable std::mutex _captureMutex;
+    double _frameExposureSeconds = -1;
+    double _frameIso = -1;
+    double _frameLight = -1;
+    int _frameTrackingState = 0;   // 0 normal, 1 limited, 2 not available
+    int _frameTrackingReason = 0;  // arcore::TrackingFailureReason
     int64_t _lastRecordedDepthTimestampNs = -1;
 
     /*
