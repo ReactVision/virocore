@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## Unreleased
+
+Sound on Android, for apps that fire many short cues (found by Soak Squad on Quest 3). Not run on a device, and the native library has not been built with these changes: the changed files were type-checked on a host. The ViroReact side is in the `viro` repository, on the branch of the same name.
+
+### Added
+
+- **Android: play a clip once with no sound object (`SoundData.playOneShot`, `VROSoundGVR::playOneShot`, `viroreact-quest-spatial-one-shots`).** `SoundData.playOneShot(context, position, volume, rolloffModel, minDistance, maxDistance)` plays loaded data at a world position, or head-locked when `position` is null, through GVR audio. There is no `Sound` or `SpatialSound` to create or dispose. The clip is decoded into the audio engine on its first play and kept there; up to 8 plays of one clip sound at once, and one more ends the oldest. The call returns at once and the work is done on a background thread. `VRODriver::playSoundOneShot` is the driver entry: it returns false, and plays nothing, on a driver without one (iOS, web).
+
+### Changed
+
+- **A sound loaded from a bundled resource is ready a moment later, not within the call that created it (`VROSoundDataGVR`).** The copy out of the application package moved to a background thread, so `SoundData`, `Sound` and `SpatialSound` built from a `res:/` path report ready from that thread, as ones built from a URL always have.
+- **`VROSoundGVR` preloads its file when its data becomes ready,** whichever thread that is on. It did so only when the data was ready by the time the sound was set up, which a URL never was.
+
+### Fixed
+
+- **Android: a bundled sound is copied out of the application once per process, not once per load (`VROSoundDataGVR::copyBundledResourceOnce`, `viroreact-quest-spatial-one-shots`).** Every `SoundData` or `SpatialSound` created from a resource read it out of the APK and wrote it to the cache directory again, on the calling thread, which for a sound mounted per cue was the main thread, once a cue. All of them wrote the same file, and each deleted it when destroyed, under the others still using it. The copy is made once, shared, and left in place.
+- **`VROSoundDataGVR` no longer races its delegate against its load.** The status was written from the thread a load finished on while the delegate was set from another, unguarded, and a delegate could hear "ready" twice. Both are under a lock and each delegate hears each status once.
+
 ## v3.3.0 — 26 November 2026
 
 Web and Android. iOS behaves as in 3.2.3.

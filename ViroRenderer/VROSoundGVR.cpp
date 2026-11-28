@@ -28,6 +28,11 @@
 #include "VROSoundGVR.h"
 #include "VROSoundDataGVR.h"
 #include "VROLog.h"
+#include "VROPlatformUtil.h"
+#include <deque>
+#include <map>
+#include <mutex>
+#include <set>
 #include "vr/gvr/capi/include/gvr_audio.h"
 
 std::shared_ptr<VROSoundGVR> VROSoundGVR::create(std::string resource, VROResourceType resourceType,
@@ -45,6 +50,97 @@ std::shared_ptr<VROSoundGVR> VROSoundGVR::create(std::shared_ptr<VROSoundData> d
     std::shared_ptr<VROSoundGVR> sound = std::make_shared<VROSoundGVR>(data, gvrAudio, type);
     sound->setup();
     return sound;
+}
+
+// One-shot state for one audio engine: the clips decoded into it, and the sources
+// still sounding for each clip, oldest first.
+namespace {
+struct VROOneShotState {
+    std::set<std::string> preloaded;
+    std::map<std::string, std::deque<int>> voices;
+};
+std::mutex sOneShotMutex;
+std::map<gvr::AudioApi *, VROOneShotState> sOneShotStates;
+}
+
+void VROSoundGVR::playOneShot(std::shared_ptr<VROSoundData> data,
+                              std::shared_ptr<gvr::AudioApi> gvrAudio,
+                              VROSoundType type,
+                              VROVector3f position,
+                              float volume,
+                              VROSoundRolloffModel rolloffModel,
+                              float minDistance,
+                              float maxDistance) {
+    if (!data || !gvrAudio || type == VROSoundType::SoundField) {
+        return;
+    }
+    std::weak_ptr<gvr::AudioApi> gvrAudio_w = gvrAudio;
+    VROPlatformDispatchAsyncBackground([data, gvrAudio_w, type, position, volume, rolloffModel,
+                                        minDistance, maxDistance] {
+        std::shared_ptr<gvr::AudioApi> audio = gvrAudio_w.lock();
+        if (!audio) {
+            return;
+        }
+        std::string path = data->getLocalFilePath();
+        if (path.empty()) {
+            pwarn("One-shot sound skipped: its data is not loaded yet");
+            return;
+        }
+#if !VRO_PLATFORM_ANDROID
+        // As in play(): GVR on iOS does not take the file:// prefix.
+        if (path.compare(0, 7, "file://") == 0) {
+            path = path.substr(7);
+        }
+#endif
+
+        // One play at a time: they share the voice lists, and decoding a clip twice
+        // because two plays of it raced would be wasted work.
+        std::lock_guard<std::mutex> lock(sOneShotMutex);
+        VROOneShotState &state = sOneShotStates[audio.get()];
+        if (state.preloaded.insert(path).second) {
+            // Decoded into memory once. If it fails the clip still plays, streamed.
+            if (!audio->PreloadSoundfile(path)) {
+                pwarn("One-shot sound [%s] could not be preloaded and will be streamed", path.c_str());
+            }
+        }
+
+        // Forget the sources that have finished: the engine reports a source that has
+        // stopped as invalid. Stopping one is what releases it, as play() does.
+        std::deque<int> &voices = state.voices[path];
+        for (auto it = voices.begin(); it != voices.end();) {
+            if (!audio->IsSourceIdValid(*it)) {
+                audio->StopSound(*it);
+                it = voices.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while ((int) voices.size() >= kMaxOneShotVoices) {
+            audio->StopSound(voices.front());
+            voices.pop_front();
+        }
+
+        audio->Resume();
+        int audioId = type == VROSoundType::Spatial ? audio->CreateSoundObject(path)
+                                                    : audio->CreateStereoSound(path);
+        if (audioId < 0) {
+            pwarn("One-shot sound [%s] could not be created", path.c_str());
+            return;
+        }
+        audio->SetSoundVolume(audioId, volume);
+        if (type == VROSoundType::Spatial) {
+            gvr_audio_distance_rolloff_type gvrRolloff = GVR_AUDIO_ROLLOFF_NONE;
+            if (rolloffModel == VROSoundRolloffModel::Linear) {
+                gvrRolloff = GVR_AUDIO_ROLLOFF_LINEAR;
+            } else if (rolloffModel == VROSoundRolloffModel::Logarithmic) {
+                gvrRolloff = GVR_AUDIO_ROLLOFF_LOGARITHMIC;
+            }
+            audio->SetSoundObjectPosition(audioId, position.x, position.y, position.z);
+            audio->SetSoundObjectDistanceRolloffModel(audioId, gvrRolloff, minDistance, maxDistance);
+        }
+        audio->PlaySound(audioId, false);
+        voices.push_back(audioId);
+    });
 }
 
 VROSoundGVR::VROSoundGVR(std::string resource, VROResourceType resourceType,
@@ -80,10 +176,9 @@ VROSoundGVR::~VROSoundGVR() {
 }
 
 void VROSoundGVR::setup() {
+    // The data says it is ready through dataIsReady(), at once if it already is and
+    // from the thread its load finishes on otherwise; the file is preloaded there.
     _data->setDelegate(shared_from_this());
-    if (_ready) {
-        _gvrAudio.lock()->PreloadSoundfile(_data->getLocalFilePath());
-    }
 }
 
 void VROSoundGVR::play() {
@@ -255,6 +350,13 @@ void VROSoundGVR::setDelegate(std::shared_ptr<VROSoundDelegateInternal> delegate
 }
 
 void VROSoundGVR::dataIsReady() {
+    // Decode the file into the audio engine before saying the sound is ready, so
+    // that play() starts from memory. This used to happen only when the data was
+    // ready by the time setup() ran.
+    std::shared_ptr<gvr::AudioApi> gvrAudio = _gvrAudio.lock();
+    if (gvrAudio && _data) {
+        gvrAudio->PreloadSoundfile(_data->getLocalFilePath());
+    }
     _ready = true;
     if (_delegate) {
         _delegate->soundIsReady();
