@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+### Fixed
+
+- **All platforms: a physics box inferred from a scaled node keeps a solid core (`VROPhysicsShape`).** The box was built at the geometry's unscaled size and kept that size's 0.04 m collision margin when the node's scale was applied, so a unit `ViroBox` scaled under 0.1 on one axis had a core of a few millimetres on that axis (negative under 0.08), and spheres slid off it or rested above it. The margin is now capped at 10% of the scaled box's smallest half-extent, as Bullet does for a box built at that size; the box's outer size is unchanged. A scaled box now collides exactly as a box built with `width`, `height` and `length` at that size. A sphere can still drift on a box about 1 cm thick however it is built, which is a separate issue. This also applies to the boxes of an inferred compound shape. Shapes given with `params` and sphere shapes are unchanged.
+
 ## v3.3.0 — 26 November 2026
 
 Web and Android. iOS behaves as in 3.2.3.
