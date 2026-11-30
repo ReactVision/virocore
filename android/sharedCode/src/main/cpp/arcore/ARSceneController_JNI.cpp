@@ -2562,6 +2562,53 @@ VRO_METHOD(jfloat, nativeGetSemanticLabelFraction)(VRO_ARGS
     return 0.0f;
 }
 
+/*
+ The frame's whole depth map, packed as one float array so the copy crosses JNI once:
+ [width, height, confidenceWidth, confidenceHeight, fx, fy, cx, cy, cameraToWorld[16],
+  depth[width * height], confidence[confidenceWidth * confidenceHeight]].
+ Null when the frame has no depth.
+ */
+VRO_METHOD(jfloatArray, nativeGetDepthMap)(VRO_ARGS
+                                           VRO_REF(VROARSceneController) sceneController_j) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    if (!scene) {
+        return nullptr;
+    }
+    std::shared_ptr<VROARSession> session = scene->getARSession();
+    if (!session) {
+        return nullptr;
+    }
+    std::unique_ptr<VROARFrame> &frame = session->getLastFrame();
+    VROARDepthMap map;
+    if (!frame || !frame->getDepthMap(&map) || map.depth.empty()) {
+        return nullptr;
+    }
+
+    const int header = 8 + 16;
+    std::vector<float> packed;
+    packed.reserve(header + map.depth.size() + map.confidence.size());
+    packed.push_back((float) map.width);
+    packed.push_back((float) map.height);
+    packed.push_back((float) map.confidenceWidth);
+    packed.push_back((float) map.confidenceHeight);
+    packed.push_back(map.fx);
+    packed.push_back(map.fy);
+    packed.push_back(map.cx);
+    packed.push_back(map.cy);
+    for (int i = 0; i < 16; i++) {
+        packed.push_back(map.cameraToWorld[i]);
+    }
+    packed.insert(packed.end(), map.depth.begin(), map.depth.end());
+    packed.insert(packed.end(), map.confidence.begin(), map.confidence.end());
+
+    jfloatArray result = env->NewFloatArray((jsize) packed.size());
+    if (result) {
+        env->SetFloatArrayRegion(result, 0, (jsize) packed.size(), packed.data());
+    }
+    return result;
+}
+
 }  // extern "C"
 
 // +---------------------------------------------------------------------------+

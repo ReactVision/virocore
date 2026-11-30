@@ -43,6 +43,7 @@
 #include "VROFieldOfView.h"
 #include "VROARDepthMesh.h"
 #include "VROMonocularDepthEstimator.h"
+#include <algorithm>
 
 VROARFrameiOS::VROARFrameiOS(ARFrame *frame, VROViewport viewport, VROCameraOrientation orientation,
                              std::shared_ptr<VROARSessioniOS> session) :
@@ -524,6 +525,105 @@ std::shared_ptr<VROTexture> VROARFrameiOS::getDepthConfidenceTexture() {
     }
 
     return _depthConfidenceTexture;
+}
+
+bool VROARFrameiOS::getDepthMap(VROARDepthMap *out) {
+    if (!out) {
+        return false;
+    }
+    std::shared_ptr<VROARSessioniOS> session = _session.lock();
+    bool preferMonocular = session && session->isPreferMonocularDepth();
+
+    if (!preferMonocular) {
+        if (@available(iOS 14.0, *)) {
+            ARDepthData *sceneDepth = _frame.sceneDepth;
+            CVPixelBufferRef depthMap = sceneDepth != nil ? sceneDepth.depthMap : nil;
+            if (depthMap != nil &&
+                CVPixelBufferGetPixelFormatType(depthMap) == kCVPixelFormatType_DepthFloat32) {
+                size_t width = CVPixelBufferGetWidth(depthMap);
+                size_t height = CVPixelBufferGetHeight(depthMap);
+
+                CVPixelBufferLockBaseAddress(depthMap, kCVPixelBufferLock_ReadOnly);
+                const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(depthMap);
+                size_t rowBytes = CVPixelBufferGetBytesPerRow(depthMap);
+                if (base != nullptr && width > 0 && height > 0) {
+                    out->depth.resize(width * height);
+                    for (size_t row = 0; row < height; ++row) {
+                        memcpy(out->depth.data() + row * width, base + row * rowBytes, width * sizeof(float));
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(depthMap, kCVPixelBufferLock_ReadOnly);
+
+                if (!out->depth.empty()) {
+                    out->width = (int)width;
+                    out->height = (int)height;
+                    out->source = "lidar";
+
+                    // ARKit confidence is 0 (low), 1 (medium) or 2 (high).
+                    CVPixelBufferRef confidenceMap = sceneDepth.confidenceMap;
+                    out->confidence.clear();
+                    if (confidenceMap != nil) {
+                        size_t cw = CVPixelBufferGetWidth(confidenceMap);
+                        size_t ch = CVPixelBufferGetHeight(confidenceMap);
+                        CVPixelBufferLockBaseAddress(confidenceMap, kCVPixelBufferLock_ReadOnly);
+                        const uint8_t *cbase = (const uint8_t *)CVPixelBufferGetBaseAddress(confidenceMap);
+                        size_t crow = CVPixelBufferGetBytesPerRow(confidenceMap);
+                        if (cbase != nullptr && cw > 0 && ch > 0) {
+                            out->confidence.resize(cw * ch);
+                            for (size_t y = 0; y < ch; ++y) {
+                                const uint8_t *r = cbase + y * crow;
+                                for (size_t x = 0; x < cw; ++x) {
+                                    out->confidence[y * cw + x] = std::min<uint8_t>(r[x], 2) * 0.5f;
+                                }
+                            }
+                            out->confidenceWidth = (int)cw;
+                            out->confidenceHeight = (int)ch;
+                        }
+                        CVPixelBufferUnlockBaseAddress(confidenceMap, kCVPixelBufferLock_ReadOnly);
+                    }
+
+                    // Intrinsics are in camera-image pixels; the depth map covers the same view.
+                    matrix_float3x3 k = _frame.camera.intrinsics;
+                    CGSize imageRes = _frame.camera.imageResolution;
+                    if (imageRes.width > 0 && imageRes.height > 0) {
+                        float sx = (float)width / (float)imageRes.width;
+                        float sy = (float)height / (float)imageRes.height;
+                        out->fx = k.columns[0][0] * sx;
+                        out->fy = k.columns[1][1] * sy;
+                        out->cx = k.columns[2][0] * sx;
+                        out->cy = k.columns[2][1] * sy;
+                    }
+                    out->cameraToWorld = VROConvert::toMatrix4f(_frame.camera.transform);
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Monocular estimate: the estimator's own buffers, with the pose of the frame it was
+    // inferred from. Its image is a crop of the camera image, so intrinsics stay unknown.
+    if (session) {
+        auto estimator = session->getMonocularDepthEstimator();
+        if (estimator && estimator->isAvailable()) {
+            int w = 0, h = 0;
+            VROMatrix4f cameraToWorld;
+            if (estimator->snapshotDepthBuffers(out->depth, out->confidence, w, h, &cameraToWorld)) {
+                out->width = w;
+                out->height = h;
+                if (out->confidence.size() == out->depth.size()) {
+                    out->confidenceWidth = w;
+                    out->confidenceHeight = h;
+                } else {
+                    out->confidence.clear();
+                }
+                out->source = "monocular";
+                out->fx = out->fy = out->cx = out->cy = 0;
+                out->cameraToWorld = cameraToWorld;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 VROMatrix4f VROARFrameiOS::getDepthTextureTransform() const {

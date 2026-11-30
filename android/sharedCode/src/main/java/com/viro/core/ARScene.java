@@ -2318,6 +2318,61 @@ public class ARScene extends Scene {
         return nativeGetSemanticLabelFraction(mNativeRef, labelIndex);
     }
 
+    /**
+     * A CPU copy of the current frame's whole depth map. Pixels are row-major in the depth
+     * image's own axes, which cover the camera image's field of view.
+     */
+    public static class DepthMap {
+        /** Depth image size in pixels. */
+        public int width, height;
+        /** Metres along the optical axis, width * height values; 0 means no estimate. */
+        public float[] depth;
+        /** Confidence image size in pixels; 0 when there is none. */
+        public int confidenceWidth, confidenceHeight;
+        /** Confidence in [0, 1], confidenceWidth * confidenceHeight values; null when there is none. */
+        public float[] confidence;
+        /** Pinhole intrinsics scaled to the depth image. */
+        public float fx, fy, cx, cy;
+        /** Column-major camera pose (GL axes) of the image the depth belongs to. */
+        public float[] cameraToWorld;
+    }
+
+    /**
+     * Copy the current frame's depth map, and its confidence map when ARCore gives one.
+     * Requires depth to be enabled on the session (occlusion or depth capture).
+     *
+     * @return The depth map, or null when the frame has no depth.
+     */
+    public DepthMap getDepthMap() {
+        if (mNativeRef == 0) {
+            return null;
+        }
+        float[] packed = nativeGetDepthMap(mNativeRef);
+        if (packed == null || packed.length < 24) {
+            return null;
+        }
+        DepthMap map = new DepthMap();
+        map.width = (int) packed[0];
+        map.height = (int) packed[1];
+        map.confidenceWidth = (int) packed[2];
+        map.confidenceHeight = (int) packed[3];
+        map.fx = packed[4];
+        map.fy = packed[5];
+        map.cx = packed[6];
+        map.cy = packed[7];
+        map.cameraToWorld = java.util.Arrays.copyOfRange(packed, 8, 24);
+        int depthCount = map.width * map.height;
+        int confidenceCount = map.confidenceWidth * map.confidenceHeight;
+        if (packed.length < 24 + depthCount + confidenceCount) {
+            return null;
+        }
+        map.depth = java.util.Arrays.copyOfRange(packed, 24, 24 + depthCount);
+        if (confidenceCount > 0) {
+            map.confidence = java.util.Arrays.copyOfRange(packed, 24 + depthCount, 24 + depthCount + confidenceCount);
+        }
+        return map;
+    }
+
     // ========================================================================
     // World Mesh API
     // ========================================================================
@@ -2582,6 +2637,7 @@ public class ARScene extends Scene {
     private native boolean nativeIsSemanticModeSupported(long sceneControllerRef);
     private native void nativeSetSemanticModeEnabled(long sceneControllerRef, boolean enabled);
     private native float nativeGetSemanticLabelFraction(long sceneControllerRef, int labelIndex);
+    private native float[] nativeGetDepthMap(long sceneControllerRef);
 
     // World Mesh API native methods
     private native void nativeSetWorldMeshEnabled(long sceneControllerRef, boolean enabled);
