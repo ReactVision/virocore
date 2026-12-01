@@ -29,6 +29,8 @@
 #include <thread>
 #include <atomic>
 #include <vector>
+#include <mutex>
+#include <cmath>
 
 // Must be defined before openxr_platform.h to enable OpenGL ES + Android types
 // (XrSwapchainImageOpenGLESKHR, XrGraphicsBindingOpenGLESAndroidKHR, etc.)
@@ -147,6 +149,18 @@ public:
      head was then. False without XR_KHR_convert_timespec_time or a valid pose.
      */
     bool locateHeadAtMonotonicNs(int64_t monotonicNs, float out[7]);
+
+    /*
+     For compositing a passthrough camera frame under the recorded (left) eye:
+     the row-major 3x3 homography taking the eye image's NDC (x, y in [-1, 1],
+     +y up) to the camera image's UV (u right, v down, [0, 1]), through a plane
+     2 m ahead. lens* and K are the camera's pose on the headset and its
+     intrinsics; the head is located at the frame's time. False while
+     passthrough is off or the head cannot be placed.
+     */
+    bool passthroughBackgroundTransform(int64_t monotonicNs, const float lensRotation[4],
+                                        const float lensTranslation[3], const float K[4],
+                                        int width, int height, float outH[9]);
     void onSurfaceCreated(jobject surface)  {}  // OpenXR owns the display surface
     void onSurfaceChanged(jobject surface, VRO_INT w, VRO_INT h) {}
     void onSurfaceDestroyed() {}
@@ -197,6 +211,10 @@ private:
     bool            _timespecConversionAvailable = false;  // XR_KHR_convert_timespec_time present
     PFN_xrConvertTimespecTimeToTimeKHR _xrConvertTimespecTimeToTime = nullptr;
     XrSpace         _headSpace  = XR_NULL_HANDLE;  // VIEW, for locating the head at a camera frame's time
+    std::mutex      _eyeCacheMutex;
+    XrFovf          _leftEyeFov = {};
+    float           _ipd = 0.063f;
+    bool            _eyeCacheValid = false;
     bool            _fbSceneAvailable         = false;  // XR_FB_scene present
     bool            _fbSpatialEntityAvailable = false;  // XR_FB_spatial_entity present
     bool            _fbSpatialQueryAvailable  = false;  // XR_FB_spatial_entity_query present

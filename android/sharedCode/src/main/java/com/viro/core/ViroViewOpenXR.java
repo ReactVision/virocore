@@ -574,6 +574,7 @@ public class ViroViewOpenXR extends ViroView {
                 return null;
             }
             mMediaRecorder = new ViroMediaRecorder(getContext(), mNativeRenderer, width, height);
+            mMediaRecorder.setHeadsetPassthrough(getContext(), mNativeRenderer);
         }
         return mMediaRecorder;
     }

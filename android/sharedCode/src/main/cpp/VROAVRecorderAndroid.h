@@ -28,6 +28,8 @@
 
 #include "VROVideoTexture.h"
 #include "VROOpenGL.h"
+#include <mutex>
+#include <vector>
 
 class VRODriverOpenGL;
 class VROImagePostProcess;
@@ -101,7 +103,25 @@ public:
      */
     void eglSwap();
 
+    /*
+     The real room under a headset recording: the latest passthrough camera frame (Y, and
+     interleaved U/V at half resolution, both tightly packed) and the homography taking the
+     recorded eye's NDC to the frame's UV. The record pass draws it beneath the scene, which
+     shows through wherever the scene is transparent (passthrough clears to alpha 0).
+     Thread-safe; any thread. A null y clears it.
+     */
+    void setPassthroughBackground(const uint8_t *y, const uint8_t *uv, int width, int height, const float H[9]);
+
 private:
+    std::mutex _backgroundMutex;
+    std::vector<uint8_t> _backgroundY, _backgroundUV;
+    int _backgroundWidth = 0, _backgroundHeight = 0;
+    float _backgroundH[9] = {0};
+    bool _backgroundFresh = false;
+    bool _hasBackground = false;
+    GLuint _backgroundProgram = 0, _backgroundYTex = 0, _backgroundUVTex = 0;
+    GLint _backgroundHLoc = -1;
+    void drawPassthroughBackground(std::shared_ptr<VRODriver> driver);
     /*
      True if a video recording currently occurring and we are binding egl surfaces and swapping them.
      */

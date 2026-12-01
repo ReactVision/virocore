@@ -8,6 +8,7 @@
 
 #include <android/log.h>
 #include <algorithm>
+#include <cstring>
 #include <sys/prctl.h>
 #include <unistd.h>
 
@@ -1038,6 +1039,100 @@ void VROSceneRendererOpenXR::onStop() {
     }
 }
 
+namespace {
+// Quaternion helpers on [x, y, z, w].
+void quatMul(const float a[4], const float b[4], float out[4]) {
+    float r[4] = {
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]};
+    memcpy(out, r, sizeof(r));
+}
+void quatRotate(const float q[4], const float v[3], float out[3]) {
+    float p[4] = {v[0], v[1], v[2], 0}, qc[4] = {-q[0], -q[1], -q[2], q[3]}, t[4];
+    quatMul(q, p, t);
+    quatMul(t, qc, t);
+    out[0] = t[0]; out[1] = t[1]; out[2] = t[2];
+}
+}  // namespace
+
+bool VROSceneRendererOpenXR::passthroughBackgroundTransform(int64_t monotonicNs, const float lensRotation[4],
+                                                            const float lensTranslation[3], const float K[4],
+                                                            int width, int height, float outH[9]) {
+    if (!_passthroughEnabled || width <= 0 || height <= 0 || K[0] <= 0 || K[1] <= 0) return false;
+    XrFovf fov;
+    float ipd;
+    {
+        std::lock_guard<std::mutex> lock(_eyeCacheMutex);
+        if (!_eyeCacheValid) return false;
+        fov = _leftEyeFov;
+        ipd = _ipd;
+    }
+    float head[7];
+    if (!locateHeadAtMonotonicNs(monotonicNs, head)) return false;
+
+    // Camera in the world (GL axes): head * lens * 180° about X, as the recorder poses it.
+    const float flip[4] = {1, 0, 0, 0};
+    float camQ[4], camT[3];
+    quatMul(head, lensRotation, camQ);
+    quatMul(camQ, flip, camQ);
+    quatRotate(head, lensTranslation, camT);
+    for (int i = 0; i < 3; ++i) camT[i] += head[4 + i];
+    float camQInv[4] = {-camQ[0], -camQ[1], -camQ[2], camQ[3]};
+
+    // The left eye: half the eye distance to the head's left, looking where the head looks.
+    const float eyeOffset[3] = {-ipd / 2, 0, 0};
+    float eyeT[3];
+    quatRotate(head, eyeOffset, eyeT);
+    for (int i = 0; i < 3; ++i) eyeT[i] += head[4 + i];
+
+    // Each corner of the recorded eye image, through a plane 2 m ahead, into the camera image.
+    const float kPlaneDistance = 2.0f;
+    const double ndc[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    double uv[4][2];
+    for (int c = 0; c < 4; ++c) {
+        float tx = std::tan(ndc[c][0] < 0 ? fov.angleLeft : fov.angleRight);
+        float ty = std::tan(ndc[c][1] < 0 ? fov.angleDown : fov.angleUp);
+        float pEye[3] = {tx * kPlaneDistance, ty * kPlaneDistance, -kPlaneDistance};
+        float pWorld[3];
+        quatRotate(head, pEye, pWorld);
+        for (int i = 0; i < 3; ++i) pWorld[i] += eyeT[i];
+        float rel[3] = {pWorld[0] - camT[0], pWorld[1] - camT[1], pWorld[2] - camT[2]};
+        float pCam[3];
+        quatRotate(camQInv, rel, pCam);
+        // GL camera axes to optical: Y and Z negated.
+        float x = pCam[0], y = -pCam[1], z = -pCam[2];
+        if (z <= 0.01f) return false;
+        uv[c][0] = (K[0] * x / z + K[2]) / width;
+        uv[c][1] = (K[1] * y / z + K[3]) / height;
+    }
+
+    // The homography taking the four NDC corners to their camera UVs (h33 = 1).
+    double A[8][9];
+    for (int c = 0; c < 4; ++c) {
+        double x = ndc[c][0], y = ndc[c][1], u = uv[c][0], v = uv[c][1];
+        double r1[9] = {x, y, 1, 0, 0, 0, -u * x, -u * y, u};
+        double r2[9] = {0, 0, 0, x, y, 1, -v * x, -v * y, v};
+        memcpy(A[2 * c], r1, sizeof(r1));
+        memcpy(A[2 * c + 1], r2, sizeof(r2));
+    }
+    for (int col = 0; col < 8; ++col) {
+        int piv = col;
+        for (int r = col + 1; r < 8; ++r) if (std::fabs(A[r][col]) > std::fabs(A[piv][col])) piv = r;
+        if (std::fabs(A[piv][col]) < 1e-12) return false;
+        if (piv != col) for (int k = 0; k < 9; ++k) std::swap(A[col][k], A[piv][k]);
+        for (int r = 0; r < 8; ++r) {
+            if (r == col) continue;
+            double f = A[r][col] / A[col][col];
+            for (int k = col; k < 9; ++k) A[r][k] -= f * A[col][k];
+        }
+    }
+    for (int i = 0; i < 8; ++i) outH[i] = (float) (A[i][8] / A[i][i]);
+    outH[8] = 1;
+    return true;
+}
+
 bool VROSceneRendererOpenXR::locateHeadAtMonotonicNs(int64_t monotonicNs, float out[7]) {
     if (!_xrConvertTimespecTimeToTime || _session == XR_NULL_HANDLE || _stageSpace == XR_NULL_HANDLE) {
         return false;
@@ -1447,6 +1542,18 @@ void VROSceneRendererOpenXR::renderFrame() {
     uint32_t    viewCount = 2;
     XrView      views[2]  = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
     XR_CHECK(xrLocateViews(_session, &locateInfo, &viewState, 2, &viewCount, views));
+
+    // What the capture's passthrough background needs: the recorded (left) eye's field of
+    // view and the distance between the eyes.
+    if ((viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) && viewCount == 2) {
+        std::lock_guard<std::mutex> lock(_eyeCacheMutex);
+        _leftEyeFov = views[0].fov;
+        float dx = views[1].pose.position.x - views[0].pose.position.x;
+        float dy = views[1].pose.position.y - views[0].pose.position.y;
+        float dz = views[1].pose.position.z - views[0].pose.position.z;
+        _ipd = std::sqrt(dx * dx + dy * dy + dz * dz);
+        _eyeCacheValid = true;
+    }
 
     // Drive the Quest MR (AR) session: query XR_EXT_plane_detection and fan
     // detected planes through the VROARScene anchor pipeline. Runs before

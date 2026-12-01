@@ -164,6 +164,15 @@ public class Renderer {
      * OpenXR renderer measures this, since there is no Android surface to size
      * against.
      */
+    /**
+     * @hide The homography (row-major 3x3) taking the recorded eye's NDC to a passthrough
+     * camera frame's UV, or null while passthrough is off. lens = [qx, qy, qz, qw, tx, ty, tz].
+     */
+    public float[] getPassthroughBackgroundTransform(long monotonicNs, float[] lens, float[] intrinsics,
+                                                     int width, int height) {
+        return nativePassthroughBackgroundTransform(mNativeRef, monotonicNs, lens, intrinsics, width, height);
+    }
+
     public int getEyeWidth() {
         return nativeGetEyeWidth(mNativeRef);
     }
@@ -412,6 +421,8 @@ public class Renderer {
     private native void nativeSetHandOcclusionMode(long nativeRenderer, boolean useMesh);
     private native void nativeSetHandOcclusionInflateMm(long nativeRenderer, float mm);
     private native int nativeGetEyeWidth(long nativeRenderer);
+    private native float[] nativePassthroughBackgroundTransform(long nativeRenderer, long monotonicNs,
+                                                                float[] lens, float[] intrinsics, int width, int height);
     private native int nativeGetEyeHeight(long nativeRenderer);
     private native void nativePerformARHitTestWithRayOpenXR(long nativeRenderer, float[] ray, ARHitTestListener callback);
     private native void nativePerformARHitTestWithOriginDestOpenXR(long nativeRenderer, float[] origin, float[] destination, ARHitTestListener callback);
