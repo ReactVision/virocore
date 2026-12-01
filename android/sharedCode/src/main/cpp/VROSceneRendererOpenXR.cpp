@@ -55,6 +55,7 @@ static constexpr const char *const kOptionalExtensions[] = {
     XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME, // eye-gaze ray as an onHover source (Quest Pro only)
     XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME, // hide the boundary while passthrough shows the room
     XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME,    // skinned hand mesh for hand occlusion (capsules without it)
+    XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME, // head pose at a passthrough camera frame's timestamp (recording)
 
     // CL-H: co-location. All three are needed and none of them is optional to
     // each other — an anchor has to be STORABLE before it can be SHARABLE, and
@@ -343,6 +344,8 @@ bool VROSceneRendererOpenXR::initOpenXR() {
                     _handAimExtAvailable = true;
                 if (strcmp(optExt, XR_EXT_PLANE_DETECTION_EXTENSION_NAME) == 0)
                     _planeDetectionAvailable = true;
+                if (strcmp(optExt, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME) == 0)
+                    _timespecConversionAvailable = true;
                 if (strcmp(optExt, XR_FB_SCENE_EXTENSION_NAME) == 0)
                     _fbSceneAvailable = true;
                 if (strcmp(optExt, XR_FB_SPATIAL_ENTITY_EXTENSION_NAME) == 0)
@@ -566,6 +569,16 @@ bool VROSceneRendererOpenXR::createSession() {
             _arSession.reset();
         } else {
             ALOGV("AR plane source: EXT=%d FB_scene=%d", (int)ext, (int)fb);
+        }
+        if (_arSession) {
+            // Recording pairs each passthrough camera frame with the head pose at its timestamp.
+            if (_timespecConversionAvailable) {
+                xrGetInstanceProcAddr(_instance, "xrConvertTimespecTimeToTimeKHR",
+                                      (PFN_xrVoidFunction *)&_xrConvertTimespecTimeToTime);
+            }
+            _arSession->setHeadLocator([this](int64_t ns, float out[7]) {
+                return locateHeadAtMonotonicNs(ns, out);
+            });
         }
     }
 
@@ -1025,7 +1038,48 @@ void VROSceneRendererOpenXR::onStop() {
     }
 }
 
+bool VROSceneRendererOpenXR::locateHeadAtMonotonicNs(int64_t monotonicNs, float out[7]) {
+    if (!_xrConvertTimespecTimeToTime || _session == XR_NULL_HANDLE || _stageSpace == XR_NULL_HANDLE) {
+        return false;
+    }
+    if (_headSpace == XR_NULL_HANDLE) {
+        XrReferenceSpaceCreateInfo refInfo = { XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
+        refInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+        refInfo.poseInReferenceSpace = { {0, 0, 0, 1}, {0, 0, 0} };
+        if (XR_FAILED(xrCreateReferenceSpace(_session, &refInfo, &_headSpace))) {
+            _headSpace = XR_NULL_HANDLE;
+            return false;
+        }
+    }
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(monotonicNs / 1000000000LL);
+    ts.tv_nsec = (long)(monotonicNs % 1000000000LL);
+    XrTime xrTime = 0;
+    if (XR_FAILED(_xrConvertTimespecTimeToTime(_instance, &ts, &xrTime))) {
+        return false;
+    }
+    XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+    if (XR_FAILED(xrLocateSpace(_headSpace, _stageSpace, xrTime, &loc))) {
+        return false;
+    }
+    const XrSpaceLocationFlags valid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    if ((loc.locationFlags & valid) != valid) {
+        return false;
+    }
+    out[0] = loc.pose.orientation.x; out[1] = loc.pose.orientation.y;
+    out[2] = loc.pose.orientation.z; out[3] = loc.pose.orientation.w;
+    out[4] = loc.pose.position.x;    out[5] = loc.pose.position.y;    out[6] = loc.pose.position.z;
+    return true;
+}
+
 void VROSceneRendererOpenXR::onDestroy() {
+    if (_arSession) {
+        _arSession->setHeadLocator(nullptr);
+    }
+    if (_headSpace != XR_NULL_HANDLE) {
+        xrDestroySpace(_headSpace);
+        _headSpace = XR_NULL_HANDLE;
+    }
     onStop();
     if (_inputController) {
         _inputController->destroyHandTrackers();

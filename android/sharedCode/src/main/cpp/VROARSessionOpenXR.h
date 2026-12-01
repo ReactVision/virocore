@@ -27,6 +27,8 @@
 #define ANDROID_VROARSESSIONOPENXR_H
 
 #include <map>
+#include <functional>
+#include <mutex>
 #include <memory>
 #include <chrono>
 #include <vector>
@@ -84,6 +86,20 @@ public:
 
     /* The renderer replaced the base space (an app's recentre): room planes are located again in it. */
     void replaceBaseSpace(XrSpace baseSpace);
+
+    /*
+     Where the head was at a CLOCK_MONOTONIC time, in the session's world:
+     out = [qx, qy, qz, qw, px, py, pz]. Set by the renderer, which owns the
+     spaces; recording uses it to pose passthrough camera frames.
+     */
+    void setHeadLocator(std::function<bool(int64_t, float *)> locator) {
+        std::lock_guard<std::mutex> lock(_headLocatorMutex);
+        _headLocator = std::move(locator);
+    }
+    bool locateHeadAtMonotonicNs(int64_t monotonicNs, float out[7]) {
+        std::lock_guard<std::mutex> lock(_headLocatorMutex);
+        return _headLocator && _headLocator(monotonicNs, out);
+    }
 
     // ── Hit testing ────────────────────────────────────────────────────────────
     /*
@@ -161,6 +177,8 @@ public:
 private:
 
     // ── OpenXR handles (not owned — owned by VROSceneRendererOpenXR) ───────────
+    std::function<bool(int64_t, float *)> _headLocator;
+    std::mutex _headLocatorMutex;
     XrInstance _instance    = XR_NULL_HANDLE;
     XrSession  _session     = XR_NULL_HANDLE;
     XrSpace    _baseSpace    = XR_NULL_HANDLE;

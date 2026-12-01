@@ -46,6 +46,7 @@
 #include "VROARImageTargetAndroid.h"
 #include "arcore/ARUtils_JNI.h"
 #include "VROARFrame.h"
+#include "VROARSessionOpenXR.h"
 
 #if VRO_PLATFORM_ANDROID
 #define VRO_METHOD(return_type, method_name) \
@@ -2560,6 +2561,35 @@ VRO_METHOD(jfloat, nativeGetSemanticLabelFraction)(VRO_ARGS
         }
     }
     return 0.0f;
+}
+
+// Whether this scene runs on a headset's OpenXR session (Quest), where recording
+// takes its frames from the passthrough camera instead of the AR session.
+VRO_METHOD(VRO_BOOL, nativeIsOpenXRSession)(VRO_ARGS
+                                            VRO_REF(VROARSceneController) sceneController_j) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    return scene && std::dynamic_pointer_cast<VROARSessionOpenXR>(scene->getARSession()) != nullptr;
+}
+
+// The head pose at a CLOCK_MONOTONIC time: [qx, qy, qz, qw, px, py, pz] in the
+// scene's world, or null when the headset cannot say.
+VRO_METHOD(jfloatArray, nativeLocateHeadAt)(VRO_ARGS
+                                            VRO_REF(VROARSceneController) sceneController_j,
+                                            jlong monotonicNs) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSessionOpenXR> session = scene ?
+        std::dynamic_pointer_cast<VROARSessionOpenXR>(scene->getARSession()) : nullptr;
+    float pose[7];
+    if (!session || !session->locateHeadAtMonotonicNs((int64_t) monotonicNs, pose)) {
+        return nullptr;
+    }
+    jfloatArray result = env->NewFloatArray(7);
+    if (result) {
+        env->SetFloatArrayRegion(result, 0, 7, pose);
+    }
+    return result;
 }
 
 /*

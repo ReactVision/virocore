@@ -539,6 +539,9 @@ public class ARScene extends Scene {
     // this class only bridges native's per-frame calls to it.
     // stopRecording() may run off the UI thread.
     private volatile com.viro.core.internal.ARSessionRecorder mSessionRecorder;
+    // On a headset (OpenXR session), the frames come from the passthrough camera.
+    private volatile com.viro.core.internal.PassthroughRecordingSource mPassthroughSource;
+    private volatile boolean mPassthroughRecording;
     // Start and stop run on their own threads; taking or setting mSessionRecorder under this lock makes
     // each stop own one recorder, so a second stop answers "Not recording" as on iOS.
     private final Object mRecorderLock = new Object();
@@ -1155,7 +1158,54 @@ public class ARScene extends Scene {
             return;
         }
         mRecordingStartListener = listener;
+        if (nativeIsOpenXRSession(mNativeRef)) {
+            startPassthroughRecording(context, recorder, depth);
+            return;
+        }
         nativeStartRecording(mNativeRef, outputDir, depth);
+    }
+
+    /*
+     Quest: the session has no camera image of its own, so the left passthrough camera
+     records, each frame posed with the head pose at its exposure time. No depth.
+     */
+    private void startPassthroughRecording(Context context,
+                                           final com.viro.core.internal.ARSessionRecorder recorder,
+                                           boolean depth) {
+        if (depth) {
+            Log.w("Viro", "A headset recording has no depth; recording without it");
+        }
+        final com.viro.core.internal.PassthroughRecordingSource source =
+                new com.viro.core.internal.PassthroughRecordingSource(context, recorder,
+                        ns -> mNativeRef == 0 ? null : nativeLocateHeadAt(mNativeRef, ns),
+                        new com.viro.core.internal.PassthroughRecordingSource.Listener() {
+                            private boolean mStarted;
+                            @Override public void onStarted() {
+                                mStarted = true;
+                                mPassthroughRecording = true;
+                                onRecordingStartSuccess(false);
+                            }
+                            @Override public void onError(String message) {
+                                if (mStarted) {
+                                    // Mid-recording: the recording stays, with what it got.
+                                    if (mNativeRef != 0) nativeReportRecordingError(mNativeRef, message);
+                                    return;
+                                }
+                                stopPassthroughSource();
+                                onRecordingStartFailure(message);
+                            }
+                        });
+        mPassthroughSource = source;
+        source.start();
+    }
+
+    private void stopPassthroughSource() {
+        com.viro.core.internal.PassthroughRecordingSource source = mPassthroughSource;
+        mPassthroughSource = null;
+        mPassthroughRecording = false;
+        if (source != null) {
+            source.stop();
+        }
     }
 
     /**
@@ -1167,6 +1217,7 @@ public class ARScene extends Scene {
      */
     public RecordingResult stopRecording() {
         // The recorder is Java-side, so it still stops after dispose.
+        stopPassthroughSource();
         if (mNativeRef != 0) nativeStopRecording(mNativeRef);
         com.viro.core.internal.ARSessionRecorder recorder;
         synchronized (mRecorderLock) {
@@ -1188,6 +1239,10 @@ public class ARScene extends Scene {
         if (mNativeRef == 0) {
             return false;
         }
+        if (nativeIsOpenXRSession(mNativeRef)) {
+            // The passthrough camera; whether this headset has one, start() finds out.
+            return !depth;
+        }
         return nativeIsRecordingSupported(mNativeRef, depth);
     }
 
@@ -1195,6 +1250,9 @@ public class ARScene extends Scene {
     public RecordingStatus getRecordingStatus() {
         if (mNativeRef == 0) {
             return RecordingStatus.UNSUPPORTED;
+        }
+        if (nativeIsOpenXRSession(mNativeRef)) {
+            return mPassthroughRecording ? RecordingStatus.RECORDING : RecordingStatus.NONE;
         }
         int ordinal = nativeGetRecordingStatus(mNativeRef);
         RecordingStatus[] values = RecordingStatus.values();
@@ -2659,6 +2717,8 @@ public class ARScene extends Scene {
     private native void nativeStartRecording(long sceneControllerRef, String outputDir, boolean depth);
     private native void nativeStopRecording(long sceneControllerRef);
     private native int nativeGetRecordingStatus(long sceneControllerRef);
+    private native boolean nativeIsOpenXRSession(long sceneControllerRef);
+    private native float[] nativeLocateHeadAt(long sceneControllerRef, long monotonicNs);
     private native boolean nativeIsRecordingSupported(long sceneControllerRef, boolean depth);
     private native void nativeReportRecordingError(long sceneControllerRef, String error);
 
