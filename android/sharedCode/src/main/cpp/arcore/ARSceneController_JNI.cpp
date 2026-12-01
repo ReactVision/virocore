@@ -2592,6 +2592,40 @@ VRO_METHOD(jfloatArray, nativeLocateHeadAt)(VRO_ARGS
     return result;
 }
 
+// A passthrough camera frame for the headset's image targets (luma plane, the camera's
+// pose [qx, qy, qz, qw, px, py, pz] and its intrinsics). Runs the search on the calling
+// (camera) thread; anchors move on the renderer thread. Returns how many were found.
+VRO_METHOD(jint, nativeProcessCameraFrame)(VRO_ARGS
+                                           VRO_REF(VROARSceneController) sceneController_j,
+                                           jbyteArray y_j, jint width, jint height, jint stride,
+                                           jfloatArray pose_j, jfloat fx, jfloat fy, jfloat cx, jfloat cy) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSessionOpenXR> session = scene ?
+        std::dynamic_pointer_cast<VROARSessionOpenXR>(scene->getARSession()) : nullptr;
+    if (!session || !y_j || !pose_j || env->GetArrayLength(pose_j) < 7) {
+        return 0;
+    }
+    if ((jlong) env->GetArrayLength(y_j) < (jlong) stride * (height - 1) + width) {
+        return 0;
+    }
+    float pose[7];
+    env->GetFloatArrayRegion(pose_j, 0, 7, pose);
+    jbyte *y = env->GetByteArrayElements(y_j, nullptr);
+    int found = session->processCameraFrame((const uint8_t *) y, width, height, stride, pose, fx, fy, cx, cy);
+    env->ReleaseByteArrayElements(y_j, y, JNI_ABORT);
+    return found;
+}
+
+VRO_METHOD(VRO_BOOL, nativeHasImageTargets)(VRO_ARGS
+                                            VRO_REF(VROARSceneController) sceneController_j) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSessionOpenXR> session = scene ?
+        std::dynamic_pointer_cast<VROARSessionOpenXR>(scene->getARSession()) : nullptr;
+    return session && session->hasImageTargets();
+}
+
 /*
  The frame's whole depth map, packed as one float array so the copy crosses JNI once:
  [width, height, confidenceWidth, confidenceHeight, fx, fy, cx, cy, cameraToWorld[16],

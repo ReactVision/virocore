@@ -610,6 +610,8 @@ public class ARScene extends Scene {
      */
     @Override
     public void dispose() {
+        stopHeadsetImageTracking();
+        stopPassthroughSource();
         super.dispose();
         if (mNativeARDelegateRef != 0) {
             nativeDestroyARSceneDelegate(mNativeARDelegateRef);
@@ -901,6 +903,7 @@ public class ARScene extends Scene {
     public void addARImageTarget(ARImageTarget target) {
         if (mNativeRef == 0) return;
         nativeAddARImageTarget(mNativeRef, target.getNativeRef());
+        startHeadsetImageTracking();
     }
 
     /**
@@ -991,6 +994,7 @@ public class ARScene extends Scene {
     public void addARImageTargetDeclarative(ARImageTarget target) {
         if (mNativeRef == 0) return;
         nativeAddARImageTargetDeclarative(mNativeRef, target.getNativeRef());
+        startHeadsetImageTracking();
     }
     //#ENDIF
 
@@ -1197,6 +1201,74 @@ public class ARScene extends Scene {
                         });
         mPassthroughSource = source;
         source.start();
+    }
+
+    // ── Image targets on a headset ──────────────────────────────────────────
+    //
+    // A headset's runtime tracks no images, so the passthrough camera's frames are searched
+    // for the scene's targets (VROARSessionOpenXR::processCameraFrame) a few times a second,
+    // and a found target places its image anchor like ARCore's would.
+
+    private static final long IMAGE_SEARCH_INTERVAL_NS = 150_000_000L;
+    private volatile Context mHeadsetContext;
+    private com.viro.core.internal.PassthroughCameraFeed.Listener mImageTrackingListener;
+
+    /** Set by ViroViewOpenXR when this scene runs on a headset. */
+    void setHeadsetContext(Context context) {
+        mHeadsetContext = context == null ? null : context.getApplicationContext();
+        // Targets added before the scene reached the headset start searching now.
+        if (mNativeRef != 0 && nativeIsOpenXRSession(mNativeRef) && nativeHasImageTargets(mNativeRef)) {
+            startHeadsetImageTracking();
+        }
+    }
+
+    private synchronized void startHeadsetImageTracking() {
+        Context context = mHeadsetContext;
+        if (mImageTrackingListener != null || context == null || mNativeRef == 0 || !nativeIsOpenXRSession(mNativeRef)) {
+            return;
+        }
+        mImageTrackingListener = new com.viro.core.internal.PassthroughCameraFeed.Listener() {
+            private long mLastSearchNs = Long.MIN_VALUE;
+
+            @Override
+            public void onFrame(android.media.Image image, long monotonicNs,
+                                com.viro.core.internal.PassthroughCameraFeed feed) {
+                long ref = mNativeRef;
+                if (ref == 0 || (mLastSearchNs != Long.MIN_VALUE && monotonicNs - mLastSearchNs < IMAGE_SEARCH_INTERVAL_NS)) {
+                    return;
+                }
+                if (!nativeHasImageTargets(ref)) {
+                    return;
+                }
+                float[] head = nativeLocateHeadAt(ref, monotonicNs);
+                if (head == null) {
+                    return;
+                }
+                mLastSearchNs = monotonicNs;
+                float[] pose = feed.cameraPose(head);
+                float[] k = feed.intrinsics();
+                android.media.Image.Plane luma = image.getPlanes()[0];
+                nativeProcessCameraFrame(ref, com.viro.core.internal.PassthroughCameraFeed.bytes(luma.getBuffer()),
+                        image.getWidth(), image.getHeight(), luma.getRowStride(), pose, k[0], k[1], k[2], k[3]);
+            }
+
+            @Override
+            public void onError(String message) {
+                Log.w("Viro", "Image targets on this headset need its passthrough camera: " + message);
+                synchronized (ARScene.this) {
+                    mImageTrackingListener = null;
+                }
+            }
+        };
+        com.viro.core.internal.PassthroughCameraFeed.get(context).addListener(mImageTrackingListener);
+    }
+
+    private synchronized void stopHeadsetImageTracking() {
+        Context context = mHeadsetContext;
+        if (mImageTrackingListener != null && context != null) {
+            com.viro.core.internal.PassthroughCameraFeed.get(context).removeListener(mImageTrackingListener);
+        }
+        mImageTrackingListener = null;
     }
 
     private void stopPassthroughSource() {
@@ -2719,6 +2791,9 @@ public class ARScene extends Scene {
     private native int nativeGetRecordingStatus(long sceneControllerRef);
     private native boolean nativeIsOpenXRSession(long sceneControllerRef);
     private native float[] nativeLocateHeadAt(long sceneControllerRef, long monotonicNs);
+    private native int nativeProcessCameraFrame(long sceneControllerRef, byte[] y, int width, int height,
+                                                int stride, float[] cameraPose, float fx, float fy, float cx, float cy);
+    private native boolean nativeHasImageTargets(long sceneControllerRef);
     private native boolean nativeIsRecordingSupported(long sceneControllerRef, boolean depth);
     private native void nativeReportRecordingError(long sceneControllerRef, String error);
 

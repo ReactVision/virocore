@@ -19,6 +19,11 @@
 #include "VROMatrix4f.h"
 #include "VROQuaternion.h"
 #include "VROVector3f.h"
+#include "VROARImageAnchor.h"
+#include "VROARImageTargetAndroid.h"
+#include "VROImageAndroid.h"
+#include "VROImageTrackerORB.h"
+#include "VROPlatformUtil.h"
 
 #undef LOG_TAG
 #define LOG_TAG "VROARSessionOpenXR"
@@ -998,4 +1003,153 @@ std::shared_ptr<VROARPlaneAnchor> VROARSessionOpenXR::buildPlaneFromSpace(XrSpac
 
     ALOGV("scene plane: label='%s' %.2fx%.2f m", label.c_str(), w, h);
     return anchor;
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Image targets from the passthrough camera
+// ──────────────────────────────────────────────────────────────────────────────
+
+struct VROARSessionOpenXR::ImageTargetState {
+    std::shared_ptr<VROARImageTarget> target;
+    std::unique_ptr<VROImageTrackerORB> tracker;
+    std::shared_ptr<VROARImageAnchor> anchor;   // set on first detection
+    std::string id;
+};
+
+void VROARSessionOpenXR::addARImageTarget(std::shared_ptr<VROARImageTarget> target) {
+    std::shared_ptr<VROARImageTargetAndroid> androidTarget =
+        std::dynamic_pointer_cast<VROARImageTargetAndroid>(target);
+    std::shared_ptr<VROImageAndroid> image = androidTarget ?
+        std::dynamic_pointer_cast<VROImageAndroid>(androidTarget->getImage()) : nullptr;
+    if (!image) {
+        ALOGW("Image target without a bitmap; targets from an image database are not tracked on a headset");
+        return;
+    }
+    size_t length = 0, stride = 0;
+    unsigned char *gray = image->getGrayscaleData(&length, &stride);
+    if (!gray || length == 0) {
+        ALOGW("Image target: could not read its pixels");
+        return;
+    }
+    VROGrayImage gi;
+    gi.data = gray;
+    gi.width = image->getWidth();
+    gi.height = image->getHeight();
+    gi.stride = (int) stride;
+    auto state = std::make_shared<ImageTargetState>();
+    state->target = target;
+    state->tracker.reset(new VROImageTrackerORB(gi, target->getPhysicalWidth()));
+    state->id = androidTarget->getId().empty() ? std::to_string((unsigned long long) (uintptr_t) target.get())
+                                               : androidTarget->getId();
+    // gray belongs to the image (it keeps its grayscale copy); the tracker copied what it needs.
+    if (!state->tracker->isTrackable()) {
+        ALOGW("Image target %s has too little texture to be tracked", state->id.c_str());
+    }
+    target->initWithTrackingImpl(VROImageTrackingImpl::ARCore);
+    std::lock_guard<std::mutex> lock(_imageTargetsMutex);
+    _imageTargets.push_back(state);
+}
+
+void VROARSessionOpenXR::removeARImageTarget(std::shared_ptr<VROARImageTarget> target) {
+    std::shared_ptr<VROARImageAnchor> anchor;
+    {
+        std::lock_guard<std::mutex> lock(_imageTargetsMutex);
+        for (auto it = _imageTargets.begin(); it != _imageTargets.end(); ++it) {
+            if ((*it)->target == target) {
+                anchor = (*it)->anchor;
+                _imageTargets.erase(it);
+                break;
+            }
+        }
+    }
+    if (anchor) {
+        removeAnchor(anchor);
+    }
+}
+
+bool VROARSessionOpenXR::hasImageTargets() const {
+    std::lock_guard<std::mutex> lock(_imageTargetsMutex);
+    return !_imageTargets.empty();
+}
+
+int VROARSessionOpenXR::processCameraFrame(const uint8_t *y, int width, int height, int stride,
+                                           const float cameraPose[7], float fx, float fy, float cx, float cy) {
+    std::vector<std::shared_ptr<ImageTargetState>> targets;
+    {
+        std::lock_guard<std::mutex> lock(_imageTargetsMutex);
+        targets = _imageTargets;
+    }
+    if (targets.empty() || !y) return 0;
+
+    // Search a frame about 640 pixels wide: the camera's 1280 doubles the cost for no
+    // gain at the distances a marker is read from.
+    std::vector<uint8_t> half;
+    VROGrayImage frame;
+    if (width > 800) {
+        int hw = width / 2, hh = height / 2;
+        half.resize((size_t) hw * hh);
+        for (int r = 0; r < hh; ++r) {
+            const uint8_t *a = y + (size_t) (2 * r) * stride, *b = a + stride;
+            for (int c = 0; c < hw; ++c) {
+                half[(size_t) r * hw + c] = (uint8_t) ((a[2 * c] + a[2 * c + 1] + b[2 * c] + b[2 * c + 1] + 2) >> 2);
+            }
+        }
+        frame.data = half.data(); frame.width = hw; frame.height = hh; frame.stride = hw;
+        fx *= 0.5f; fy *= 0.5f; cx = (cx + 0.5f) * 0.5f - 0.5f; cy = (cy + 0.5f) * 0.5f - 0.5f;
+    } else {
+        frame.data = y; frame.width = width; frame.height = height; frame.stride = stride;
+    }
+
+    VROQuaternion q(cameraPose[0], cameraPose[1], cameraPose[2], cameraPose[3]);
+    VROMatrix4f cameraToWorld = q.getMatrix();
+    cameraToWorld[12] = cameraPose[4];
+    cameraToWorld[13] = cameraPose[5];
+    cameraToWorld[14] = cameraPose[6];
+
+    int found = 0;
+    for (const auto &state : targets) {
+        VROImageTrackerResult r = state->tracker->find(frame, fx, fy, cx, cy);
+        if (!r.found) continue;
+        ++found;
+        // Anchor axes in the camera's optical frame: X along the image's width, Y out of
+        // the image towards the viewer, Z down the image (ARCore's augmented-image
+        // convention, which the image markers expect). Then optical → GL camera axes
+        // (Y and Z negated), then into the world.
+        const auto &R = r.rotation;
+        float ax[3] = {R[0], R[3], R[6]};
+        float ay[3] = {-R[2], -R[5], -R[8]};
+        float az[3] = {R[1], R[4], R[7]};
+        VROMatrix4f local;
+        local[0] = ax[0];  local[1] = -ax[1]; local[2] = -ax[2];  local[3] = 0;
+        local[4] = ay[0];  local[5] = -ay[1]; local[6] = -ay[2];  local[7] = 0;
+        local[8] = az[0];  local[9] = -az[1]; local[10] = -az[2]; local[11] = 0;
+        local[12] = r.translation[0]; local[13] = -r.translation[1]; local[14] = -r.translation[2]; local[15] = 1;
+        VROMatrix4f world = cameraToWorld.multiply(local);
+
+        std::weak_ptr<VROARSessionOpenXR> self_w = shared_from_this();
+        std::shared_ptr<ImageTargetState> st = state;
+        VROPlatformDispatchAsyncRenderer([self_w, st, world] {
+            std::shared_ptr<VROARSessionOpenXR> self = self_w.lock();
+            if (!self) return;
+            {
+                std::lock_guard<std::mutex> lock(self->_imageTargetsMutex);
+                if (std::find(self->_imageTargets.begin(), self->_imageTargets.end(), st) == self->_imageTargets.end()) {
+                    return;   // removed meanwhile
+                }
+            }
+            bool isNew = !st->anchor;
+            if (isNew) {
+                st->anchor = std::make_shared<VROARImageAnchor>(st->target, VROARImageTrackingMethod::Tracking);
+                st->anchor->setId(st->id);
+                st->target->setAnchor(st->anchor);
+            }
+            st->anchor->setTransform(world);
+            if (isNew) {
+                self->addAnchor(st->anchor);
+            } else {
+                self->updateAnchor(st->anchor);
+            }
+        });
+    }
+    return found;
 }
