@@ -122,11 +122,25 @@ private:
     bool _toggled;
 };
 
+// The shortest time between two drawn frames, in ms; 0 draws on every display
+// frame. Set by viroSetMaxFrameRate.
+static double sMinFrameInterval = 0;
+static double sNextFrameTime = 0;
+
 // emscripten_set_main_loop requires a plain C-style callback.
 static void VROSceneWebMainLoop() {
-    if (sInstance != nullptr) {
-        sInstance->drawFrame();
+    if (sInstance == nullptr) return;
+    if (sMinFrameInterval > 0) {
+        // Display frames arrive a little early or late, so one within a few ms
+        // of its slot is drawn. Slots advance by the interval, not from the time
+        // drawn, or a cap that does not divide the display rate would round down
+        // to one that does (24 fps for 30 on a 72 Hz display).
+        double now = emscripten_get_now();
+        if (now < sNextFrameTime - 4) return;
+        sNextFrameTime = now - sNextFrameTime > sMinFrameInterval ? now + sMinFrameInterval
+                                                                   : sNextFrameTime + sMinFrameInterval;
     }
+    sInstance->drawFrame();
 }
 
 VROSceneWeb::VROSceneWeb(std::string canvasSelector, int width, int height) :
@@ -574,6 +588,12 @@ static void setViroSceneSize(int width, int height) {
     if (sScene) {
         sScene->setSize(width, height);
     }
+}
+
+// Draw at most `fps` frames a second; 0 or less draws on every display frame.
+// A skipped display frame keeps the previous picture on the canvas.
+static void viroSetMaxFrameRate(float fps) {
+    sMinFrameInterval = fps > 0 ? 1000.0 / fps : 0;
 }
 
 // Stops drawing for good: a disposed renderer, or one whose WebGL context was
@@ -3144,6 +3164,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroSetCollisionCallback", &viroSetCollisionCallback);
     emscripten::function("viroOnTouch", &viroOnTouch);
     emscripten::function("viroStopMainLoop", &viroStopMainLoop);
+    emscripten::function("viroSetMaxFrameRate", &viroSetMaxFrameRate);
     emscripten::function("viroOnPinch", &viroOnPinch);
     emscripten::function("viroOnPointerHover", &viroOnPointerHover);
     emscripten::function("viroOnRotate", &viroOnRotate);
