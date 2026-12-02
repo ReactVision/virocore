@@ -60,6 +60,18 @@ VROSkeleton::VROSkeleton(std::vector<std::shared_ptr<VROBone>> bones) {
     }
 }
 
+void VROSkeleton::captureRestPose() {
+    for (std::shared_ptr<VROBone> &bone : _bones) {
+        bone->captureRestTransform();
+    }
+}
+
+void VROSkeleton::resetToRestPose() {
+    for (std::shared_ptr<VROBone> &bone : _bones) {
+        bone->resetToRestTransform();
+    }
+}
+
 void VROSkeleton::setSkinnerRootNode(std::shared_ptr<VRONode> modelRootNode) {
     _modelRootNode_w = modelRootNode;
 

@@ -1254,6 +1254,41 @@ public class Node implements EventDelegate.EventDelegateCallback {
         return new Animation(executable, this);
     }
 
+    /**
+     * Record this Node's current position, rotation and scale as its rest pose, along with the
+     * morph target weights and skeleton of its geometry. {@link #resetToRestPose()} returns the
+     * Node to it. Nodes loaded from a 3D model (glTF, FBX) are captured as they load, so a model
+     * rests in the pose it loaded in.
+     * <p>
+     * Runs on the rendering thread, in order with this Node's other updates and animations.
+     *
+     * @param recursive True to capture every Node below this one as well.
+     */
+    public void captureRestPose(boolean recursive) {
+        nativeCaptureRestPose(mNativeRef, recursive);
+    }
+
+    /**
+     * Return this Node to its rest pose at once, without animating: its rest position, rotation
+     * and scale if it has one (see {@link #captureRestPose(boolean)}), the rest morph weights and
+     * skeleton of its geometry, and the same for every child that has a rest pose, recursively.
+     * A skinned model's skeleton rests in its bind pose.
+     * <p>
+     * Runs on the rendering thread, in order with this Node's other updates: terminate the
+     * animations driving the Node first, or they write over the reset on their next frame.
+     */
+    public void resetToRestPose() {
+        nativeResetToRestPose(mNativeRef);
+    }
+
+    /**
+     * Forget this Node's own rest position, rotation and scale (its children keep theirs), so
+     * that {@link #resetToRestPose()} no longer moves it.
+     */
+    public void clearRestPose() {
+        nativeClearRestPose(mNativeRef);
+    }
+
 // +---------------------------------------------------------------------------+
 // | PHYSICS
 // +---------------------------------------------------------------------------+
@@ -1789,6 +1824,9 @@ public class Node implements EventDelegate.EventDelegateCallback {
     private native float[] nativeGetBoundingBox(long boundingBox);
     private native float[] nativeGetBoundingBoxLocal(long boundingBox);
     private native String[] nativeGetAnimationKeys(long nodeReference);
+    private native void nativeCaptureRestPose(long nodeReference, boolean recursive);
+    private native void nativeResetToRestPose(long nodeReference);
+    private native void nativeClearRestPose(long nodeReference);
     private native void nativeSetTag(long nodeReference, String tag);
     private native void nativeSetCamera(long nodeReference, long cameraReference);
     private native void nativeClearCamera(long nodeReference);

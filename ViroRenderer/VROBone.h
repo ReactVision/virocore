@@ -86,7 +86,8 @@ public:
         _name(name),
         _localTransform(localTransform),
         _bindTransform(bindTransform),
-        _transformType(VROBoneTransformType::Legacy) {
+        _transformType(VROBoneTransformType::Legacy),
+        _restTransformType(VROBoneTransformType::Legacy) {
     }
     virtual ~VROBone() {}
     
@@ -95,6 +96,21 @@ public:
      are injected by skeletal animations as they are run.
      */
     void setTransform(VROMatrix4f transform, VROBoneTransformType type = VROBoneTransformType::Legacy);
+
+    /*
+     The rest transform is the transform this bone returns to when its skeleton is reset
+     (VROSkeleton::resetToRestPose). Until captured it is the identity, of Legacy type,
+     which is the bind pose: the skinner leaves every vertex where the geometry encodes it.
+     A loader that poses the skeleton before any animation runs captures that pose instead.
+     */
+    void captureRestTransform() {
+        _restTransform = _transform;
+        _restTransformType = _transformType;
+    }
+    void resetToRestTransform() {
+        _transform = _restTransform;
+        _transformType = _restTransformType;
+    }
 
     /*
      Returns the index of this bone within the skeleton.
@@ -194,6 +210,12 @@ private:
      details. Defaults to Legacy.
      */
     VROBoneTransformType _transformType;
+
+    /*
+     The transform and type this bone returns to on a reset. See captureRestTransform().
+     */
+    VROMatrix4f _restTransform;
+    VROBoneTransformType _restTransformType;
 
     /*
      The binding transformation to use when moving from model space into bone local

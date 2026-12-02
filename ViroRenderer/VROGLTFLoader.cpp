@@ -2369,8 +2369,10 @@ void VROGLTFLoader::injectGLTF(std::shared_ptr<VRONode> gltfNode,
                              std::function<void(std::shared_ptr<VRONode> node, bool success)> onFinish) {
     if (gltfNode) {
         // The top-level glTF Node is a dummy; all of the data is stored in the children, so we
-        // simply transfer those children over to the destination node
+        // simply transfer those children over to the destination node. Each is captured as
+        // it loaded first: that is the rest pose a reset returns the model to.
         for (std::shared_ptr<VRONode> child : gltfNode->getChildNodes()) {
+            child->captureRestPose(true);
             rootNode->addChildNode(child);
         }
 
