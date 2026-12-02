@@ -25,13 +25,15 @@
 //  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include "VROAudioPlayerAndroid.h"
+#include "VROPlatformUtil.h"
 
 VROAudioPlayerAndroid::VROAudioPlayerAndroid(std::string fileName) :
-    _fileName(fileName) {
+    _fileName(fileName), _ownerThread(std::this_thread::get_id()) {
     _player = new VROAVPlayer();
 }
 
-VROAudioPlayerAndroid::VROAudioPlayerAndroid(std::shared_ptr<VROSoundData> data) {
+VROAudioPlayerAndroid::VROAudioPlayerAndroid(std::shared_ptr<VROSoundData> data) :
+    _ownerThread(std::this_thread::get_id()) {
     _player = new VROAVPlayer();
     _data = data;
 }
@@ -118,9 +120,23 @@ void VROAudioPlayerAndroid::onError(std::string error) {
 #pragma mark - VROSoundDataDelegate
 
 void VROAudioPlayerAndroid::dataIsReady() {
-    if (_player) {
-        _player->setDataSourceURL(_data->getLocalFilePath().c_str());
+    // Ready at once on the thread that drives the player (data loaded already), or
+    // later from the thread its load finished on: a bundled resource is copied on a
+    // background thread, like a download. The media player is not to be driven from
+    // there, so that case hops to the application thread.
+    if (std::this_thread::get_id() == _ownerThread) {
+        if (_player) {
+            _player->setDataSourceURL(_data->getLocalFilePath().c_str());
+        }
+        return;
     }
+    std::weak_ptr<VROAudioPlayerAndroid> weakSelf = shared_from_this();
+    VROPlatformDispatchAsyncApplication([weakSelf] {
+        std::shared_ptr<VROAudioPlayerAndroid> self = weakSelf.lock();
+        if (self && self->_player && self->_data) {
+            self->_player->setDataSourceURL(self->_data->getLocalFilePath().c_str());
+        }
+    });
 }
 
 void VROAudioPlayerAndroid::dataError(std::string error) {
