@@ -118,6 +118,7 @@ public class ViroViewOpenXR extends ViroView {
     private StartupListener mStartupListener;
     private volatile InputFocusListener mInputFocusListener;
     private volatile RoomMoveListener mRoomMoveListener;
+    private volatile HandUpdateListener mHandUpdateListener;
     private Application mApplication; // for unregistering ActivityLifecycleCallbacks
     private boolean mResumed = false;  // tracks renderer.onResume / onPause balance
     private ViroMediaRecorder mMediaRecorder; // lazily created; see getRecorder()
@@ -129,6 +130,7 @@ public class ViroViewOpenXR extends ViroView {
     // Boolean (nullable) so "never set" is distinguishable from "set to false".
     private Boolean mPendingPassthroughEnabled = null;
     private Boolean mPendingHandTrackingEnabled = null;
+    private boolean mHandUpdateEnabled = false;
     // {opacity, edgeR, edgeG, edgeB, edgeA} or null if never set.
     private float[] mPendingPassthroughStyle = null;
     private Boolean mPendingHandOcclusionEnabled = null;
@@ -254,6 +256,9 @@ public class ViroViewOpenXR extends ViroView {
         }
         if (mPendingHandTrackingEnabled != null) {
             mNativeRenderer.setHandTrackingEnabled(mPendingHandTrackingEnabled);
+        }
+        if (mHandUpdateEnabled) {
+            mNativeRenderer.setHandUpdateEnabled(true);
         }
         if (mPendingPassthroughStyle != null) {
             float[] s = mPendingPassthroughStyle;
@@ -845,6 +850,55 @@ public class ViroViewOpenXR extends ViroView {
 
     public void setRoomMoveListener(RoomMoveListener listener) {
         mRoomMoveListener = listener;
+    }
+
+    /**
+     * Called by native code on the UI thread with the newest hand joints, at
+     * most 30 times a second. A hand that is not tracked is null.
+     *
+     * @hide
+     */
+    void onNativeHandUpdate(float[] left, float[] right) {
+        HandUpdateListener listener = mHandUpdateListener;
+        if (listener != null) {
+            listener.onHandUpdate(left, right);
+        }
+    }
+
+    /**
+     * Told on the UI thread where the tracked hands' joints are, at most 30
+     * times a second while either hand is tracked, and once when neither is
+     * any longer. Updates the UI thread has not taken yet are replaced by the
+     * newest, never queued.
+     * <p>
+     * A hand that is not tracked is null. A tracked hand is {@link #HAND_JOINT_COUNT}
+     * joints in XR_EXT_hand_tracking order from the wrist (wrist; thumb
+     * metacarpal, proximal, distal, tip; then index, middle, ring and little
+     * metacarpal, proximal, intermediate, distal, tip; the palm is left out),
+     * each as x, y, z in metres in scene coordinates and its radius in metres:
+     * {@link #HAND_JOINT_COUNT} times 4 floats.
+     */
+    public interface HandUpdateListener {
+        void onHandUpdate(float[] left, float[] right);
+    }
+
+    /** Joints in each hand of a {@link HandUpdateListener} update. */
+    public static final int HAND_JOINT_COUNT = 25;
+
+    /**
+     * Set the listener for hand joints, or null to stop them. While no listener
+     * is set the renderer neither copies nor sends any joints.
+     */
+    public void setHandUpdateListener(HandUpdateListener listener) {
+        mHandUpdateListener = listener;
+        boolean enabled = listener != null;
+        if (enabled == mHandUpdateEnabled) {
+            return;
+        }
+        mHandUpdateEnabled = enabled;
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setHandUpdateEnabled(enabled);
+        }
     }
 
     /**
