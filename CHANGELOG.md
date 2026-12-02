@@ -8,7 +8,7 @@
 
 ### Changed
 
-- **Quest: the menu button also reaches the scene root (`VROInputControllerOpenXR`, `viroreact-quest-controller-click-route`).** It went to the controller's delegates only, so an app whose `ViroController` heard nothing had no other route to it. The scene root's delegate now gets ClickDown, ClickUp and Clicked for source 13, with no position, when clicks are enabled on it. No other node does. A scene-level `onClick` or `onClickState` therefore now fires for the menu button: check `source` if that matters.
+- **Quest: the menu button also reaches the scene root (`VROInputControllerOpenXR`, `viroreact-quest-controller-click-route`).** It went to the controller's delegates only, so an app whose `ViroController` heard nothing had no other route to it. The scene root's delegate now gets ClickDown and ClickUp for source 13, with no position, when clicks are enabled on it, so a scene-level `onClickState` sees the menu button. It does not get Clicked, so a scene-level `onClick` does not fire for it. No other node hears it.
 - **The input presenter holds its event delegate strongly (`VROInputPresenter`).** It held it weakly and dropped events without a word once the reference expired. The first click that arrives with no delegate, or with clicks not enabled on it, is logged once.
 - **Android: `getControllerForwardVectorAsync` answers with a zero vector when its context is gone,** instead of never calling back.
 

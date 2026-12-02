@@ -136,8 +136,9 @@ private:
     void updatePress(int source, bool &state, bool other, bool pressed);
     /*
      * MenuButton opens the app's menu rather than pressing what a ray points
-     * at, so the controller's delegates (ViroController) and the scene root hear
-     * it, and no other node: it never clicks or drags one.
+     * at, so the controller's delegates (ViroController) hear it, and the scene
+     * root hears its ClickDown and ClickUp (not Clicked, so no scene onClick fires).
+     * No other node does: it never clicks or drags one.
      */
     void notifyMenuButton(VROEventDelegate::ClickState state);
     std::vector<std::pair<int, VROEventDelegate::ClickState>> _pendingButtons;

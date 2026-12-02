@@ -976,17 +976,15 @@ void VROInputControllerOpenXR::notifyMenuButton(VROEventDelegate::ClickState sta
         }
     }
 
-    // The scene root hears it too, as it hears a trigger pulled at nothing, so an
-    // application has a second route to the menu button besides ViroController. No
-    // other node does: the button is not aimed at anything.
+    // The scene root hears it too, so an application has a second route to the menu
+    // button besides ViroController. No other node does: the button is not aimed at
+    // anything. ClickDown and ClickUp only, never Clicked: a scene's onClick (placing
+    // an object where the wearer points, say) must not fire for the menu button, and
+    // onClickState still sees the press and the release.
     std::shared_ptr<VRONode> root = _scene ? _scene->getRootNode() : nullptr;
     std::shared_ptr<VROEventDelegate> rootDelegate = root ? root->getEventDelegate() : nullptr;
     if (rootDelegate && rootDelegate->isEventEnabled(VROEventDelegate::EventAction::OnClick)) {
         rootDelegate->onClick(ViroOculus::MenuButton, root, state, noPosition);
-        if (released) {
-            rootDelegate->onClick(ViroOculus::MenuButton, root,
-                                  VROEventDelegate::ClickState::Clicked, noPosition);
-        }
     }
 }
 
