@@ -30,6 +30,7 @@
 #include "VROLog.h"
 #include "VROPlatformUtil.h"
 #include <deque>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -60,10 +61,13 @@ struct VROOneShotState {
     std::map<std::string, std::deque<int>> voices;
 };
 std::mutex sOneShotMutex;
-std::map<gvr::AudioApi *, VROOneShotState> sOneShotStates;
+// Keyed by the engine itself, not its address: a new engine (the headset view entered
+// again) can be allocated where an old one was, and must not inherit its clips or voices.
+std::map<std::weak_ptr<gvr::AudioApi>, VROOneShotState,
+         std::owner_less<std::weak_ptr<gvr::AudioApi>>> sOneShotStates;
 }
 
-void VROSoundGVR::playOneShot(std::shared_ptr<VROSoundData> data,
+bool VROSoundGVR::playOneShot(std::shared_ptr<VROSoundData> data,
                               std::shared_ptr<gvr::AudioApi> gvrAudio,
                               VROSoundType type,
                               VROVector3f position,
@@ -72,7 +76,12 @@ void VROSoundGVR::playOneShot(std::shared_ptr<VROSoundData> data,
                               float minDistance,
                               float maxDistance) {
     if (!data || !gvrAudio || type == VROSoundType::SoundField) {
-        return;
+        return false;
+    }
+    // Not loaded yet: say so now, rather than accept the cue and drop it later.
+    if (data->getLocalFilePath().empty()) {
+        pwarn("One-shot sound skipped: its data is not loaded yet");
+        return false;
     }
     std::weak_ptr<gvr::AudioApi> gvrAudio_w = gvrAudio;
     VROPlatformDispatchAsyncBackground([data, gvrAudio_w, type, position, volume, rolloffModel,
@@ -96,7 +105,10 @@ void VROSoundGVR::playOneShot(std::shared_ptr<VROSoundData> data,
         // One play at a time: they share the voice lists, and decoding a clip twice
         // because two plays of it raced would be wasted work.
         std::lock_guard<std::mutex> lock(sOneShotMutex);
-        VROOneShotState &state = sOneShotStates[audio.get()];
+        for (auto it = sOneShotStates.begin(); it != sOneShotStates.end();) {
+            it = it->first.expired() ? sOneShotStates.erase(it) : std::next(it);
+        }
+        VROOneShotState &state = sOneShotStates[gvrAudio_w];
         if (state.preloaded.insert(path).second) {
             // Decoded into memory once. If it fails the clip still plays, streamed.
             if (!audio->PreloadSoundfile(path)) {
@@ -141,6 +153,7 @@ void VROSoundGVR::playOneShot(std::shared_ptr<VROSoundData> data,
         audio->PlaySound(audioId, false);
         voices.push_back(audioId);
     });
+    return true;
 }
 
 VROSoundGVR::VROSoundGVR(std::string resource, VROResourceType resourceType,

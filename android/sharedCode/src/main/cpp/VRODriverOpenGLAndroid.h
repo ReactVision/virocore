@@ -101,9 +101,8 @@ public:
                           VROVector3f position, float volume,
                           VROSoundRolloffModel rolloffModel,
                           float minDistance, float maxDistance) {
-        VROSoundGVR::playOneShot(data, _gvrAudio, type, position, volume, rolloffModel,
-                                 minDistance, maxDistance);
-        return true;
+        return VROSoundGVR::playOneShot(data, _gvrAudio, type, position, volume, rolloffModel,
+                                        minDistance, maxDistance);
     }
 
     std::shared_ptr<VROAudioPlayer> newAudioPlayer(std::shared_ptr<VROSoundData> data) {

@@ -62,9 +62,10 @@ public:
 
      Spatial plays at the given world position with the given rolloff; Normal plays
      head-locked and ignores both. Returns at once: the work is done on a background
-     thread, so this is safe on the application's main thread.
+     thread, so this is safe on the application's main thread. Returns false, and
+     plays nothing, when the data is not loaded yet.
      */
-    static void playOneShot(std::shared_ptr<VROSoundData> data,
+    static bool playOneShot(std::shared_ptr<VROSoundData> data,
                             std::shared_ptr<gvr::AudioApi> gvrAudio,
                             VROSoundType type,
                             VROVector3f position,

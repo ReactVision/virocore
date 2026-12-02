@@ -74,7 +74,8 @@ public class SoundData {
     /**
      * Play this clip once and forget it: no Sound or SpatialSound to create, hold or
      * dispose. For cues fired often. The data should be ready (see
-     * {@link SoundDataInitializeCallback}); a clip that is not is skipped.
+     * {@link SoundDataInitializeCallback}); for a clip that is not, nothing is played
+     * and this returns false.
      * <p>
      * The clip is decoded into the audio engine the first time it is played and kept
      * there. A few plays of one clip can sound at once; beyond that the oldest ends.
@@ -88,7 +89,8 @@ public class SoundData {
      * @param rolloffModel One of the ROLLOFF_ constants.
      * @param minDistance  Distance at which the rolloff begins.
      * @param maxDistance  Distance at which the clip is silent.
-     * @return false if it could not be handed to the audio engine.
+     * @return false if it could not be handed to the audio engine (not loaded yet,
+     *         or no context).
      */
     public boolean playOneShot(ViroContext context, Vector position, float volume,
                                int rolloffModel, float minDistance, float maxDistance) {

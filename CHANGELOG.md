@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Android: play a clip once with no sound object (`SoundData.playOneShot`, `VROSoundGVR::playOneShot`, `viroreact-quest-spatial-one-shots`).** `SoundData.playOneShot(context, position, volume, rolloffModel, minDistance, maxDistance)` plays loaded data at a world position, or head-locked when `position` is null, through GVR audio. There is no `Sound` or `SpatialSound` to create or dispose. The clip is decoded into the audio engine on its first play and kept there; up to 8 plays of one clip sound at once, and one more ends the oldest. The call returns at once and the work is done on a background thread. `VRODriver::playSoundOneShot` is the driver entry: it returns false, and plays nothing, on a driver without one (iOS, web).
+- **Android: play a clip once with no sound object (`SoundData.playOneShot`, `VROSoundGVR::playOneShot`, `viroreact-quest-spatial-one-shots`).** `SoundData.playOneShot(context, position, volume, rolloffModel, minDistance, maxDistance)` plays loaded data at a world position, or head-locked when `position` is null, through GVR audio. There is no `Sound` or `SpatialSound` to create or dispose. The clip is decoded into the audio engine on its first play and kept there; up to 8 plays of one clip sound at once, and one more ends the oldest. The call returns at once and the work is done on a background thread. `VRODriver::playSoundOneShot` is the driver entry: it returns false, and plays nothing, on a driver without one (iOS, web), and when the clip is not loaded yet.
 
 ### Changed
 
