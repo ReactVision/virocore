@@ -42,6 +42,7 @@
 #include <openxr/openxr_platform.h>
 #include "VROOpenXRBoundaryVisibility.h"
 #include "VROHandOcclusionOpenXR.h"
+#include "VROHandUpdateOpenXR.h"
 
 class VRORendererConfiguration;
 class VRODriverOpenGLAndroidOpenXR;
@@ -100,6 +101,12 @@ public:
      */
     void setPassthroughStyle(float opacity, float edgeR, float edgeG, float edgeB, float edgeA);
     void setHandTrackingEnabled(bool enabled);
+    /**
+     * Report the hand joints to ViroViewOpenXR.onNativeHandUpdate (see
+     * VROHandUpdateOpenXR). Off by default; while off nothing is copied or
+     * sent. Safe from any thread; applies on the next frame.
+     */
+    void setHandUpdateEnabled(bool enabled);
 
     /**
      * Let the user's real hands show through virtual content in passthrough:
@@ -256,6 +263,9 @@ private:
     // ── Java callback (onDrawFrame) ───────────────────────────────────────────
     JavaVM  *_jvm      = nullptr;
     jobject  _jview    = nullptr;  // global ref to ViroViewOpenXR instance
+
+    // Hand joints for ViroViewOpenXR.onNativeHandUpdate; holds _jview until onDestroy.
+    std::shared_ptr<VROHandUpdateOpenXR> _handUpdate;
 
     // ── Init / teardown helpers ───────────────────────────────────────────────
     bool initOpenXR();           // xrCreateInstance, xrGetSystem

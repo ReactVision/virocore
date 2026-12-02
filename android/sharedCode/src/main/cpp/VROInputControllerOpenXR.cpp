@@ -768,6 +768,8 @@ void VROInputControllerOpenXR::processHands(XrSpace baseSpace, XrTime time,
         }
     };
 
+    _handJoints.clear();
+
     if (!_pfnLocateHandJoints || !_handTrackingEnabled) {
         releaseHand(0);
         releaseHand(1);
@@ -806,6 +808,11 @@ void VROInputControllerOpenXR::processHands(XrSpace baseSpace, XrTime time,
 
         if (_aimExtEnabled && (aimState.status & XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB)) {
             menuGesture = true;
+        }
+
+        // For onHandUpdate: the joints located above, not located again.
+        if (_captureHandJoints) {
+            _handJoints.setHand(hand, jointLocs);
         }
 
         // ── Source IDs for this hand ──────────────────────────────────────────

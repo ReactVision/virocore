@@ -183,6 +183,7 @@ VROSceneRendererOpenXR::VROSceneRendererOpenXR(VRORendererConfiguration config,
     _activity = env->NewGlobalRef(activity);
     _jview    = env->NewGlobalRef(view);
     env->GetJavaVM(&_jvm);
+    _handUpdate = std::make_shared<VROHandUpdateOpenXR>(_jview);
 
     if (!initOpenXR()) {
         ALOGE("initOpenXR() failed — Quest renderer will not function");
@@ -825,6 +826,12 @@ void VROSceneRendererOpenXR::setHandTrackingEnabled(bool enabled) {
     }
 }
 
+void VROSceneRendererOpenXR::setHandUpdateEnabled(bool enabled) {
+    if (_handUpdate) {
+        _handUpdate->setEnabled(enabled);
+    }
+}
+
 void VROSceneRendererOpenXR::setHandOcclusionEnabled(bool enabled) {
     if (_handOcclusion) {
         _handOcclusion->setEnabled(enabled);
@@ -1027,6 +1034,9 @@ void VROSceneRendererOpenXR::onStop() {
 
 void VROSceneRendererOpenXR::onDestroy() {
     onStop();
+    if (_handUpdate) {
+        _handUpdate->detach();  // before _jview is deleted below
+    }
     if (_inputController) {
         _inputController->destroyHandTrackers();
         _inputController->destroySpaces();
@@ -1453,9 +1463,16 @@ void VROSceneRendererOpenXR::renderFrame() {
 
         // Process input after prepareFrame so the camera is valid for hit-testing.
         if (_inputController && _renderer && _renderer->hasRenderContext()) {
+            bool handUpdate = _handUpdate && _handUpdate->isEnabled();
+            _inputController->setCaptureHandJoints(handUpdate);
             _inputController->onProcess(_session, _stageSpace,
                                          frameState.predictedDisplayTime,
                                          _renderer->getCamera());
+            if (_handUpdate) {
+                // Also while off, so it starts afresh when switched on again.
+                _handUpdate->onFrame(_inputController->getHandJoints(),
+                                     frameState.predictedDisplayTime);
+            }
         }
 
         // Locate the hands at this frame's predicted display time (the time

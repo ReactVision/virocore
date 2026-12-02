@@ -137,6 +137,14 @@ public class Renderer {
     }
 
     /**
+     * Report the hand joints to {@link ViroViewOpenXR}'s hand update listener
+     * (Quest only). Off by default; while off nothing is copied or sent.
+     */
+    public void setHandUpdateEnabled(boolean enabled) {
+        nativeSetHandUpdateEnabled(mNativeRef, enabled);
+    }
+
+    /**
      * Enable or disable hand occlusion in passthrough (Quest only): the tracked
      * hands are drawn depth-only before the scene so the real hands show through
      * virtual content. Only draws while passthrough and hand tracking are on.
@@ -408,6 +416,7 @@ public class Renderer {
     private native void nativeSetPassthroughStyle(long nativeRenderer, float opacity,
                                                   float edgeR, float edgeG, float edgeB, float edgeA);
     private native void nativeSetHandTrackingEnabled(long nativeRenderer, boolean enabled);
+    private native void nativeSetHandUpdateEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetHandOcclusionEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetHandOcclusionMode(long nativeRenderer, boolean useMesh);
     private native void nativeSetHandOcclusionInflateMm(long nativeRenderer, float mm);
