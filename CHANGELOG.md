@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+### Added
+
+- **Web: fill a source texture from a camera frame's planes (`viroUpdateTextureFromYuv`).** Takes a `Uint8Array` holding the Y and chroma planes (I420 or NV12) with their offsets and strides, uploads them as R8 and RG8 textures, and converts to RGB with one draw into the texture `viroCreateSourceTexture` made, so everything that samples the camera feed is unchanged. The matrix (BT.601, BT.709, BT.2020) and the range are arguments. A camera frame that lives in CPU memory is converted and copied whole by the browser when handed to `texSubImage2D`, which cost about 30 ms a frame on a Pixel 6 Pro; the planes are a third of the bytes. GL state is put back, except the color mask, which is left all-on as `VRODriverOpenGL::willRenderFrame` sets it every frame.
+
 ## v3.4.0 — 2 December 2026
 
 Quest, audio, animation and AR recording; every platform for the physics and glTF fixes. The native build ships in `@reactvision/react-viro` 3.4.0.
