@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-Sound on Android, for apps that fire many short cues (found by Soak Squad on Quest 3). Not run on a device, and the native library has not been built with these changes: the changed files were type-checked on a host. The ViroReact side is in the `viro` repository, on the branch of the same name.
-
 ### Added
 
 - **Android: play a clip once with no sound object (`SoundData.playOneShot`, `VROSoundGVR::playOneShot`, `viroreact-quest-spatial-one-shots`).** `SoundData.playOneShot(context, position, volume, rolloffModel, minDistance, maxDistance)` plays loaded data at a world position, or head-locked when `position` is null, through GVR audio. There is no `Sound` or `SpatialSound` to create or dispose. The clip is decoded into the audio engine on its first play and kept there; up to 8 plays of one clip sound at once, and one more ends the oldest. The call returns at once and the work is done on a background thread. `VRODriver::playSoundOneShot` is the driver entry: it returns false, and plays nothing, on a driver without one (iOS, web).
@@ -15,6 +13,8 @@ Sound on Android, for apps that fire many short cues (found by Soak Squad on Que
 
 ### Fixed
 
+- **All platforms: a physics box inferred from a scaled node keeps a solid core (`VROPhysicsShape`).** The box was built at the geometry's unscaled size and kept that size's 0.04 m collision margin when the node's scale was applied, so a unit `ViroBox` scaled under 0.1 on one axis had a core of a few millimetres on that axis (negative under 0.08), and spheres slid off it or rested above it. The margin is now capped at 10% of the scaled box's smallest half-extent, as Bullet does for a box built at that size; the box's outer size is unchanged. A scaled box now collides exactly as a box built with `width`, `height` and `length` at that size. A sphere can still drift on a box about 1 cm thick however it is built, which is a separate issue. This also applies to the boxes of an inferred compound shape. Shapes given with `params` and sphere shapes are unchanged.
+- **Web: no "Attempted to add the same physics body twice" or "Attempted to remove a VROPhysicsBody that does not exist" for every physics body (`VROSceneWeb`).** The web bindings added and removed each body themselves as well as through `VRONode`, which already does it when a node with a body is attached to or detached from the scene, so every body logged the first when it was created and the second when it was cleared. Bodies are now added and removed only through `VRONode`. A body set on a node that is not in the scene yet joins the world when the node is attached, instead of being simulated while detached. The warnings did nothing else: the world already refused the second add.
 - **Android: a bundled sound is copied out of the application once per process, not once per load (`VROSoundDataGVR::copyBundledResourceOnce`, `viroreact-quest-spatial-one-shots`).** Every `SoundData` or `SpatialSound` created from a resource read it out of the APK and wrote it to the cache directory again, on the calling thread, which for a sound mounted per cue was the main thread, once a cue. All of them wrote the same file, and each deleted it when destroyed, under the others still using it. The copy is made once, shared, and left in place.
 - **`VROSoundDataGVR` no longer races its delegate against its load.** The status was written from the thread a load finished on while the delegate was set from another, unguarded, and a delegate could hear "ready" twice. Both are under a lock and each delegate hears each status once.
 
