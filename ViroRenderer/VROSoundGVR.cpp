@@ -194,8 +194,16 @@ VROSoundGVR::~VROSoundGVR() {
     }
     if (gvrAudio && _data) {
         // Keep a clip that one-shots play decoded in the engine: they rely on it.
+        // One-shots key a clip by the path GVR is given, which on iOS has no file://
+        // prefix.
         std::string path = _data->getLocalFilePath();
-        if (!isOneShotClip(gvrAudio, path)) {
+        std::string oneShotPath = path;
+#if !VRO_PLATFORM_ANDROID
+        if (oneShotPath.compare(0, 7, "file://") == 0) {
+            oneShotPath = oneShotPath.substr(7);
+        }
+#endif
+        if (!isOneShotClip(gvrAudio, oneShotPath)) {
             gvrAudio->UnloadSoundfile(path);
         }
     }
