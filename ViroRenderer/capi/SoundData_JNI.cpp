@@ -25,6 +25,10 @@
 
 #include <VROPlatformUtil.h>
 #include "SoundData_JNI.h"
+#include "ViroContext_JNI.h"
+#include "VRODriver.h"
+#include "VROSound.h"
+#include "VROVector3f.h"
 
 #if VRO_PLATFORM_ANDROID
 #define VRO_METHOD(return_type, method_name) \
@@ -58,6 +62,35 @@ extern "C" {
                 = std::make_shared<VROSoundDataDelegate_JNI>(obj, env);
         data->setDelegate(delegateRef);
         return VRO_REF_NEW(VROSoundDataDelegate_JNI, delegateRef);
+    }
+
+    VRO_METHOD(VRO_BOOL, nativePlayOneShot)(VRO_ARGS
+                                            VRO_REF(VROSoundDataGVR) nativeRef,
+                                            VRO_REF(ViroContext) context_j,
+                                            VRO_BOOL spatial,
+                                            VRO_FLOAT x, VRO_FLOAT y, VRO_FLOAT z,
+                                            VRO_FLOAT volume,
+                                            VRO_INT rolloffModel,
+                                            VRO_FLOAT minDistance,
+                                            VRO_FLOAT maxDistance) {
+        if (nativeRef == 0 || context_j == 0) {
+            return false;
+        }
+        std::shared_ptr<VROSoundDataGVR> data = VRO_REF_GET(VROSoundDataGVR, nativeRef);
+        std::shared_ptr<ViroContext> context = VRO_REF_GET(ViroContext, context_j);
+        std::shared_ptr<VRODriver> driver = context ? context->getDriver() : nullptr;
+        if (!data || !driver) {
+            return false;
+        }
+        // 0 none, 1 linear, 2 logarithmic: SoundData.java's ROLLOFF_* constants.
+        VROSoundRolloffModel model = VROSoundRolloffModel::None;
+        if (rolloffModel == 1) {
+            model = VROSoundRolloffModel::Linear;
+        } else if (rolloffModel == 2) {
+            model = VROSoundRolloffModel::Logarithmic;
+        }
+        return driver->playSoundOneShot(data, spatial ? VROSoundType::Spatial : VROSoundType::Normal,
+                                        VROVector3f(x, y, z), volume, model, minDistance, maxDistance);
     }
 
     VRO_METHOD(void, nativeDestroySoundData)(VRO_ARGS

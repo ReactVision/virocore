@@ -97,6 +97,14 @@ public:
         return VROSoundGVR::create(resource, resourceType, _gvrAudio, type);
     }
 
+    bool playSoundOneShot(std::shared_ptr<VROSoundData> data, VROSoundType type,
+                          VROVector3f position, float volume,
+                          VROSoundRolloffModel rolloffModel,
+                          float minDistance, float maxDistance) {
+        return VROSoundGVR::playOneShot(data, _gvrAudio, type, position, volume, rolloffModel,
+                                        minDistance, maxDistance);
+    }
+
     std::shared_ptr<VROAudioPlayer> newAudioPlayer(std::shared_ptr<VROSoundData> data) {
         return std::make_shared<VROAudioPlayerAndroid>(data);
     }
