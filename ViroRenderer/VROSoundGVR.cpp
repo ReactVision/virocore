@@ -67,6 +67,15 @@ std::map<std::weak_ptr<gvr::AudioApi>, VROOneShotState,
          std::owner_less<std::weak_ptr<gvr::AudioApi>>> sOneShotStates;
 }
 
+bool VROSoundGVR::isOneShotClip(std::shared_ptr<gvr::AudioApi> gvrAudio, const std::string &path) {
+    if (!gvrAudio || path.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(sOneShotMutex);
+    auto it = sOneShotStates.find(std::weak_ptr<gvr::AudioApi>(gvrAudio));
+    return it != sOneShotStates.end() && it->second.preloaded.count(path) > 0;
+}
+
 bool VROSoundGVR::playOneShot(std::shared_ptr<VROSoundData> data,
                               std::shared_ptr<gvr::AudioApi> gvrAudio,
                               VROSoundType type,
@@ -184,7 +193,11 @@ VROSoundGVR::~VROSoundGVR() {
         gvrAudio->PauseSound(_audioId);
     }
     if (gvrAudio && _data) {
-        gvrAudio->UnloadSoundfile(_data->getLocalFilePath());
+        // Keep a clip that one-shots play decoded in the engine: they rely on it.
+        std::string path = _data->getLocalFilePath();
+        if (!isOneShotClip(gvrAudio, path)) {
+            gvrAudio->UnloadSoundfile(path);
+        }
     }
 }
 
