@@ -66,6 +66,46 @@ public class SoundData {
         }
     }
 
+    /** Distance rolloff models for {@link #playOneShot}. */
+    public static final int ROLLOFF_NONE = 0;
+    public static final int ROLLOFF_LINEAR = 1;
+    public static final int ROLLOFF_LOGARITHMIC = 2;
+
+    /**
+     * Play this clip once and forget it: no Sound or SpatialSound to create, hold or
+     * dispose. For cues fired often. The data should be ready (see
+     * {@link SoundDataInitializeCallback}); for a clip that is not, nothing is played
+     * and this returns false.
+     * <p>
+     * The clip is decoded into the audio engine the first time it is played and kept
+     * there. A few plays of one clip can sound at once; beyond that the oldest ends.
+     * Returns at once and does its work on a background thread, so it may be called
+     * from the main thread.
+     *
+     * @param context      The ViroContext whose audio plays the clip.
+     * @param position     Where it sounds, in world coordinates, or null to play it
+     *                     head-locked, when the rolloff arguments are ignored.
+     * @param volume       0 to 1.
+     * @param rolloffModel One of the ROLLOFF_ constants.
+     * @param minDistance  Distance at which the rolloff begins.
+     * @param maxDistance  Distance at which the clip is silent.
+     * @return false if it could not be handed to the audio engine (not loaded yet,
+     *         or no context).
+     */
+    public boolean playOneShot(ViroContext context, Vector position, float volume,
+                               int rolloffModel, float minDistance, float maxDistance) {
+        if (context == null || context.mNativeRef == 0) {
+            return false;
+        }
+        boolean spatial = position != null;
+        return nativePlayOneShot(mNativeRef, context.mNativeRef, spatial,
+                spatial ? position.x : 0, spatial ? position.y : 0, spatial ? position.z : 0,
+                volume, rolloffModel, minDistance, maxDistance);
+    }
+
+    private native boolean nativePlayOneShot(long nativeRef, long contextRef, boolean spatial,
+                                             float x, float y, float z, float volume,
+                                             int rolloffModel, float minDistance, float maxDistance);
     private native long nativeCreateSoundData(String path);
     private native void nativeDestroySoundData(long nativeRef);
     private native long nativeSetSoundDataDelegate(long nativeRef);

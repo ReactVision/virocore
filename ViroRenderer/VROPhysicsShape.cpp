@@ -50,6 +50,19 @@ static float childShapeVolume(const btCollisionShape *shape) {
 }
 
 /*
+ setLocalScaling keeps the margin a box was built with, so a unit box scaled to
+ 0.01 keeps the 0.04 margin of its 1 m build, its core goes negative and spheres
+ slide off it. setMargin keeps the outer size.
+ */
+static void capScaledBoxMargin(btCollisionShape *shape) {
+    if (shape->getShapeType() != BOX_SHAPE_PROXYTYPE) {
+        return;
+    }
+    btBoxShape *box = (btBoxShape *) shape;
+    box->setSafeMargin(box->getHalfExtentsWithMargin());
+}
+
+/*
  The share of a compound shape each of its parts takes, by volume. A degenerate
  set, every part with a zero dimension, shares evenly rather than leaving the
  body massless.
@@ -112,6 +125,7 @@ VROPhysicsShape::VROPhysicsShape(std::shared_ptr<VRONode> node, bool hasCompound
         VROMatrix4f computedTransform = node->getWorldTransform();
         VROVector3f scale = computedTransform.extractScale();
         _bulletShape->setLocalScaling(btVector3(scale.x, scale.y, scale.z));
+        capScaledBoxMargin(_bulletShape);
     }
 }
 
@@ -294,6 +308,7 @@ void VROPhysicsShape::generateCompoundBulletShape(btCompoundShape &compoundShape
         btMatrix3x3 transformBasis = curentShapeTransformBullet.getBasis();
         currentShapeScaleBullet = currentShapeScaleBullet * (transformBasis * compoundScaleBullet);
         shape->setLocalScaling(currentShapeScaleBullet);
+        capScaledBoxMargin(shape);
         curentShapeTransformBullet.setOrigin({pos.x * compoundScale.x ,
                                               pos.y * compoundScale.y ,
                                               pos.z * compoundScale.z });
