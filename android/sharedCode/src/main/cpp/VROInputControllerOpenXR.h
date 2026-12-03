@@ -33,6 +33,7 @@
 #include <vector>
 #include <openxr/openxr.h>
 #include "VROInputControllerBase.h"
+#include "VROHandUpdateOpenXR.h"
 
 class VROInputControllerOpenXR : public VROInputControllerBase {
 public:
@@ -114,7 +115,7 @@ protected:
 
     /*
      * Buttons ride their hand's aim ray: grip / A / thumbstick → Controller,
-     * grip / X / Y / thumbstick → LeftController. Menu reaches no node (see
+     * grip / X / Y / thumbstick → LeftController. Menu reaches no hit node (see
      * notifyMenuButton) and maps to LeftController only so its haptic pulse
      * goes to the left hand. BackButton (B) stays unmapped and resolves
      * against the legacy hit.
@@ -136,8 +137,9 @@ private:
     void updatePress(int source, bool &state, bool other, bool pressed);
     /*
      * MenuButton opens the app's menu rather than pressing what a ray points
-     * at, so only the controller's delegates (ViroController) hear it: it never
-     * clicks or drags a node.
+     * at, so the controller's delegates (ViroController) hear it, and the scene
+     * root hears its ClickDown and ClickUp (not Clicked, so no scene onClick fires).
+     * No other node does: it never clicks or drags one.
      */
     void notifyMenuButton(VROEventDelegate::ClickState state);
     std::vector<std::pair<int, VROEventDelegate::ClickState>> _pendingButtons;
@@ -222,6 +224,9 @@ private:
     // Palm menu pinch (XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB) on either hand.
     bool _prevMenuGesture = false;
 
+    bool               _captureHandJoints = false;
+    VROHandJointsFrame _handJoints;
+
     // ── Pose hysteresis (B18) ─────────────────────────────────────────────────
     // OpenXR pose probes (`xrLocateSpace`, FB hand-aim) routinely report
     // invalid for one or two frames during normal use (occlusion, IMU
@@ -300,6 +305,15 @@ public:
     /** Enable or disable hand tracking gesture processing. Thread-safe (atomic store). */
     void setHandTrackingEnabled(bool enabled) { _handTrackingEnabled = enabled; }
     bool isHandTrackingEnabled() const { return _handTrackingEnabled; }
+
+    /*
+     While on, each frame's located hand joints are copied into the frame
+     getHandJoints() returns (both hands untracked otherwise). Set from the
+     render thread, before onProcess.
+     */
+    void setCaptureHandJoints(bool capture) { _captureHandJoints = capture; }
+    /* The joints onProcess located this frame. Render thread. */
+    const VROHandJointsFrame &getHandJoints() const { return _handJoints; }
 
     /*
      The hand trackers and joint locator, shared with hand occlusion so the

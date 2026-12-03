@@ -1269,6 +1269,8 @@ std::unique_ptr<VROARFrame> &VROARSessioniOS::updateFrame() {
         }
       }
 #endif
+      double iso = currentISO();
+      updateCaptureConditions(arFrame, iso);
       if (_recorder && _recorder->getStatus() == VROARRecordingStatus::Recording) {
         // Tag the next pose line with the latest GPS/heading
         // fix, but only when it is genuinely new (timestamp changed) — a
@@ -1304,7 +1306,10 @@ std::unique_ptr<VROARFrame> &VROARSessioniOS::updateFrame() {
           geo.headingAccuracyDegrees = pose.headingAccuracy;
           _recorder->setLocationReading(geo);
         }
-        _recorder->recordFrame(arFrame);
+        _recorder->recordFrame(arFrame, iso);
+        if (_recorder->isRecordingStills()) {
+          maybeCaptureStill(arFrame);
+        }
       }
     }
   }
@@ -3441,6 +3446,10 @@ void VROARSessioniOS::startRecording(const VROARRecordingConfig &config,
     }
     recordingConfig.depth = depthActive;
   }
+  if (recordingConfig.maxExposureSeconds > 0 || recordingConfig.torch) {
+    applyCaptureSettings(recordingConfig.maxExposureSeconds, recordingConfig.torch);
+  }
+  _hasLastStill = false;
   _recorder->start(recordingConfig, onSuccess, onFailure);
 }
 
@@ -3451,6 +3460,9 @@ void VROARSessioniOS::stopRecording(std::function<void(const VROARRecordingResul
   } else {
     result.error = "Not recording";
   }
+  if (_captureSettingsApplied) {
+    applyCaptureSettings(0, false);
+  }
   if (onStopped) {
     onStopped(result);
   }
@@ -3458,6 +3470,131 @@ void VROARSessioniOS::stopRecording(std::function<void(const VROARRecordingResul
 
 VROARRecordingStatus VROARSessioniOS::getRecordingStatus() const {
   return _recorder ? _recorder->getStatus() : VROARRecordingStatus::None;
+}
+
+VROARCaptureConditions VROARSessioniOS::getCaptureConditions() const {
+  std::lock_guard<std::mutex> lock(_captureMutex);
+  return _captureMonitor.getConditions();
+}
+
+void VROARSessioniOS::applyCaptureSettings(double maxExposureSeconds, bool torch) {
+  if (@available(iOS 16.0, *)) {
+    if (![_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
+      pinfo("VROARSession: exposure cap and torch need world tracking, leaving the camera as it is");
+      return;
+    }
+    AVCaptureDevice *device = [ARWorldTrackingConfiguration configurableCaptureDeviceForPrimaryCamera];
+    if (!device) {
+      pinfo("VROARSession: no configurable capture device, leaving the camera as it is");
+      return;
+    }
+    NSError *error = nil;
+    if (![device lockForConfiguration:&error]) {
+      pwarn("VROARSession: could not configure the camera: %s",
+            error ? [error.localizedDescription UTF8String] : "unknown error");
+      return;
+    }
+    if (maxExposureSeconds > 0) {
+      CMTime cap = CMTimeMakeWithSeconds(maxExposureSeconds, 1000000);
+      CMTime shortest = device.activeFormat.minExposureDuration;
+      CMTime longest = device.activeFormat.maxExposureDuration;
+      if (CMTimeCompare(cap, shortest) < 0) cap = shortest;
+      if (CMTimeCompare(cap, longest) > 0) cap = longest;
+      device.activeMaxExposureDuration = cap;
+    } else {
+      // kCMTimeInvalid returns the cap to the format's default
+      device.activeMaxExposureDuration = kCMTimeInvalid;
+    }
+    if (device.hasTorch) {
+      if (torch && [device isTorchModeSupported:AVCaptureTorchModeOn]) {
+        device.torchMode = AVCaptureTorchModeOn;
+      } else if (!torch) {
+        device.torchMode = AVCaptureTorchModeOff;
+      }
+    }
+    [device unlockForConfiguration];
+    _captureSettingsApplied = maxExposureSeconds > 0 || torch;
+  } else {
+    pinfo("VROARSession: exposure cap and torch need iOS 16");
+  }
+}
+
+double VROARSessioniOS::currentISO() const {
+  if (@available(iOS 16.0, *)) {
+    if ([_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
+      AVCaptureDevice *device = [ARWorldTrackingConfiguration configurableCaptureDeviceForPrimaryCamera];
+      if (device) {
+        return device.ISO;
+      }
+    }
+  }
+  return -1;
+}
+
+void VROARSessioniOS::updateCaptureConditions(ARFrame *frame, double iso) {
+  if (!frame) {
+    return;
+  }
+  double exposure = -1;
+  if (@available(iOS 13.0, *)) {
+    exposure = frame.camera.exposureDuration > 0 ? frame.camera.exposureDuration : -1;
+  }
+  double light = frame.lightEstimate ? frame.lightEstimate.ambientIntensity : -1;
+  VROMatrix4f transform = VROConvert::toMatrix4f(frame.camera.transform);
+  std::lock_guard<std::mutex> lock(_captureMutex);
+  _captureMonitor.update(frame.timestamp, transform, frame.camera.intrinsics.columns[0][0],
+                         frame.camera.imageResolution.width, exposure, iso, light, true,
+                         frame.camera.trackingState == ARTrackingStateNormal);
+}
+
+// A still at most every half second, and only once the camera has moved 20 cm or
+// turned 8 degrees since the last: what ViroScan keeps from video anyway.
+static const double kStillMinIntervalSeconds = 0.5;
+static const double kStillMoveMetres = 0.2;
+static const double kStillTurnDegrees = 8.0;
+
+void VROARSessioniOS::maybeCaptureStill(ARFrame *frame) {
+  if (@available(iOS 16.0, *)) {
+    if (!frame || _stillInFlight || frame.camera.trackingState != ARTrackingStateNormal) {
+      return;
+    }
+    VROMatrix4f transform = VROConvert::toMatrix4f(frame.camera.transform);
+    if (_hasLastStill) {
+      if (frame.timestamp - _lastStillTime < kStillMinIntervalSeconds) {
+        return;
+      }
+      VROVector3f a(_lastStillTransform[12], _lastStillTransform[13], _lastStillTransform[14]);
+      VROVector3f b(transform[12], transform[13], transform[14]);
+      double trace = 0;
+      for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+          trace += _lastStillTransform[i * 4 + j] * transform[i * 4 + j];
+        }
+      }
+      double turn = std::acos(std::fmax(-1.0, std::fmin(1.0, (trace - 1.0) / 2.0))) * 180.0 / M_PI;
+      if ((b - a).magnitude() < kStillMoveMetres && turn < kStillTurnDegrees) {
+        return;
+      }
+    }
+    _hasLastStill = true;
+    _lastStillTransform = transform;
+    _lastStillTime = frame.timestamp;
+    _stillInFlight = true;
+
+    std::weak_ptr<VROARSessioniOS> weakSelf = shared_from_this();
+    [_session captureHighResolutionFrameWithCompletion:^(ARFrame *still, NSError *error) {
+      std::shared_ptr<VROARSessioniOS> strongSelf = weakSelf.lock();
+      if (!strongSelf) {
+        return;
+      }
+      if (still && strongSelf->_recorder) {
+        strongSelf->_recorder->recordStill(still);
+      } else if (error) {
+        pwarn("VROARSession: high-resolution capture failed: %s", [error.localizedDescription UTF8String]);
+      }
+      strongSelf->_stillInFlight = false;
+    }];
+  }
 }
 
 std::shared_ptr<VROTexture> VROARSessioniOS::getSemanticTexture() {

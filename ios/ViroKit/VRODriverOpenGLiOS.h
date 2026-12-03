@@ -168,6 +168,22 @@ public:
         return sound;
     }
 
+    /*
+     One-shots play through the same GVR audio engine as ViroSpatialSound and
+     ViroSoundField. Activating it is what newSound() does too; the decode and the
+     play happen on a background thread (VROSoundGVR::playOneShot).
+     */
+    bool playSoundOneShot(std::shared_ptr<VROSoundData> data, VROSoundType type,
+                          VROVector3f position, float volume,
+                          VROSoundRolloffModel rolloffModel,
+                          float minDistance, float maxDistance) override {
+        if (!data) {
+            return false;
+        }
+        return VROSoundGVR::playOneShot(data, activateGVRAudio(), type, position, volume,
+                                        rolloffModel, minDistance, maxDistance);
+    }
+
     std::shared_ptr<VROAudioPlayer> newAudioPlayer(std::string path, bool isLocal) {
         // TODO: VIRO-756 make use of local flag (always assumes it's a web file)
         return std::make_shared<VROAudioPlayeriOS>(path, isLocal);

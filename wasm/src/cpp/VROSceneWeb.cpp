@@ -1649,12 +1649,18 @@ static void viroSetPhysicsWorld(bool enabled, float gx, float gy, float gz) {
     auto world = physicsWorld(enabled);
     if (!world) return;
 
+    // Only a body whose node is in the scene is in the world: setScene adds and
+    // removes the rest as their nodes are attached and detached.
+    auto inScene = [](int handle) {
+        auto node = getNode(handle);
+        return node && node->getScene();
+    };
     if (!enabled) {
         // Detach rather than merely stop: the world keeps stepping whatever it
         // holds, so leaving the bodies in would simulate a scene whose author
         // switched physics off.
         for (auto &entry : sPhysicsBodies) {
-            world->removePhysicsBody(entry.second);
+            if (inScene(entry.first)) world->removePhysicsBody(entry.second);
         }
         return;
     }
@@ -1662,9 +1668,8 @@ static void viroSetPhysicsWorld(bool enabled, float gx, float gy, float gz) {
     world->setDebugDrawVisible(sPhysicsDebugDraw);
     for (auto &entry : sPhysicsBodies) {
         // Remove first: this runs again on every scene change and on a hot
-        // reload, and the world rejects a body it already holds ("Attempted to
-        // add the same physics body twice"). Removing an absent one is a no-op,
-        // so this is the idempotent order.
+        // reload, and the world rejects a body it already holds.
+        if (!inScene(entry.first)) continue;
         world->removePhysicsBody(entry.second);
         world->addPhysicsBody(entry.second);
     }
@@ -1721,9 +1726,11 @@ static void viroSetPhysicsBody(int nodeHandle, int type, float mass,
     sPhysicsDelegates[nodeHandle] = delegate;
     sPhysicsBodies[nodeHandle] = body;
 
-    // Only joins the world if the scene said physics is on.
-    if (sPhysicsEnabled) {
-        if (auto world = physicsWorld(true)) world->addPhysicsBody(body);
+    // initPhysicsBody already added the body if the node is in the scene, and
+    // setScene adds it when the node is attached, so adding it here as well
+    // logged "Attempted to add the same physics body twice" for every body.
+    if (!sPhysicsEnabled && node->getScene()) {
+        if (auto world = physicsWorld(false)) world->removePhysicsBody(body);
     }
 }
 
@@ -1808,9 +1815,10 @@ static void viroSetPhysicsDebugDraw(bool visible) {
 static void viroClearPhysicsBody(int nodeHandle) {
     auto it = sPhysicsBodies.find(nodeHandle);
     if (it == sPhysicsBodies.end()) return;
-    if (auto world = physicsWorld(false)) world->removePhysicsBody(it->second);
     sPhysicsBodies.erase(it);
     sPhysicsDelegates.erase(nodeHandle);
+    // Removes the body from the world when the node is in the scene; a detached
+    // node's body is not in it.
     if (auto node = getNode(nodeHandle)) node->clearPhysicsBody();
 }
 

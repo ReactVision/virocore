@@ -398,6 +398,95 @@ public class ViroMediaRecorder {
         mVideoRecordingFilename = outputFile.getAbsolutePath();
         mVideoRecordingErrorDelegate = errorListener;
         nativeEnableFrameRecording(mNativeRecorderRef, true);
+        startPassthroughBackground();
+    }
+
+    // ── The real room under a headset recording ─────────────────────────────
+    //
+    // On a headset the compositor lays passthrough under the app's layer, so the app's own
+    // frames have nothing where the room should be. While recording, the passthrough
+    // camera's frames are composited beneath the scene in the record pass instead, through a
+    // plane 2 m ahead (close objects show some parallax). Needs the camera permissions; without
+    // them the recording is the scene alone, as before.
+
+    private static final long BACKGROUND_INTERVAL_NS = 60_000_000L;
+    private Context mHeadsetContext;
+    private Renderer mHeadsetRenderer;
+    private com.viro.core.internal.PassthroughCameraFeed.Listener mBackgroundListener;
+    private byte[] mBackgroundY, mBackgroundUV;
+
+    /** Set by ViroViewOpenXR: recordings on this headset get the room beneath them. */
+    void setHeadsetPassthrough(Context context, Renderer renderer) {
+        mHeadsetContext = context.getApplicationContext();
+        mHeadsetRenderer = renderer;
+    }
+
+    private synchronized void startPassthroughBackground() {
+        if (mHeadsetContext == null || mHeadsetRenderer == null || mBackgroundListener != null) {
+            return;
+        }
+        mBackgroundListener = new com.viro.core.internal.PassthroughCameraFeed.Listener() {
+            private long mLastNs = Long.MIN_VALUE;
+
+            @Override
+            public void onFrame(android.media.Image image, long monotonicNs,
+                                com.viro.core.internal.PassthroughCameraFeed feed) {
+                if (mLastNs != Long.MIN_VALUE && monotonicNs - mLastNs < BACKGROUND_INTERVAL_NS) return;
+                mLastNs = monotonicNs;
+                int w = image.getWidth(), h = image.getHeight();
+                float[] r = feed.lensRotation(), t = feed.lensTranslation();
+                float[] lens = {r[0], r[1], r[2], r[3], t[0], t[1], t[2]};
+                float[] H = mHeadsetRenderer.getPassthroughBackgroundTransform(monotonicNs, lens, feed.intrinsics(), w, h);
+                if (H == null) {
+                    nativeSetPassthroughBackground(mNativeRecorderRef, null, null, 0, 0, null);
+                    return;
+                }
+                packFrame(image);
+                nativeSetPassthroughBackground(mNativeRecorderRef, mBackgroundY, mBackgroundUV, w, h, H);
+            }
+
+            @Override
+            public void onError(String message) {
+                Log.w("ViroMediaRecorder", "Recording without the room beneath: " + message);
+            }
+        };
+        com.viro.core.internal.PassthroughCameraFeed.get(mHeadsetContext).addListener(mBackgroundListener);
+    }
+
+    private synchronized void stopPassthroughBackground() {
+        if (mBackgroundListener != null && mHeadsetContext != null) {
+            com.viro.core.internal.PassthroughCameraFeed.get(mHeadsetContext).removeListener(mBackgroundListener);
+        }
+        mBackgroundListener = null;
+        if (mNativeRecorderRef != 0) {
+            nativeSetPassthroughBackground(mNativeRecorderRef, null, null, 0, 0, null);
+        }
+    }
+
+    /** Y tightly packed, and U/V interleaved at half resolution, whatever the planes' strides. */
+    private void packFrame(android.media.Image image) {
+        int w = image.getWidth(), h = image.getHeight();
+        android.media.Image.Plane[] p = image.getPlanes();
+        if (mBackgroundY == null || mBackgroundY.length != w * h) {
+            mBackgroundY = new byte[w * h];
+            mBackgroundUV = new byte[(w / 2) * (h / 2) * 2];
+        }
+        java.nio.ByteBuffer y = p[0].getBuffer();
+        int yStride = p[0].getRowStride();
+        for (int row = 0; row < h; row++) {
+            y.position(row * yStride);
+            y.get(mBackgroundY, row * w, w);
+        }
+        java.nio.ByteBuffer u = p[1].getBuffer(), v = p[2].getBuffer();
+        int uRow = p[1].getRowStride(), uPix = p[1].getPixelStride();
+        int vRow = p[2].getRowStride(), vPix = p[2].getPixelStride();
+        int i = 0;
+        for (int row = 0; row < h / 2; row++) {
+            for (int col = 0; col < w / 2; col++) {
+                mBackgroundUV[i++] = u.get(row * uRow + col * uPix);
+                mBackgroundUV[i++] = v.get(row * vRow + col * vPix);
+            }
+        }
     }
 
     private RecordingErrorListener getEmptyStartListener() {
@@ -579,6 +668,7 @@ public class ViroMediaRecorder {
             }
         };
         nativeEnableFrameRecording(mNativeRecorderRef, false);
+        stopPassthroughBackground();
     }
 
     private synchronized void stopVideoRecordingAsync(final VideoRecordingFinishListener completionCallback) {
@@ -610,6 +700,7 @@ public class ViroMediaRecorder {
             }
         };
         nativeEnableFrameRecording(mNativeRecorderRef, false);
+        stopPassthroughBackground();
     }
 
     /**
@@ -904,4 +995,6 @@ public class ViroMediaRecorder {
     private native void nativeSetWatermark(long nativeRecorderRef, Bitmap watermark,
                                            float widthFraction, float bottomMarginFraction);
     private native void nativeClearWatermark(long nativeRecorderRef);
+    private native void nativeSetPassthroughBackground(long nativeRecorderRef, byte[] y, byte[] uv,
+                                                       int width, int height, float[] transform);
 }

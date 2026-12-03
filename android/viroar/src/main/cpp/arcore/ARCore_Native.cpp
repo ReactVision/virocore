@@ -9,6 +9,7 @@
 #include "ARCore_Native.h"
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
+#include <camera/NdkCameraMetadataTags.h>
 #include <android/log.h>
 
 #ifndef LOG_TAG
@@ -134,6 +135,10 @@ namespace arcore {
                             "Setting ARCore augmented face mode: %s",
                             enabled ? "MESH3D (front camera)" : "DISABLED");
         ArConfig_setAugmentedFaceMode(_session, _config, mode);
+    }
+
+    void ConfigNative::setTorchEnabled(bool enabled) {
+        ArConfig_setFlashMode(_session, _config, enabled ? AR_FLASH_MODE_TORCH : AR_FLASH_MODE_OFF);
     }
 
 #pragma mark - AugmentedImageDatabase
@@ -693,6 +698,26 @@ namespace arcore {
     void FrameNative::getLightEstimate(LightEstimate *outLightEstimate) {
         ArFrame_getLightEstimate(_session, _frame,
                                  ((LightEstimateNative *) outLightEstimate)->_lightEstimate);
+    }
+
+    bool FrameNative::getExposure(int64_t *outExposureNs, int32_t *outIso) {
+        *outExposureNs = -1;
+        *outIso = -1;
+        ArImageMetadata *metadata = nullptr;
+        if (ArFrame_acquireImageMetadata(_session, _frame, &metadata) != AR_SUCCESS || !metadata) {
+            return false;
+        }
+        ArImageMetadata_const_entry entry;
+        if (ArImageMetadata_getConstEntry(_session, metadata, ACAMERA_SENSOR_EXPOSURE_TIME, &entry) == AR_SUCCESS &&
+            entry.count > 0) {
+            *outExposureNs = entry.data.i64[0];
+        }
+        if (ArImageMetadata_getConstEntry(_session, metadata, ACAMERA_SENSOR_SENSITIVITY, &entry) == AR_SUCCESS &&
+            entry.count > 0) {
+            *outIso = entry.data.i32[0];
+        }
+        ArImageMetadata_release(metadata);
+        return true;
     }
 
     int64_t FrameNative::getTimestampNs() {
