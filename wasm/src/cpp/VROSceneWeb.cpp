@@ -122,11 +122,25 @@ private:
     bool _toggled;
 };
 
+// The shortest time between two drawn frames, in ms; 0 draws on every display
+// frame. Set by viroSetMaxFrameRate.
+static double sMinFrameInterval = 0;
+static double sNextFrameTime = 0;
+
 // emscripten_set_main_loop requires a plain C-style callback.
 static void VROSceneWebMainLoop() {
-    if (sInstance != nullptr) {
-        sInstance->drawFrame();
+    if (sInstance == nullptr) return;
+    if (sMinFrameInterval > 0) {
+        // Display frames arrive a little early or late, so one within a few ms
+        // of its slot is drawn. Slots advance by the interval, not from the time
+        // drawn, or a cap that does not divide the display rate would round down
+        // to one that does (24 fps for 30 on a 72 Hz display).
+        double now = emscripten_get_now();
+        if (now < sNextFrameTime - 4) return;
+        sNextFrameTime = now - sNextFrameTime > sMinFrameInterval ? now + sMinFrameInterval
+                                                                   : sNextFrameTime + sMinFrameInterval;
     }
+    sInstance->drawFrame();
 }
 
 VROSceneWeb::VROSceneWeb(std::string canvasSelector, int width, int height) :
@@ -574,6 +588,12 @@ static void setViroSceneSize(int width, int height) {
     if (sScene) {
         sScene->setSize(width, height);
     }
+}
+
+// Draw at most `fps` frames a second; 0 or less draws on every display frame.
+// A skipped display frame keeps the previous picture on the canvas.
+static void viroSetMaxFrameRate(float fps) {
+    sMinFrameInterval = fps > 0 ? 1000.0 / fps : 0;
 }
 
 // Stops drawing for good: a disposed renderer, or one whose WebGL context was
@@ -1981,6 +2001,8 @@ struct WebSourceTexture {
     bool sRGB;
     int width;
     int height;
+    // Quarter turns clockwise that viroUpdateTextureFromYuv applies to the planes.
+    int turns = 0;
 };
 static std::unordered_map<int, WebSourceTexture> sSourceTextures;
 
@@ -2009,6 +2031,188 @@ EM_JS(int, viro_upload_texture_source, (GLuint name, emscripten::EM_VAL sourceHa
     gl.bindTexture(gl.TEXTURE_2D, previous);
     // Both sizes fit in 16 bits; pack them so one call answers both.
     return (w << 16) | h;
+});
+
+// Fill GL texture `name` from a camera frame's planes, converting YUV to RGB on
+// the GPU. A CPU-backed frame handed to texSubImage2D is converted and copied
+// whole by the browser, which cost about 30 ms a frame on a Pixel 6 Pro; the
+// planes are a third of the bytes and the conversion is one small draw.
+//
+// `data` is a Uint8Array holding the planes at the given offsets and strides.
+// nv12 has one interleaved chroma plane (at uOffset); otherwise U and V are
+// separate. kr and kb are the luma coefficients of the frame's matrix. `turns`
+// quarter turns clockwise are applied in the same draw, and an odd count gives
+// a texture height x width in size. The
+// texture is SRGB8_ALPHA8 and GL encodes on write, so the shader decodes first
+// and the stored bytes are the frame's own R'G'B'.
+//
+// GL state is put back where reading it is free. isProgram and the color mask
+// and UNPACK_ROW_LENGTH queries each wait for the GPU process (about 6 ms a
+// frame together on the same phone), so those are not read: the mask is left
+// all-on, which VRODriverOpenGL::willRenderFrame sets every frame anyway, and
+// the row length returns to 0, which nothing else here changes.
+//
+// Returns 1 when the texture was filled, 2 when the context is lost (nothing to
+// do), 0 when the layout does not fit the data or the shader failed.
+EM_JS(int, viro_upload_texture_yuv, (GLuint name, emscripten::EM_VAL dataHandle,
+                                     int width, int height, bool nv12,
+                                     int yOffset, int yStride, int uOffset, int uStride,
+                                     int vOffset, int vStride, bool fullRange,
+                                     float kr, float kb, bool sRGB, int turns,
+                                     int prevWidth, int prevHeight), {
+    var data = Emval.toValue(dataHandle);
+    var gl = GLctx;
+    if (gl.isContextLost()) return 2;
+    var cw = (width + 1) >> 1;
+    var ch = (height + 1) >> 1;
+    var planes = nv12
+        ? [[width, height, yOffset, yStride, 1], [cw, ch, uOffset, uStride, 2]]
+        : [[width, height, yOffset, yStride, 1], [cw, ch, uOffset, uStride, 1], [cw, ch, vOffset, vStride, 1]];
+    for (var i = 0; i < planes.length; i++) {
+        var p = planes[i];
+        if (p[3] < p[0] * p[4] || p[2] + (p[1] - 1) * p[3] + p[0] * p[4] > data.length) return 0;
+    }
+
+    var st = Module.viroYuvUpload;
+    if (!st || st.gl !== gl) {
+        // Nothing made before a lost context is usable after it.
+        gl.canvas.addEventListener("webglcontextlost", function() { Module.viroYuvUpload = null; }, { once: true });
+        var compile = function(type, source) {
+            var shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            return shader;
+        };
+        var program = gl.createProgram();
+        gl.attachShader(program, compile(gl.VERTEX_SHADER,
+            "#version 300 es\n" +
+            "uniform int u_turns;\n" +
+            "out vec2 v_uv;\n" +
+            "void main() {\n" +
+            "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n" +
+            "  v_uv = u_turns == 1 ? vec2(p.y, 1.0 - p.x) : u_turns == 2 ? 1.0 - p\n" +
+            "       : u_turns == 3 ? vec2(1.0 - p.y, p.x) : p;\n" +
+            "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n" +
+            "}\n"));
+        gl.attachShader(program, compile(gl.FRAGMENT_SHADER,
+            "#version 300 es\n" +
+            "precision highp float;\n" +
+            "uniform sampler2D u_y; uniform sampler2D u_u; uniform sampler2D u_v;\n" +
+            "uniform bool u_nv12; uniform bool u_full; uniform bool u_encoded; uniform vec2 u_k;\n" +
+            "in vec2 v_uv; out vec4 color;\n" +
+            "void main() {\n" +
+            "  float y = texture(u_y, v_uv).r;\n" +
+            "  vec2 c = u_nv12 ? texture(u_u, v_uv).rg : vec2(texture(u_u, v_uv).r, texture(u_v, v_uv).r);\n" +
+            "  c -= 128.0 / 255.0;\n" +
+            "  if (!u_full) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }\n" +
+            "  float r = y + 2.0 * (1.0 - u_k.x) * c.y;\n" +
+            "  float b = y + 2.0 * (1.0 - u_k.y) * c.x;\n" +
+            "  float g = (y - u_k.x * r - u_k.y * b) / (1.0 - u_k.x - u_k.y);\n" +
+            "  vec3 rgb = clamp(vec3(r, g, b), 0.0, 1.0);\n" +
+            "  if (u_encoded) rgb = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, rgb));\n" +
+            "  color = vec4(rgb, 1.0);\n" +
+            "}\n"));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            if (!gl.isContextLost()) console.warn("viro: camera plane shader failed: " + gl.getProgramInfoLog(program));
+            gl.deleteProgram(program);
+            return 0;
+        }
+        var uniform = function(n) { return gl.getUniformLocation(program, n); };
+        st = Module.viroYuvUpload = {
+            gl: gl, program: program, vao: gl.createVertexArray(), fbo: gl.createFramebuffer(),
+            textures: [null, null, null], sizes: ["", "", ""],
+            samplers: [uniform("u_y"), uniform("u_u"), uniform("u_v")],
+            nv12: uniform("u_nv12"), full: uniform("u_full"), encoded: uniform("u_encoded"), k: uniform("u_k"),
+            turns: uniform("u_turns")
+        };
+    }
+
+    var active = gl.getParameter(gl.ACTIVE_TEXTURE);
+    var unpackBuffer = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
+    var alignment = gl.getParameter(gl.UNPACK_ALIGNMENT);
+    var bound = [];
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    for (var i = 0; i < 3; i++) {
+        gl.activeTexture(gl.TEXTURE0 + i);
+        bound.push(gl.getParameter(gl.TEXTURE_BINDING_2D));
+        // NV12 has no third plane; its sampler reads the chroma texture again.
+        var p = planes[Math.min(i, planes.length - 1)];
+        var size = p[0] + "x" + p[1] + "x" + p[4];
+        if (i < planes.length && st.sizes[i] !== size) {
+            if (st.textures[i]) gl.deleteTexture(st.textures[i]);
+            st.textures[i] = gl.createTexture();
+            st.sizes[i] = size;
+            gl.bindTexture(gl.TEXTURE_2D, st.textures[i]);
+            gl.texStorage2D(gl.TEXTURE_2D, 1, p[4] === 2 ? gl.RG8 : gl.R8, p[0], p[1]);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        }
+        gl.bindTexture(gl.TEXTURE_2D, st.textures[Math.min(i, planes.length - 1)]);
+        if (i < planes.length) {
+            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, p[3] / p[4]);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, p[0], p[1], p[4] === 2 ? gl.RG : gl.RED,
+                             gl.UNSIGNED_BYTE, data, p[2]);
+        }
+    }
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, unpackBuffer);
+
+    var target = GL.textures[name];
+    var outWidth = (turns & 1) ? height : width;
+    var outHeight = (turns & 1) ? width : height;
+    if (outWidth !== prevWidth || outHeight !== prevHeight) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, target);
+        gl.texImage2D(gl.TEXTURE_2D, 0, sRGB ? gl.SRGB8_ALPHA8 : gl.RGBA8, outWidth, outHeight, 0,
+                      gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindTexture(gl.TEXTURE_2D, st.textures[0]);
+    }
+
+    var drawFbo = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
+    var readFbo = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    var viewport = gl.getParameter(gl.VIEWPORT);
+    var program = gl.getParameter(gl.CURRENT_PROGRAM);
+    var vao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+    var caps = [gl.BLEND, gl.DEPTH_TEST, gl.STENCIL_TEST, gl.SCISSOR_TEST, gl.CULL_FACE,
+                gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE];
+    var enabled = caps.map(function(c) { return gl.isEnabled(c); });
+    caps.forEach(function(c) { gl.disable(c); });
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, st.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+    gl.viewport(0, 0, outWidth, outHeight);
+    gl.colorMask(true, true, true, true);
+    gl.useProgram(st.program);
+    gl.uniform1i(st.turns, turns);
+    for (var i = 0; i < 3; i++) gl.uniform1i(st.samplers[i], i);
+    gl.uniform1i(st.nv12, nv12 ? 1 : 0);
+    gl.uniform1i(st.full, fullRange ? 1 : 0);
+    gl.uniform1i(st.encoded, sRGB ? 1 : 0);
+    gl.uniform2f(st.k, kr, kb);
+    gl.bindVertexArray(st.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // Detached, so sampling the texture later is never a feedback loop.
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+
+    gl.bindVertexArray(vao);
+    gl.useProgram(program);
+    gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawFbo);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFbo);
+    caps.forEach(function(c, i) { if (enabled[i]) gl.enable(c); });
+    for (var i = 0; i < 3; i++) {
+        gl.activeTexture(gl.TEXTURE0 + i);
+        gl.bindTexture(gl.TEXTURE_2D, bound[i]);
+    }
+    gl.activeTexture(active);
+    return 1;
 });
 
 // Create an empty source texture. sRGB as for viroCreateTextureRGBA: true for a
@@ -2053,6 +2257,35 @@ static bool viroUpdateTextureFromSource(int texture, emscripten::val source) {
     t.width = (packed >> 16) & 0xFFFF;
     t.height = packed & 0xFFFF;
     return true;
+}
+
+// Fill a source texture from a camera frame's planes; see viro_upload_texture_yuv.
+// matrix: 0 = BT.601, 1 = BT.709, 2 = BT.2020. False when the texture is not a
+// source texture, the layout does not fit the data or the shader failed.
+static bool viroUpdateTextureFromYuv(int texture, emscripten::val data, int width, int height,
+                                     bool nv12, int yOffset, int yStride, int uOffset, int uStride,
+                                     int vOffset, int vStride, bool fullRange, int matrix) {
+    auto it = sSourceTextures.find(texture);
+    if (it == sSourceTextures.end() || width <= 0 || height <= 0) return false;
+    WebSourceTexture &t = it->second;
+    float kr = matrix == 1 ? 0.2126f : matrix == 2 ? 0.2627f : 0.299f;
+    float kb = matrix == 1 ? 0.0722f : matrix == 2 ? 0.0593f : 0.114f;
+    int result = viro_upload_texture_yuv(t.name, data.as_handle(), width, height, nv12, yOffset,
+                                         yStride, uOffset, uStride, vOffset, vStride, fullRange,
+                                         kr, kb, t.sRGB, t.turns, t.width, t.height);
+    if (result == 1) {
+        t.width = (t.turns & 1) ? height : width;
+        t.height = (t.turns & 1) ? width : height;
+    }
+    return result != 0;
+}
+
+// Quarter turns clockwise that viroUpdateTextureFromYuv applies to the planes
+// it is given, for a camera whose planes are not upright. The texture comes out
+// upright, so an odd count swaps its width and height.
+static void viroSetSourceTextureRotation(int texture, int quarterTurns) {
+    auto it = sSourceTextures.find(texture);
+    if (it != sSourceTextures.end()) it->second.turns = quarterTurns & 3;
 }
 
 // mode: 0=Clamp,1=Repeat,2=ClampToBorder,3=Mirror
@@ -2949,6 +3182,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroSetCollisionCallback", &viroSetCollisionCallback);
     emscripten::function("viroOnTouch", &viroOnTouch);
     emscripten::function("viroStopMainLoop", &viroStopMainLoop);
+    emscripten::function("viroSetMaxFrameRate", &viroSetMaxFrameRate);
     emscripten::function("viroOnPinch", &viroOnPinch);
     emscripten::function("viroOnPointerHover", &viroOnPointerHover);
     emscripten::function("viroOnRotate", &viroOnRotate);
@@ -3035,6 +3269,8 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroDestroyTexture", &viroDestroyTexture);
     emscripten::function("viroCreateSourceTexture", &viroCreateSourceTexture);
     emscripten::function("viroUpdateTextureFromSource", &viroUpdateTextureFromSource);
+    emscripten::function("viroUpdateTextureFromYuv", &viroUpdateTextureFromYuv);
+    emscripten::function("viroSetSourceTextureRotation", &viroSetSourceTextureRotation);
     emscripten::function("viroSetMaterialShaderUniformTexture", &viroSetMaterialShaderUniformTexture);
     emscripten::function("viroCreateTextureCubeRGBA", &viroCreateTextureCubeRGBA);
     emscripten::function("viroLoadRadianceHDRTexture", &viroLoadRadianceHDRTexture);
