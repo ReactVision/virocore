@@ -59,6 +59,12 @@ public class ARSessionRecorder {
     private static final int MAX_PENDING_DEPTH_FRAMES = 12;
     // How long stop() waits for queued depth frames to reach the disk.
     private static final long DEPTH_DRAIN_TIMEOUT_S = 30;
+    // Video bitrate when start() is given 0.
+    private static final int DEFAULT_BITRATE = 11_000_000;
+    // arcore::TrackingFailureReason, as session.jsonl spells it (index = native value).
+    private static final String[] TRACKING_REASONS = {
+        null, "bad_state", "insufficient_light", "excessive_motion", "insufficient_features"
+    };
 
     public interface ErrorListener {
         /** Invoked off the calling thread if the encoder/sidecar fails mid-recording. */
@@ -109,6 +115,12 @@ public class ARSessionRecorder {
     // Only used by the packed fallback in fillInputBuffer().
     private byte[] mI420Buffer;
     private boolean mWarnedNoInputImage = false;
+    // Capture settings for this recording, written into the header. mHevc is decided
+    // from the first frame's size: HEVC asked for and an encoder that takes that size.
+    private boolean mHevcRequested;
+    private boolean mHevc;
+    private int mBitrate = DEFAULT_BITRATE;
+    private boolean mTorch;
 
     // Depth: PNG encoding and file writes happen on mDepthExecutor, since
     // onRecordingFrame() runs on the GL thread. mDepthActive is set once from native
@@ -127,6 +139,21 @@ public class ARSessionRecorder {
     }
 
     public synchronized void start(String outputDir) throws IOException {
+        start(outputDir, false, 0, false);
+    }
+
+    /**
+     * @param hevc    Encode video.mp4 as HEVC where the device has an encoder for the camera's
+     *                size; H.264 otherwise.
+     * @param bitrate Video bitrate in bits per second; 0 for the default (11 Mbps).
+     * @param torch   Whether the session turned the torch on for this recording; only written
+     *                into the header.
+     */
+    public synchronized void start(String outputDir, boolean hevc, int bitrate, boolean torch) throws IOException {
+        mHevcRequested = hevc;
+        mHevc = false;
+        mBitrate = bitrate > 0 ? bitrate : DEFAULT_BITRATE;
+        mTorch = torch;
         File dir = new File(outputDir);
         if (!dir.exists() && !dir.mkdirs()) {
             throw new IOException("Could not create output directory: " + outputDir);
@@ -347,7 +374,7 @@ public class ARSessionRecorder {
     public synchronized void onRecordingFrame(byte[] y, byte[] u, byte[] v, int[] dims,
                                                long timestampNs, float[] pose, double[] geo,
                                                byte[] depth, byte[] depthConfidence, int[] depthDims,
-                                               long depthTimestampNs) {
+                                               long depthTimestampNs, double[] conditions) {
         if (mSidecar == null) {
             return; // stop() already ran
         }
@@ -361,7 +388,7 @@ public class ARSessionRecorder {
         mLastTimestampNs = timestampNs;
 
         writeHeaderIfNeeded(width, height, pose[7], pose[8], pose[9], pose[10]);
-        writePoseLine(timestampNs, pose, geo);
+        writePoseLine(timestampNs, pose, geo, conditions);
         if (mDepthActive && depth != null && depthConfidence != null && depthDims != null) {
             enqueueDepthFrame(depth, depthConfidence, depthDims[0], depthDims[1], depthTimestampNs,
                               width, height, pose[7], pose[8], pose[9], pose[10]);
@@ -391,13 +418,20 @@ public class ARSessionRecorder {
             return;
         }
         mWroteHeader = true;
+        mHevc = mHevcRequested && hasHevcEncoder(width, height);
+        if (mHevcRequested && !mHevc) {
+            Log.i(TAG, "ARSessionRecorder: no HEVC encoder for " + width + "x" + height + ", recording H.264");
+        }
         // Extrinsics default to identity — a safe fallback;
         // ARCore does not expose a per-device IMU/camera calibration to do
-        // better here (matches the iOS recorder's same default).
+        // better here (matches the iOS recorder's same default). ARCore has no
+        // exposure control and no high-resolution stills, so max_exposure is null
+        // and stills false.
         String line = String.format(Locale.US,
             "{\"type\":\"header\",\"intrinsics\":{\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,\"width\":%d,\"height\":%d}," +
-            "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0},\"depth\":%b%s}",
-            fx, fy, cx, cy, width, height, mDepthActive,
+            "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0},\"depth\":%b," +
+            "\"capture\":{\"codec\":\"%s\",\"bitrate\":%d,\"max_exposure\":null,\"torch\":%b,\"stills\":false}%s}",
+            fx, fy, cx, cy, width, height, mDepthActive, mHevc ? "hevc" : "h264", mBitrate, mTorch,
             mHeaderExtra.isEmpty() ? "" : "," + mHeaderExtra);
         // Written immediately, not buffered — the header must be the sidecar's
         // first line, which it always is as long as it's flushed before any
@@ -418,7 +452,17 @@ public class ARSessionRecorder {
         }
     }
 
-    private void writePoseLine(long timestampNs, float[] pose, double[] geo) {
+    private static boolean hasHevcEncoder(int width, int height) {
+        try {
+            MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height);
+            return new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+                    .findEncoderForFormat(format) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void writePoseLine(long timestampNs, float[] pose, double[] geo, double[] conditions) {
         StringBuilder sb = new StringBuilder(192);
         sb.append(String.format(Locale.US,
             "{\"type\":\"pose\",\"t\":%d,\"orientation\":[%.6f,%.6f,%.6f,%.6f]," +
@@ -439,6 +483,28 @@ public class ARSessionRecorder {
                 "\"h_accuracy\":%s,\"heading\":%s,\"heading_accuracy\":%s}",
                 geo[1], geo[2], geo[3], hAcc, heading, headingAcc));
             mGpsFixCount++;
+        }
+        // conditions = [exposure s, ISO, pixel intensity, tracking (0 normal, 1 limited,
+        // 2 not available), arcore::TrackingFailureReason]; what ViroScan needs to judge
+        // low light and motion blur. A field is left out when native had no value.
+        if (conditions != null && conditions.length >= 5) {
+            if (isFinite(conditions[0]) && conditions[0] > 0) {
+                String iso = isFinite(conditions[1]) && conditions[1] > 0
+                        ? String.format(Locale.US, "%.1f", conditions[1]) : "null";
+                sb.append(String.format(Locale.US, ",\"exposure\":{\"duration\":%.6f,\"iso\":%s,\"offset\":null}",
+                        conditions[0], iso));
+            }
+            if (isFinite(conditions[2]) && conditions[2] > 0) {
+                sb.append(String.format(Locale.US, ",\"light\":{\"intensity\":%.4f,\"unit\":\"pixel\"}",
+                        conditions[2]));
+            }
+            int state = (int) conditions[3];
+            int reason = (int) conditions[4];
+            String reasonName = state != 0 && reason > 0 && reason < TRACKING_REASONS.length
+                    ? TRACKING_REASONS[reason] : null;
+            sb.append(",\"tracking\":\"").append(state == 0 ? "normal" : state == 1 ? "limited" : "not_available")
+              .append("\",\"tracking_reason\":")
+              .append(reasonName != null ? "\"" + reasonName + "\"" : "null");
         }
         sb.append("}");
         bufferLine(timestampNs, sb.toString());
@@ -682,15 +748,18 @@ public class ARSessionRecorder {
     private void initEncoder(int width, int height) throws IOException {
         mWidth = width;
         mHeight = height;
-        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, 11_000_000);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-
-        mEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-        mEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        mEncoder.start();
+        String mime = mHevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        try {
+            mEncoder = createEncoder(mime, width, height);
+        } catch (Exception e) {
+            if (!mHevc) {
+                throw e;
+            }
+            // The header already says hevc; the video decides, so say why it is not
+            Log.w(TAG, "ARSessionRecorder: HEVC encoder failed (" + e.getMessage() + "), recording H.264");
+            mHevc = false;
+            mEncoder = createEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
+        }
 
         mMuxer = new MediaMuxer(mOutputDir + "/video.mp4", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
         // Container-level only: players show it upright while the frames stay
@@ -699,6 +768,23 @@ public class ARSessionRecorder {
         mMuxer.setOrientationHint(getSensorOrientationDegrees());
         mMuxerStarted = false;
         mVideoTrackIndex = -1;
+    }
+
+    private MediaCodec createEncoder(String mime, int width, int height) throws IOException {
+        MediaFormat format = MediaFormat.createVideoFormat(mime, width, height);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, mBitrate);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        MediaCodec encoder = MediaCodec.createEncoderByType(mime);
+        try {
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            encoder.start();
+        } catch (RuntimeException e) {
+            encoder.release();
+            throw e;
+        }
+        return encoder;
     }
 
     // Degrees to rotate the sensor image upright on a device held portrait. Read from

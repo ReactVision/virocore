@@ -1871,7 +1871,9 @@ VRO_METHOD(void, nativeHostCloudAnchor)(VRO_ARGS
 VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
                                        VRO_REF(VROARSceneController) sceneController_j,
                                        VRO_STRING outputDir_j,
-                                       VRO_BOOL depth) {
+                                       VRO_BOOL depth,
+                                       VRO_DOUBLE maxExposureSeconds,
+                                       VRO_BOOL torch) {
     VRO_METHOD_PREAMBLE;
 
     std::weak_ptr<VROARScene> scene_w = std::dynamic_pointer_cast<VROARScene>(
@@ -1879,7 +1881,7 @@ VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
     std::string outputDir = VRO_STRING_STL(outputDir_j);
     VRO_WEAK obj_w = VRO_NEW_WEAK_GLOBAL_REF(obj);
 
-    VROPlatformDispatchAsyncRenderer([obj_w, outputDir, depth, scene_w] {
+    VROPlatformDispatchAsyncRenderer([obj_w, outputDir, depth, maxExposureSeconds, torch, scene_w] {
         VRO_ENV env = VROPlatformGetJNIEnv();
         VRO_OBJECT obj_j = VRO_NEW_LOCAL_REF(obj_w);
         if (VRO_IS_OBJECT_NULL(obj_j)) {
@@ -1906,6 +1908,8 @@ VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
         VROARRecordingConfig config;
         config.outputDir = outputDir;
         config.depth = depth;
+        config.maxExposureSeconds = maxExposureSeconds;
+        config.torch = torch;
         session->startRecording(config,
             [obj_w, session] {
                 VRO_ENV env = VROPlatformGetJNIEnv();
@@ -1970,6 +1974,26 @@ VRO_METHOD(VRO_INT, nativeGetRecordingStatus)(VRO_ARGS
         return (VRO_INT) VROARRecordingStatus::Unsupported;
     }
     return (VRO_INT) session->getRecordingStatus();
+}
+
+// [valid, exposure s, ISO, light, light in lumens, tracking normal, turning deg/s,
+// predicted blur px, dark]; see ARScene.CaptureConditions.
+VRO_METHOD(VRO_DOUBLE_ARRAY, nativeGetCaptureConditions)(VRO_ARGS
+                                                        VRO_REF(VROARSceneController) sceneController_j) {
+    VRO_METHOD_PREAMBLE;
+    VROARCaptureConditions c;
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSession> session = scene ? scene->getARSession() : nullptr;
+    if (session) {
+        c = session->getCaptureConditions();
+    }
+    double values[9] = { c.valid ? 1.0 : 0.0, c.exposureSeconds, c.iso, c.lightIntensity,
+                         c.lightInLumens ? 1.0 : 0.0, c.trackingNormal ? 1.0 : 0.0,
+                         c.angularSpeedDegPerSec, c.predictedBlurPx, c.dark ? 1.0 : 0.0 };
+    VRO_DOUBLE_ARRAY array = VRO_NEW_DOUBLE_ARRAY(9);
+    VRO_DOUBLE_ARRAY_SET(array, 0, 9, values);
+    return array;
 }
 
 VRO_METHOD(VRO_BOOL, nativeIsRecordingSupported)(VRO_ARGS

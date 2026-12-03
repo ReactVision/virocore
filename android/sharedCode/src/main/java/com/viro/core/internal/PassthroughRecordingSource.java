@@ -100,7 +100,7 @@ public class PassthroughRecordingSource implements PassthroughCameraFeed.Listene
                 p[2].getRowStride(), p[2].getPixelStride()};
         mRecorder.onRecordingFrame(PassthroughCameraFeed.bytes(p[0].getBuffer()),
                 PassthroughCameraFeed.bytes(p[1].getBuffer()), PassthroughCameraFeed.bytes(p[2].getBuffer()),
-                dims, monotonicNs, pose, null, null, null, null, 0);
+                dims, monotonicNs, pose, null, null, null, null, 0, null);
         if (!mStartedReported) {
             mStartedReported = true;
             mListener.onStarted();
