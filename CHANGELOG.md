@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+### Fixed
+
+- **A glTF mesh whose primitives share one buffer view no longer overruns its vertex descriptor (`VROGeometrySubstrateOpenGL`).** The loader makes one vertex buffer per buffer view, and the substrate grouped attributes by vertex buffer alone, so every primitive of such a mesh landed in one group and `configureVertexDescriptor` wrote past its 10 attribute slots on the first frame that drew it. Older exporters (COLLADA2GLTF, the Khronos `VirtualCity` and `BrainStem` samples) write meshes this way. On Android the app aborted with `stack corruption detected (-fstack-protector)` in `readGeometrySources` on the GL thread; on the web it trapped as `memory access out of bounds` or `null function` from `VRODriverOpenGL::newGeometrySubstrate`, or left the model unopened. Attributes are now grouped by vertex buffer and geometry element, and a group past 10 attributes warns and binds the first 10.
+
 ## v3.4.0 — 2 December 2026
 
 Quest, audio, animation and AR recording; every platform for the physics and glTF fixes. The native build ships in `@reactvision/react-viro` 3.4.0.
