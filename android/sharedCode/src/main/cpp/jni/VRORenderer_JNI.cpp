@@ -221,6 +221,27 @@ VRO_METHOD(jint, nativeGetEyeWidth)(VRO_ARGS
     return xrRenderer ? (jint)xrRenderer->getEyeWidth() : 0;
 }
 
+// The homography that puts a passthrough camera frame under the recorded eye; null while
+// passthrough is off. lens = [qx, qy, qz, qw, tx, ty, tz], intrinsics = [fx, fy, cx, cy].
+VRO_METHOD(jfloatArray, nativePassthroughBackgroundTransform)(VRO_ARGS
+                                                             jlong rendererRef, jlong monotonicNs,
+                                                             jfloatArray lens_j, jfloatArray intrinsics_j,
+                                                             jint width, jint height) {
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(Renderer::native(rendererRef));
+    if (!xrRenderer || env->GetArrayLength(lens_j) < 7 || env->GetArrayLength(intrinsics_j) < 4) {
+        return nullptr;
+    }
+    float lens[7], K[4], H[9];
+    env->GetFloatArrayRegion(lens_j, 0, 7, lens);
+    env->GetFloatArrayRegion(intrinsics_j, 0, 4, K);
+    if (!xrRenderer->passthroughBackgroundTransform((int64_t) monotonicNs, lens, lens + 4, K, width, height, H)) {
+        return nullptr;
+    }
+    jfloatArray out = env->NewFloatArray(9);
+    if (out) env->SetFloatArrayRegion(out, 0, 9, H);
+    return out;
+}
+
 VRO_METHOD(jint, nativeGetEyeHeight)(VRO_ARGS
                                      jlong rendererRef) {
     auto base = Renderer::native(rendererRef);

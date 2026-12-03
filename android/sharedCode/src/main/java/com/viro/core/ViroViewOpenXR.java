@@ -579,6 +579,7 @@ public class ViroViewOpenXR extends ViroView {
                 return null;
             }
             mMediaRecorder = new ViroMediaRecorder(getContext(), mNativeRenderer, width, height);
+            mMediaRecorder.setHeadsetPassthrough(getContext(), mNativeRenderer);
         }
         return mMediaRecorder;
     }
@@ -589,6 +590,10 @@ public class ViroViewOpenXR extends ViroView {
             return;
         }
         super.setScene(scene);
+        if (scene instanceof ARScene) {
+            // Image targets and recording read the passthrough camera, which needs a context.
+            ((ARScene) scene).setHeadsetContext(getContext());
+        }
         // If the renderer is not yet initialized (waiting for host Activity to
         // resume), the scene is applied later inside initRenderer().
         if (mNativeRenderer != null) {

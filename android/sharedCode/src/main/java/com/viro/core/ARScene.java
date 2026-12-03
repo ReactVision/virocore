@@ -539,6 +539,9 @@ public class ARScene extends Scene {
     // this class only bridges native's per-frame calls to it.
     // stopRecording() may run off the UI thread.
     private volatile com.viro.core.internal.ARSessionRecorder mSessionRecorder;
+    // On a headset (OpenXR session), the frames come from the passthrough camera.
+    private volatile com.viro.core.internal.PassthroughRecordingSource mPassthroughSource;
+    private volatile boolean mPassthroughRecording;
     // Start and stop run on their own threads; taking or setting mSessionRecorder under this lock makes
     // each stop own one recorder, so a second stop answers "Not recording" as on iOS.
     private final Object mRecorderLock = new Object();
@@ -607,6 +610,8 @@ public class ARScene extends Scene {
      */
     @Override
     public void dispose() {
+        stopHeadsetImageTracking();
+        stopPassthroughSource();
         super.dispose();
         if (mNativeARDelegateRef != 0) {
             nativeDestroyARSceneDelegate(mNativeARDelegateRef);
@@ -898,6 +903,7 @@ public class ARScene extends Scene {
     public void addARImageTarget(ARImageTarget target) {
         if (mNativeRef == 0) return;
         nativeAddARImageTarget(mNativeRef, target.getNativeRef());
+        startHeadsetImageTracking();
     }
 
     /**
@@ -988,6 +994,7 @@ public class ARScene extends Scene {
     public void addARImageTargetDeclarative(ARImageTarget target) {
         if (mNativeRef == 0) return;
         nativeAddARImageTargetDeclarative(mNativeRef, target.getNativeRef());
+        startHeadsetImageTracking();
     }
     //#ENDIF
 
@@ -1155,7 +1162,122 @@ public class ARScene extends Scene {
             return;
         }
         mRecordingStartListener = listener;
+        if (nativeIsOpenXRSession(mNativeRef)) {
+            startPassthroughRecording(context, recorder, depth);
+            return;
+        }
         nativeStartRecording(mNativeRef, outputDir, depth);
+    }
+
+    /*
+     Quest: the session has no camera image of its own, so the left passthrough camera
+     records, each frame posed with the head pose at its exposure time. No depth.
+     */
+    private void startPassthroughRecording(Context context,
+                                           final com.viro.core.internal.ARSessionRecorder recorder,
+                                           boolean depth) {
+        if (depth) {
+            Log.w("Viro", "A headset recording has no depth; recording without it");
+        }
+        final com.viro.core.internal.PassthroughRecordingSource source =
+                new com.viro.core.internal.PassthroughRecordingSource(context, recorder,
+                        ns -> mNativeRef == 0 ? null : nativeLocateHeadAt(mNativeRef, ns),
+                        new com.viro.core.internal.PassthroughRecordingSource.Listener() {
+                            private boolean mStarted;
+                            @Override public void onStarted() {
+                                mStarted = true;
+                                mPassthroughRecording = true;
+                                onRecordingStartSuccess(false);
+                            }
+                            @Override public void onError(String message) {
+                                if (mStarted) {
+                                    // Mid-recording: the recording stays, with what it got.
+                                    if (mNativeRef != 0) nativeReportRecordingError(mNativeRef, message);
+                                    return;
+                                }
+                                stopPassthroughSource();
+                                onRecordingStartFailure(message);
+                            }
+                        });
+        mPassthroughSource = source;
+        source.start();
+    }
+
+    // ── Image targets on a headset ──────────────────────────────────────────
+    //
+    // A headset's runtime tracks no images, so the passthrough camera's frames are searched
+    // for the scene's targets (VROARSessionOpenXR::processCameraFrame) a few times a second,
+    // and a found target places its image anchor like ARCore's would.
+
+    private static final long IMAGE_SEARCH_INTERVAL_NS = 150_000_000L;
+    private volatile Context mHeadsetContext;
+    private com.viro.core.internal.PassthroughCameraFeed.Listener mImageTrackingListener;
+
+    /** Set by ViroViewOpenXR when this scene runs on a headset. */
+    void setHeadsetContext(Context context) {
+        mHeadsetContext = context == null ? null : context.getApplicationContext();
+        // Targets added before the scene reached the headset start searching now.
+        if (mNativeRef != 0 && nativeIsOpenXRSession(mNativeRef) && nativeHasImageTargets(mNativeRef)) {
+            startHeadsetImageTracking();
+        }
+    }
+
+    private synchronized void startHeadsetImageTracking() {
+        Context context = mHeadsetContext;
+        if (mImageTrackingListener != null || context == null || mNativeRef == 0 || !nativeIsOpenXRSession(mNativeRef)) {
+            return;
+        }
+        mImageTrackingListener = new com.viro.core.internal.PassthroughCameraFeed.Listener() {
+            private long mLastSearchNs = Long.MIN_VALUE;
+
+            @Override
+            public void onFrame(android.media.Image image, long monotonicNs,
+                                com.viro.core.internal.PassthroughCameraFeed feed) {
+                long ref = mNativeRef;
+                if (ref == 0 || (mLastSearchNs != Long.MIN_VALUE && monotonicNs - mLastSearchNs < IMAGE_SEARCH_INTERVAL_NS)) {
+                    return;
+                }
+                if (!nativeHasImageTargets(ref)) {
+                    return;
+                }
+                float[] head = nativeLocateHeadAt(ref, monotonicNs);
+                if (head == null) {
+                    return;
+                }
+                mLastSearchNs = monotonicNs;
+                float[] pose = feed.cameraPose(head);
+                float[] k = feed.intrinsics();
+                android.media.Image.Plane luma = image.getPlanes()[0];
+                nativeProcessCameraFrame(ref, com.viro.core.internal.PassthroughCameraFeed.bytes(luma.getBuffer()),
+                        image.getWidth(), image.getHeight(), luma.getRowStride(), pose, k[0], k[1], k[2], k[3]);
+            }
+
+            @Override
+            public void onError(String message) {
+                Log.w("Viro", "Image targets on this headset need its passthrough camera: " + message);
+                synchronized (ARScene.this) {
+                    mImageTrackingListener = null;
+                }
+            }
+        };
+        com.viro.core.internal.PassthroughCameraFeed.get(context).addListener(mImageTrackingListener);
+    }
+
+    private synchronized void stopHeadsetImageTracking() {
+        Context context = mHeadsetContext;
+        if (mImageTrackingListener != null && context != null) {
+            com.viro.core.internal.PassthroughCameraFeed.get(context).removeListener(mImageTrackingListener);
+        }
+        mImageTrackingListener = null;
+    }
+
+    private void stopPassthroughSource() {
+        com.viro.core.internal.PassthroughRecordingSource source = mPassthroughSource;
+        mPassthroughSource = null;
+        mPassthroughRecording = false;
+        if (source != null) {
+            source.stop();
+        }
     }
 
     /**
@@ -1167,6 +1289,7 @@ public class ARScene extends Scene {
      */
     public RecordingResult stopRecording() {
         // The recorder is Java-side, so it still stops after dispose.
+        stopPassthroughSource();
         if (mNativeRef != 0) nativeStopRecording(mNativeRef);
         com.viro.core.internal.ARSessionRecorder recorder;
         synchronized (mRecorderLock) {
@@ -1188,6 +1311,10 @@ public class ARScene extends Scene {
         if (mNativeRef == 0) {
             return false;
         }
+        if (nativeIsOpenXRSession(mNativeRef)) {
+            // The passthrough camera; whether this headset has one, start() finds out.
+            return !depth;
+        }
         return nativeIsRecordingSupported(mNativeRef, depth);
     }
 
@@ -1195,6 +1322,9 @@ public class ARScene extends Scene {
     public RecordingStatus getRecordingStatus() {
         if (mNativeRef == 0) {
             return RecordingStatus.UNSUPPORTED;
+        }
+        if (nativeIsOpenXRSession(mNativeRef)) {
+            return mPassthroughRecording ? RecordingStatus.RECORDING : RecordingStatus.NONE;
         }
         int ordinal = nativeGetRecordingStatus(mNativeRef);
         RecordingStatus[] values = RecordingStatus.values();
@@ -2318,6 +2448,61 @@ public class ARScene extends Scene {
         return nativeGetSemanticLabelFraction(mNativeRef, labelIndex);
     }
 
+    /**
+     * A CPU copy of the current frame's whole depth map. Pixels are row-major in the depth
+     * image's own axes, which cover the camera image's field of view.
+     */
+    public static class DepthMap {
+        /** Depth image size in pixels. */
+        public int width, height;
+        /** Metres along the optical axis, width * height values; 0 means no estimate. */
+        public float[] depth;
+        /** Confidence image size in pixels; 0 when there is none. */
+        public int confidenceWidth, confidenceHeight;
+        /** Confidence in [0, 1], confidenceWidth * confidenceHeight values; null when there is none. */
+        public float[] confidence;
+        /** Pinhole intrinsics scaled to the depth image. */
+        public float fx, fy, cx, cy;
+        /** Column-major camera pose (GL axes) of the image the depth belongs to. */
+        public float[] cameraToWorld;
+    }
+
+    /**
+     * Copy the current frame's depth map, and its confidence map when ARCore gives one.
+     * Requires depth to be enabled on the session (occlusion or depth capture).
+     *
+     * @return The depth map, or null when the frame has no depth.
+     */
+    public DepthMap getDepthMap() {
+        if (mNativeRef == 0) {
+            return null;
+        }
+        float[] packed = nativeGetDepthMap(mNativeRef);
+        if (packed == null || packed.length < 24) {
+            return null;
+        }
+        DepthMap map = new DepthMap();
+        map.width = (int) packed[0];
+        map.height = (int) packed[1];
+        map.confidenceWidth = (int) packed[2];
+        map.confidenceHeight = (int) packed[3];
+        map.fx = packed[4];
+        map.fy = packed[5];
+        map.cx = packed[6];
+        map.cy = packed[7];
+        map.cameraToWorld = java.util.Arrays.copyOfRange(packed, 8, 24);
+        int depthCount = map.width * map.height;
+        int confidenceCount = map.confidenceWidth * map.confidenceHeight;
+        if (packed.length < 24 + depthCount + confidenceCount) {
+            return null;
+        }
+        map.depth = java.util.Arrays.copyOfRange(packed, 24, 24 + depthCount);
+        if (confidenceCount > 0) {
+            map.confidence = java.util.Arrays.copyOfRange(packed, 24 + depthCount, 24 + depthCount + confidenceCount);
+        }
+        return map;
+    }
+
     // ========================================================================
     // World Mesh API
     // ========================================================================
@@ -2582,6 +2767,7 @@ public class ARScene extends Scene {
     private native boolean nativeIsSemanticModeSupported(long sceneControllerRef);
     private native void nativeSetSemanticModeEnabled(long sceneControllerRef, boolean enabled);
     private native float nativeGetSemanticLabelFraction(long sceneControllerRef, int labelIndex);
+    private native float[] nativeGetDepthMap(long sceneControllerRef);
 
     // World Mesh API native methods
     private native void nativeSetWorldMeshEnabled(long sceneControllerRef, boolean enabled);
@@ -2603,6 +2789,11 @@ public class ARScene extends Scene {
     private native void nativeStartRecording(long sceneControllerRef, String outputDir, boolean depth);
     private native void nativeStopRecording(long sceneControllerRef);
     private native int nativeGetRecordingStatus(long sceneControllerRef);
+    private native boolean nativeIsOpenXRSession(long sceneControllerRef);
+    private native float[] nativeLocateHeadAt(long sceneControllerRef, long monotonicNs);
+    private native int nativeProcessCameraFrame(long sceneControllerRef, byte[] y, int width, int height,
+                                                int stride, float[] cameraPose, float fx, float fy, float cx, float cy);
+    private native boolean nativeHasImageTargets(long sceneControllerRef);
     private native boolean nativeIsRecordingSupported(long sceneControllerRef, boolean depth);
     private native void nativeReportRecordingError(long sceneControllerRef, String error);
 

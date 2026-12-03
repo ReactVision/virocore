@@ -62,6 +62,10 @@ public:
     // render thread; this uploads it to a GL texture and hands it to the recorder.
     void nativeSetWatermark(jobject watermark_j, float widthFraction, float bottomMarginFraction);
     void nativeClearWatermark();
+    void setPassthroughBackground(const uint8_t *y, const uint8_t *uv, int width, int height, const float H[9]) {
+        std::shared_ptr<VROAVRecorderAndroid> recorder = _nativeMediaRecorder;
+        if (recorder) recorder->setPassthroughBackground(y, uv, width, height, H);
+    }
 
     // Native to java calls
     void onBindToEGLSurface();

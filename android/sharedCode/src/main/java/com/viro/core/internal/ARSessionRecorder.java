@@ -375,6 +375,17 @@ public class ARSessionRecorder {
         }
     }
 
+    private volatile String mHeaderExtra = "";
+
+    /**
+     * Extra header fields, as a JSON fragment without braces ("\"a\":1,\"b\":2"), for sources
+     * that know more about their camera than ARCore does (the Quest passthrough camera's lens
+     * pose). Takes effect if called before the first frame.
+     */
+    public void setHeaderExtra(String jsonFields) {
+        mHeaderExtra = jsonFields == null ? "" : jsonFields;
+    }
+
     private void writeHeaderIfNeeded(int width, int height, float fx, float fy, float cx, float cy) {
         if (mWroteHeader) {
             return;
@@ -385,8 +396,9 @@ public class ARSessionRecorder {
         // better here (matches the iOS recorder's same default).
         String line = String.format(Locale.US,
             "{\"type\":\"header\",\"intrinsics\":{\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,\"width\":%d,\"height\":%d}," +
-            "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0},\"depth\":%b}",
-            fx, fy, cx, cy, width, height, mDepthActive);
+            "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0},\"depth\":%b%s}",
+            fx, fy, cx, cy, width, height, mDepthActive,
+            mHeaderExtra.isEmpty() ? "" : "," + mHeaderExtra);
         // Written immediately, not buffered — the header must be the sidecar's
         // first line, which it always is as long as it's flushed before any
         // buffered imu/pose line (guaranteed: header is only ever written from

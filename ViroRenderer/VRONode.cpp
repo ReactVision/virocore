@@ -1688,8 +1688,15 @@ void VRONode::hitTest(const VROCamera &camera, VROVector3f origin, VROVector3f r
 bool VRONode::hitTestGeometry(VROVector3f origin, VROVector3f ray,
                               VROMatrix4f transform, VROVector3f *intPt) {
     passert_thread(__func__);
-    std::shared_ptr<VROGeometrySource> vertexSource = _geometry->getGeometrySourcesForSemantic(VROGeometrySourceSemantic::Vertex).front();
-    
+    // A geometry with no vertex source (an empty model part, a text not yet laid out) has
+    // no triangles to hit; front() on the empty vector crashed the hit test.
+    std::vector<std::shared_ptr<VROGeometrySource>> vertexSources =
+        _geometry->getGeometrySourcesForSemantic(VROGeometrySourceSemantic::Vertex);
+    if (vertexSources.empty()) {
+        return false;
+    }
+    std::shared_ptr<VROGeometrySource> vertexSource = vertexSources.front();
+
     bool hit = false;
     float currentDistance = FLT_MAX;
     std::string tag = getTag();

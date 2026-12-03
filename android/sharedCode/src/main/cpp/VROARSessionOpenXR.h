@@ -27,6 +27,8 @@
 #define ANDROID_VROARSESSIONOPENXR_H
 
 #include <map>
+#include <functional>
+#include <mutex>
 #include <memory>
 #include <chrono>
 #include <vector>
@@ -85,6 +87,20 @@ public:
     /* The renderer replaced the base space (an app's recentre): room planes are located again in it. */
     void replaceBaseSpace(XrSpace baseSpace);
 
+    /*
+     Where the head was at a CLOCK_MONOTONIC time, in the session's world:
+     out = [qx, qy, qz, qw, px, py, pz]. Set by the renderer, which owns the
+     spaces; recording uses it to pose passthrough camera frames.
+     */
+    void setHeadLocator(std::function<bool(int64_t, float *)> locator) {
+        std::lock_guard<std::mutex> lock(_headLocatorMutex);
+        _headLocator = std::move(locator);
+    }
+    bool locateHeadAtMonotonicNs(int64_t monotonicNs, float out[7]) {
+        std::lock_guard<std::mutex> lock(_headLocatorMutex);
+        return _headLocator && _headLocator(monotonicNs, out);
+    }
+
     // ── Hit testing ────────────────────────────────────────────────────────────
     /*
      Ray-vs-plane hit test against the planes this session already tracks, done in
@@ -137,8 +153,20 @@ public:
     void setNumberOfTrackedImages(int numImages) override {}
     void loadARImageDatabase(std::shared_ptr<VROARImageDatabase> db) override {}
     void unloadARImageDatabase() override {}
-    void addARImageTarget(std::shared_ptr<VROARImageTarget> target) override {}
-    void removeARImageTarget(std::shared_ptr<VROARImageTarget> target) override {}
+    void addARImageTarget(std::shared_ptr<VROARImageTarget> target) override;
+    void removeARImageTarget(std::shared_ptr<VROARImageTarget> target) override;
+
+    /*
+     Image targets from the passthrough camera. The headset's runtime tracks no
+     images, so each frame the camera delivers (on its own thread) is searched
+     for every target, and a found target becomes or moves its image anchor.
+     y is the frame's luma plane; cameraPose is [qx, qy, qz, qw, px, py, pz] in
+     the session's world with GL camera axes, intrinsics in frame pixels.
+     Returns how many targets were found.
+     */
+    int processCameraFrame(const uint8_t *y, int width, int height, int stride,
+                           const float cameraPose[7], float fx, float fy, float cx, float cy);
+    bool hasImageTargets() const;
     void addARObjectTarget(std::shared_ptr<VROARObjectTarget> target) override {}
     void removeARObjectTarget(std::shared_ptr<VROARObjectTarget> target) override {}
     void hostCloudAnchor(std::shared_ptr<VROARAnchor> anchor, int ttlDays,
@@ -161,6 +189,11 @@ public:
 private:
 
     // ── OpenXR handles (not owned — owned by VROSceneRendererOpenXR) ───────────
+    struct ImageTargetState;
+    std::vector<std::shared_ptr<ImageTargetState>> _imageTargets;
+    mutable std::mutex _imageTargetsMutex;
+    std::function<bool(int64_t, float *)> _headLocator;
+    std::mutex _headLocatorMutex;
     XrInstance _instance    = XR_NULL_HANDLE;
     XrSession  _session     = XR_NULL_HANDLE;
     XrSpace    _baseSpace    = XR_NULL_HANDLE;

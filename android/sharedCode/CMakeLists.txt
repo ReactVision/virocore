@@ -265,6 +265,7 @@ add_library( # Sets the name of the library.
 
              # AR (Image Tracking)
              ../../ViroRenderer/VROARImageTargetAndroid.cpp
+             ${VIRO_RENDERER_SRC}/VROImageTrackerORB.cpp    # image targets on Quest (passthrough camera)
 
              # Animation
              ${VIRO_RENDERER_SRC}/VROTimingFunction.cpp
