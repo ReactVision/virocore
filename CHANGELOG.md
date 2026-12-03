@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## Unreleased (3.4.1)
+
+### Added
+
+- **Quest: ask Horizon OS to run Space Setup (`ViroViewOpenXR.requestSpaceSetup(SpaceSetupListener)`, `VROARSessionOpenXR::requestSceneCapture`, `XR_FB_scene_capture`).** Quest planes come only from the room model the wearer makes in Space Setup, so an app with no room had nothing to place on and could only tell the wearer to leave and find Space Setup in Settings (Soak Squad's device runs got no room planes at all). The renderer now enables `XR_FB_scene_capture` when the runtime lists it (optional, like the other scene extensions), loads `xrRequestSceneCaptureFB` beside the `XR_FB_scene` functions, and makes an empty request (`requestByteCount` 0, `request` null) as Meta's XrSceneModel sample does. The `XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB` event is forwarded from the `xrPollEvent` loop and matched by request id.
+  - `SpaceSetupListener` is told once, on the UI thread: `STATUS_COMPLETED` (the event carried `XR_SUCCESS`), `STATUS_FAILED` with the `XrResult` (from the event, or from the call itself), `STATUS_UNSUPPORTED` (no extension, no room-model session, or no renderer), or `STATUS_BUSY` (one request at a time).
+  - When the request completes, the room is queried on the next frame instead of at the next 5 s tick, so the planes Space Setup made reach `anchorWasDetected` at once.
+  - The listener is held through a strong global reference until it is answered, not a weak one. A request still waiting when the session is destroyed is answered `STATUS_FAILED` with `XR_ERROR_SESSION_LOST` (-17), and so is one still queued for the renderer thread when the view is disposed.
+  - Make the request on a user action, and say first why the app wants it. Nothing in the renderer asks by itself.
+
 ## v3.4.0 — 2 December 2026
 
 Quest, audio, animation and AR recording; every platform for the physics and glTF fixes. The native build ships in `@reactvision/react-viro` 3.4.0.
