@@ -214,7 +214,80 @@ bool VROARSessionOpenXR::initSceneDetection(XrInstance instance, XrSession sessi
     return true;
 }
 
+// ──────────────────────────────────────────────────────────────────────────────
+// XR_FB_scene_capture — ask Horizon OS to run Space Setup
+//
+// As Meta's XrSceneModel sample does: an empty request (requestByteCount 0,
+// request nullptr) from inside the running session, answered through
+// xrPollEvent with XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB. The sample
+// reloads the room on a button afterwards; here the room query is re-armed as
+// soon as the event arrives.
+// ──────────────────────────────────────────────────────────────────────────────
+
+bool VROARSessionOpenXR::initSceneCapture() {
+    if (_instance == XR_NULL_HANDLE) return false;
+    XrResult r = xrGetInstanceProcAddr(_instance, "xrRequestSceneCaptureFB",
+                                       (PFN_xrVoidFunction *)&_pfnRequestSceneCapture);
+    if (XR_FAILED(r) || _pfnRequestSceneCapture == nullptr) {
+        ALOGW("xrGetInstanceProcAddr('xrRequestSceneCaptureFB') failed: %d — "
+              "requestSpaceSetup unavailable", (int)r);
+        _pfnRequestSceneCapture = nullptr;
+        return false;
+    }
+    ALOGV("XR_FB_scene_capture initialised (Space Setup on request)");
+    return true;
+}
+
+void VROARSessionOpenXR::requestSceneCapture(SceneCaptureCallback callback) {
+    if (!callback) return;
+    if (!supportsSceneCapture()) {
+        ALOGW("[space-setup] request: unsupported (XR_FB_scene_capture not enabled, or no session)");
+        callback(SceneCaptureStatus::Unsupported, 0);
+        return;
+    }
+    if (_sceneCapturePending) {
+        ALOGW("[space-setup] request: busy (request %llu still waiting)",
+              (unsigned long long)_sceneCaptureRequestId);
+        callback(SceneCaptureStatus::Busy, 0);
+        return;
+    }
+
+    XrSceneCaptureRequestInfoFB info = { XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB };
+    info.next             = nullptr;
+    info.requestByteCount = 0;
+    info.request          = nullptr;
+
+    XrAsyncRequestIdFB requestId = 0;
+    XrResult r = _pfnRequestSceneCapture(_session, &info, &requestId);
+    if (XR_FAILED(r)) {
+        ALOGW("[space-setup] xrRequestSceneCaptureFB failed: %d", (int)r);
+        callback(SceneCaptureStatus::Failed, (int)r);
+        return;
+    }
+    ALOGV("[space-setup] requested (request %llu)", (unsigned long long)requestId);
+    _sceneCaptureRequestId = requestId;
+    _sceneCaptureCallback  = std::move(callback);
+    _sceneCapturePending   = true;
+}
+
+void VROARSessionOpenXR::abandonSceneCapture(XrResult reason) {
+    if (!_sceneCapturePending) return;
+    ALOGW("[space-setup] request %llu abandoned: %d",
+          (unsigned long long)_sceneCaptureRequestId, (int)reason);
+    // Clear the state before answering, so the answer may ask again.
+    SceneCaptureCallback callback = std::move(_sceneCaptureCallback);
+    _sceneCaptureCallback  = nullptr;
+    _sceneCapturePending   = false;
+    _sceneCaptureRequestId = 0;
+    if (callback) callback(SceneCaptureStatus::Failed, (int)reason);
+}
+
 void VROARSessionOpenXR::destroyPlaneDetector() {
+    // The session is going: a Space Setup request still waiting will never hear
+    // back, so it is answered now rather than left hanging.
+    abandonSceneCapture(XR_ERROR_SESSION_LOST);
+    _pfnRequestSceneCapture = nullptr;
+
     if (_planeDetector != XR_NULL_HANDLE && _pfnDestroyPlaneDetector) {
         _pfnDestroyPlaneDetector(_planeDetector);
     }
@@ -767,6 +840,35 @@ void VROARSessionOpenXR::onSpatialEvent(const XrEventDataBuffer &event) {
                 break;
             }
             locateAndReportSharedFrame();
+            break;
+        }
+
+        case XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB: {
+            auto *ev = reinterpret_cast<const XrEventDataSceneCaptureCompleteFB *>(&event);
+            if (!_sceneCapturePending || ev->requestId != _sceneCaptureRequestId) {
+                ALOGW("[space-setup] completion for unknown request %llu (result %d) ignored",
+                      (unsigned long long)ev->requestId, (int)ev->result);
+                break;
+            }
+            ALOGV("[space-setup] request %llu complete: %d",
+                  (unsigned long long)ev->requestId, (int)ev->result);
+
+            // Query the room on the next frame rather than at the next 5 s tick,
+            // so the planes Space Setup made reach onAnchorFound at once. A query
+            // in flight finishes first; the zeroed stamp then fires the next one.
+            // Re-armed on failure too: a cancelled Space Setup may still have
+            // changed the room, and one extra query costs nothing.
+            _lastSceneQuery = std::chrono::steady_clock::time_point{};
+
+            SceneCaptureCallback callback = std::move(_sceneCaptureCallback);
+            _sceneCaptureCallback  = nullptr;
+            _sceneCapturePending   = false;
+            _sceneCaptureRequestId = 0;
+            if (callback) {
+                callback(ev->result == XR_SUCCESS ? SceneCaptureStatus::Completed
+                                                  : SceneCaptureStatus::Failed,
+                         (int)ev->result);
+            }
             break;
         }
         default:

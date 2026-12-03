@@ -53,6 +53,7 @@ static constexpr const char *const kOptionalExtensions[] = {
     XR_FB_SCENE_EXTENSION_NAME,                 // M5: Meta room model (Space Setup) — bbox/boundary/labels
     XR_FB_SPATIAL_ENTITY_EXTENSION_NAME,        // M5: spatial entity components
     XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME,  // M5: query stored room entities
+    XR_FB_SCENE_CAPTURE_EXTENSION_NAME,         // requestSpaceSetup(): ask Horizon OS to run Space Setup
     XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME, // eye-gaze ray as an onHover source (Quest Pro only)
     XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME, // hide the boundary while passthrough shows the room
     XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME,    // skinned hand mesh for hand occlusion (capsules without it)
@@ -105,6 +106,10 @@ static_assert(xrListHas(kOptionalExtensions, kOptionalExtensionCount,
                         XR_META_SPATIAL_ENTITY_GROUP_SHARING_EXTENSION_NAME),
               "co-location: xrShareSpacesMETA is unreachable unless this is enabled at "
               "instance creation — see VROARSessionOpenXRSharedFrame.cpp");
+static_assert(xrListHas(kOptionalExtensions, kOptionalExtensionCount,
+                        XR_FB_SCENE_CAPTURE_EXTENSION_NAME),
+              "requestSpaceSetup: xrRequestSceneCaptureFB is refused unless "
+              "XR_FB_scene_capture is enabled at instance creation");
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Utility macros
@@ -354,6 +359,8 @@ bool VROSceneRendererOpenXR::initOpenXR() {
                     _fbSpatialEntityAvailable = true;
                 if (strcmp(optExt, XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME) == 0)
                     _fbSpatialQueryAvailable = true;
+                if (strcmp(optExt, XR_FB_SCENE_CAPTURE_EXTENSION_NAME) == 0)
+                    _fbSceneCaptureAvailable = true;
                 if (strcmp(optExt, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0)
                     _eyeGazeAvailable = true;
                 if (strcmp(optExt, XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME) == 0)
@@ -571,6 +578,12 @@ bool VROSceneRendererOpenXR::createSession() {
             _arSession.reset();
         } else {
             ALOGV("AR plane source: EXT=%d FB_scene=%d", (int)ext, (int)fb);
+        }
+        // Space Setup on request. Only with the room model: the planes it makes
+        // reach the scene through the XR_FB_scene query, and without that query
+        // a completed Space Setup would change nothing the app can see.
+        if (_arSession && fb && _fbSceneCaptureAvailable) {
+            _arSession->initSceneCapture();
         }
         if (_arSession) {
             // Recording pairs each passthrough camera frame with the head pose at its timestamp.
@@ -1237,6 +1250,20 @@ void VROSceneRendererOpenXR::recenterTracking() {
     _recenterRequested = true;
 }
 
+void VROSceneRendererOpenXR::requestSpaceSetup(
+        std::function<void(int status, int xrResult)> callback) {
+    if (!callback) return;
+    if (!_arSession || _session == XR_NULL_HANDLE) {
+        ALOGW("requestSpaceSetup: unsupported (no room-model session on this runtime)");
+        callback((int)VROARSessionOpenXR::SceneCaptureStatus::Unsupported, 0);
+        return;
+    }
+    _arSession->requestSceneCapture(
+        [callback](VROARSessionOpenXR::SceneCaptureStatus status, int xrResult) {
+            callback((int)status, xrResult);
+        });
+}
+
 XrSpace VROSceneRendererOpenXR::applyRecenter(XrTime time) {
     // The head is located in LOCAL, which the new space's pose is relative to,
     // not in _stageSpace, which an earlier recentre moved away from LOCAL.
@@ -1424,8 +1451,12 @@ void VROSceneRendererOpenXR::pollEvents() {
             // hung: the anchor existed and nothing was told about it.
             case XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB:
             case XR_TYPE_EVENT_DATA_SHARE_SPACES_COMPLETE_META:
-                // XR_FB_scene room-entity query + component-enable events, and
-                // the anchor create / share completions co-location waits on.
+            // requestSpaceSetup() waits on this one; not forwarded, its promise
+            // would never settle.
+            case XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB:
+                // XR_FB_scene room-entity query + component-enable events, the
+                // anchor create / share completions co-location waits on, and
+                // the Space Setup completion.
                 if (_arSession) {
                     _arSession->onSpatialEvent(event);
                 }
