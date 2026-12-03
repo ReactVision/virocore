@@ -61,9 +61,18 @@ public:
      */
     bool initSceneDetection(XrInstance instance, XrSession session, XrSpace baseSpace);
 
-    /* True if either plane source initialised. */
+    /*
+     Load XR_ANDROID_trackables entry points and create a plane tracker. Returns false
+     if the extension or tracker is unavailable. Android XR tracks planes continuously
+     and reports them in `baseSpace`; they feed the same anchor pipeline as the other
+     two sources.
+     */
+    bool initTrackablePlanes(XrInstance instance, XrSession session, XrSpace baseSpace);
+
+    /* True if any plane source initialised. */
     bool hasPlaneSource() const {
-        return _planeDetector != XR_NULL_HANDLE || _sceneAvailable;
+        return _planeDetector != XR_NULL_HANDLE || _sceneAvailable ||
+               _trackablePlaneTracker != XR_NULL_HANDLE;
     }
 
     /* Predicted display time for the current frame — set before updateFrame(). */
@@ -193,9 +202,18 @@ private:
     bool                _sceneDiagLogged = false;  // one-shot per-space diagnostics
     std::set<uint64_t>  _locatableRequested;       // spaces we've asked to enable LOCATABLE on
 
+    // ── XR_ANDROID_trackables ──────────────────────────────────────────────────
+    XrTrackableTrackerANDROID _trackablePlaneTracker = XR_NULL_HANDLE;
+    PFN_xrCreateTrackableTrackerANDROID  _pfnCreateTrackableTracker  = nullptr;
+    PFN_xrDestroyTrackableTrackerANDROID _pfnDestroyTrackableTracker = nullptr;
+    PFN_xrGetAllTrackablesANDROID        _pfnGetAllTrackables        = nullptr;
+    PFN_xrGetTrackablePlaneANDROID       _pfnGetTrackablePlane       = nullptr;
+    std::chrono::steady_clock::time_point _lastTrackableSweep;
+
     // planeId / space → Viro anchor, for tracking new / updated / removed planes.
     std::map<uint64_t, std::shared_ptr<VROARPlaneAnchor>> _planes;     // EXT path (planeId)
     std::map<uint64_t, std::shared_ptr<VROARPlaneAnchor>> _scenePlanes; // FB path (XrSpace handle)
+    std::map<uint64_t, std::shared_ptr<VROARPlaneAnchor>> _trackablePlanes; // Android XR path (XrTrackableANDROID)
     bool   _relocatePending = false;
     XrTime _relocateAt      = 0;
     std::set<uint64_t> _relocateKeys;  // room planes not yet located since the base space moved
@@ -237,6 +255,9 @@ private:
     void locateAndReportSharedFrame();
     void beginGroupQuery();
     void processSharedFrameQueryResults(XrAsyncRequestIdFB requestId);
+
+    // ── Android XR helpers ─────────────────────────────────────────────────────
+    void collectTrackablePlanes();
 
     // ── EXT helpers ─────────────────────────────────────────────────────────
     void beginDetectionSweep();

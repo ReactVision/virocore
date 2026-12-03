@@ -50,6 +50,7 @@ static constexpr const char *const kOptionalExtensions[] = {
     XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME,     // M3: aim pose + pinch strength from runtime
     XR_EXT_PLANE_DETECTION_EXTENSION_NAME,      // M5: real-time plane detection (cross-vendor)
     XR_FB_SCENE_EXTENSION_NAME,                 // M5: Meta room model (Space Setup) — bbox/boundary/labels
+    XR_ANDROID_TRACKABLES_EXTENSION_NAME,       // Android XR: planes the runtime tracks continuously
     XR_FB_SPATIAL_ENTITY_EXTENSION_NAME,        // M5: spatial entity components
     XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME,  // M5: query stored room entities
     XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME, // eye-gaze ray as an onHover source (Quest Pro only)
@@ -345,6 +346,8 @@ bool VROSceneRendererOpenXR::initOpenXR() {
                     _planeDetectionAvailable = true;
                 if (strcmp(optExt, XR_FB_SCENE_EXTENSION_NAME) == 0)
                     _fbSceneAvailable = true;
+                if (strcmp(optExt, XR_ANDROID_TRACKABLES_EXTENSION_NAME) == 0)
+                    _androidTrackablesAvailable = true;
                 if (strcmp(optExt, XR_FB_SPATIAL_ENTITY_EXTENSION_NAME) == 0)
                     _fbSpatialEntityAvailable = true;
                 if (strcmp(optExt, XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME) == 0)
@@ -553,19 +556,23 @@ bool VROSceneRendererOpenXR::createSession() {
     // the same world frame as rendered content:
     //   • XR_EXT_plane_detection — cross-vendor real-time (absent on Meta runtime)
     //   • XR_FB_scene + spatial_entity(_query) — Meta room model (Space Setup)
+    //   • XR_ANDROID_trackables — Android XR planes, tracked continuously
     bool fbSceneUsable = _fbSceneAvailable && _fbSpatialEntityAvailable &&
                          _fbSpatialQueryAvailable;
-    if (_planeDetectionAvailable || fbSceneUsable) {
+    if (_planeDetectionAvailable || fbSceneUsable || _androidTrackablesAvailable) {
         _arSession = std::make_shared<VROARSessionOpenXR>();
         bool ext = _planeDetectionAvailable &&
                    _arSession->initPlaneDetection(_instance, _session, _stageSpace);
         bool fb  = fbSceneUsable &&
                    _arSession->initSceneDetection(_instance, _session, _stageSpace);
-        if (!ext && !fb) {
-            ALOGW("No usable plane source initialised — AR-on-Quest planes disabled");
+        bool android = _androidTrackablesAvailable &&
+                       _arSession->initTrackablePlanes(_instance, _session, _stageSpace);
+        if (!ext && !fb && !android) {
+            ALOGW("No usable plane source initialised — AR planes disabled");
             _arSession.reset();
         } else {
-            ALOGV("AR plane source: EXT=%d FB_scene=%d", (int)ext, (int)fb);
+            ALOGV("AR plane source: EXT=%d FB_scene=%d ANDROID_trackables=%d",
+                  (int)ext, (int)fb, (int)android);
         }
     }
 

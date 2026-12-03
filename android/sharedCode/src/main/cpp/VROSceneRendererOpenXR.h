@@ -185,6 +185,7 @@ private:
     bool            _handAimExtAvailable   = false;  // XR_FB_hand_tracking_aim present
     bool            _planeDetectionAvailable = false;  // XR_EXT_plane_detection present
     bool            _fbSceneAvailable         = false;  // XR_FB_scene present
+    bool            _androidTrackablesAvailable = false;  // XR_ANDROID_trackables present
     bool            _fbSpatialEntityAvailable = false;  // XR_FB_spatial_entity present
     bool            _fbSpatialQueryAvailable  = false;  // XR_FB_spatial_entity_query present
     bool            _eyeGazeAvailable         = false;  // XR_EXT_eye_gaze_interaction present
