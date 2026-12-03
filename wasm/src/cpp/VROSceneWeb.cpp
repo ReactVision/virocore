@@ -2001,6 +2001,8 @@ struct WebSourceTexture {
     bool sRGB;
     int width;
     int height;
+    // Quarter turns clockwise that viroUpdateTextureFromYuv applies to the planes.
+    int turns = 0;
 };
 static std::unordered_map<int, WebSourceTexture> sSourceTextures;
 
@@ -2038,7 +2040,9 @@ EM_JS(int, viro_upload_texture_source, (GLuint name, emscripten::EM_VAL sourceHa
 //
 // `data` is a Uint8Array holding the planes at the given offsets and strides.
 // nv12 has one interleaved chroma plane (at uOffset); otherwise U and V are
-// separate. kr and kb are the luma coefficients of the frame's matrix. The
+// separate. kr and kb are the luma coefficients of the frame's matrix. `turns`
+// quarter turns clockwise are applied in the same draw, and an odd count gives
+// a texture height x width in size. The
 // texture is SRGB8_ALPHA8 and GL encodes on write, so the shader decodes first
 // and the stored bytes are the frame's own R'G'B'.
 //
@@ -2054,7 +2058,7 @@ EM_JS(int, viro_upload_texture_yuv, (GLuint name, emscripten::EM_VAL dataHandle,
                                      int width, int height, bool nv12,
                                      int yOffset, int yStride, int uOffset, int uStride,
                                      int vOffset, int vStride, bool fullRange,
-                                     float kr, float kb, bool sRGB,
+                                     float kr, float kb, bool sRGB, int turns,
                                      int prevWidth, int prevHeight), {
     var data = Emval.toValue(dataHandle);
     var gl = GLctx;
@@ -2082,10 +2086,12 @@ EM_JS(int, viro_upload_texture_yuv, (GLuint name, emscripten::EM_VAL dataHandle,
         var program = gl.createProgram();
         gl.attachShader(program, compile(gl.VERTEX_SHADER,
             "#version 300 es\n" +
+            "uniform int u_turns;\n" +
             "out vec2 v_uv;\n" +
             "void main() {\n" +
             "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n" +
-            "  v_uv = p;\n" +
+            "  v_uv = u_turns == 1 ? vec2(p.y, 1.0 - p.x) : u_turns == 2 ? 1.0 - p\n" +
+            "       : u_turns == 3 ? vec2(1.0 - p.y, p.x) : p;\n" +
             "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n" +
             "}\n"));
         gl.attachShader(program, compile(gl.FRAGMENT_SHADER,
@@ -2117,7 +2123,8 @@ EM_JS(int, viro_upload_texture_yuv, (GLuint name, emscripten::EM_VAL dataHandle,
             gl: gl, program: program, vao: gl.createVertexArray(), fbo: gl.createFramebuffer(),
             textures: [null, null, null], sizes: ["", "", ""],
             samplers: [uniform("u_y"), uniform("u_u"), uniform("u_v")],
-            nv12: uniform("u_nv12"), full: uniform("u_full"), encoded: uniform("u_encoded"), k: uniform("u_k")
+            nv12: uniform("u_nv12"), full: uniform("u_full"), encoded: uniform("u_encoded"), k: uniform("u_k"),
+            turns: uniform("u_turns")
         };
     }
 
@@ -2158,10 +2165,12 @@ EM_JS(int, viro_upload_texture_yuv, (GLuint name, emscripten::EM_VAL dataHandle,
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, unpackBuffer);
 
     var target = GL.textures[name];
-    if (width !== prevWidth || height !== prevHeight) {
+    var outWidth = (turns & 1) ? height : width;
+    var outHeight = (turns & 1) ? width : height;
+    if (outWidth !== prevWidth || outHeight !== prevHeight) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, target);
-        gl.texImage2D(gl.TEXTURE_2D, 0, sRGB ? gl.SRGB8_ALPHA8 : gl.RGBA8, width, height, 0,
+        gl.texImage2D(gl.TEXTURE_2D, 0, sRGB ? gl.SRGB8_ALPHA8 : gl.RGBA8, outWidth, outHeight, 0,
                       gl.RGBA, gl.UNSIGNED_BYTE, null);
         gl.bindTexture(gl.TEXTURE_2D, st.textures[0]);
     }
@@ -2178,9 +2187,10 @@ EM_JS(int, viro_upload_texture_yuv, (GLuint name, emscripten::EM_VAL dataHandle,
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, st.fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, outWidth, outHeight);
     gl.colorMask(true, true, true, true);
     gl.useProgram(st.program);
+    gl.uniform1i(st.turns, turns);
     for (var i = 0; i < 3; i++) gl.uniform1i(st.samplers[i], i);
     gl.uniform1i(st.nv12, nv12 ? 1 : 0);
     gl.uniform1i(st.full, fullRange ? 1 : 0);
@@ -2262,12 +2272,20 @@ static bool viroUpdateTextureFromYuv(int texture, emscripten::val data, int widt
     float kb = matrix == 1 ? 0.0722f : matrix == 2 ? 0.0593f : 0.114f;
     int result = viro_upload_texture_yuv(t.name, data.as_handle(), width, height, nv12, yOffset,
                                          yStride, uOffset, uStride, vOffset, vStride, fullRange,
-                                         kr, kb, t.sRGB, t.width, t.height);
+                                         kr, kb, t.sRGB, t.turns, t.width, t.height);
     if (result == 1) {
-        t.width = width;
-        t.height = height;
+        t.width = (t.turns & 1) ? height : width;
+        t.height = (t.turns & 1) ? width : height;
     }
     return result != 0;
+}
+
+// Quarter turns clockwise that viroUpdateTextureFromYuv applies to the planes
+// it is given, for a camera whose planes are not upright. The texture comes out
+// upright, so an odd count swaps its width and height.
+static void viroSetSourceTextureRotation(int texture, int quarterTurns) {
+    auto it = sSourceTextures.find(texture);
+    if (it != sSourceTextures.end()) it->second.turns = quarterTurns & 3;
 }
 
 // mode: 0=Clamp,1=Repeat,2=ClampToBorder,3=Mirror
@@ -3252,6 +3270,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroCreateSourceTexture", &viroCreateSourceTexture);
     emscripten::function("viroUpdateTextureFromSource", &viroUpdateTextureFromSource);
     emscripten::function("viroUpdateTextureFromYuv", &viroUpdateTextureFromYuv);
+    emscripten::function("viroSetSourceTextureRotation", &viroSetSourceTextureRotation);
     emscripten::function("viroSetMaterialShaderUniformTexture", &viroSetMaterialShaderUniformTexture);
     emscripten::function("viroCreateTextureCubeRGBA", &viroCreateTextureCubeRGBA);
     emscripten::function("viroLoadRadianceHDRTexture", &viroLoadRadianceHDRTexture);
