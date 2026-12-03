@@ -549,6 +549,9 @@ bool VROSceneRendererOpenXR::createSession() {
 
     // Try to enable passthrough (optional — graceful degradation if unavailable)
     initPassthrough();
+    if (_passthroughLayer == XR_NULL_HANDLE) {
+        queryPassthroughBlendMode();
+    }
     initBoundaryVisibility();
 
     // Create the Quest MR (AR) session if a plane source is available. Two
@@ -733,6 +736,32 @@ bool VROSceneRendererOpenXR::initPassthrough() {
     return true;
 }
 
+// A runtime without XR_FB_passthrough can still show the room: a headset that blends
+// the scene over its cameras offers ALPHA_BLEND (or ADDITIVE) as an environment blend
+// mode, and the frame is then submitted with it instead of with a passthrough layer.
+void VROSceneRendererOpenXR::queryPassthroughBlendMode() {
+    uint32_t count = 0;
+    if (XR_FAILED(xrEnumerateEnvironmentBlendModes(_instance, _systemId,
+                                                   XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                   0, &count, nullptr)) || count == 0) {
+        return;
+    }
+    std::vector<XrEnvironmentBlendMode> modes(count);
+    if (XR_FAILED(xrEnumerateEnvironmentBlendModes(_instance, _systemId,
+                                                   XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                   count, &count, modes.data()))) {
+        return;
+    }
+    for (XrEnvironmentBlendMode preferred : { XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND,
+                                              XR_ENVIRONMENT_BLEND_MODE_ADDITIVE }) {
+        if (std::find(modes.begin(), modes.begin() + count, preferred) != modes.begin() + count) {
+            _passthroughBlendMode = preferred;
+            ALOGV("Passthrough through environment blend mode %d", (int)preferred);
+            return;
+        }
+    }
+}
+
 void VROSceneRendererOpenXR::initBoundaryVisibility() {
     if (!_boundaryVisibilityAvailable) return;
     XrResult r = xrGetInstanceProcAddr(_instance, "xrRequestBoundaryVisibilityMETA",
@@ -773,6 +802,19 @@ void VROSceneRendererOpenXR::updateBoundaryVisibility(bool passthroughSubmitted)
 }
 
 void VROSceneRendererOpenXR::setPassthroughEnabled(bool enabled) {
+    const bool blendPassthrough = _passthroughLayer == XR_NULL_HANDLE &&
+                                  _passthroughBlendMode != XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    if (blendPassthrough) {
+        // No layer to start or pause: the blend mode chosen at xrEndFrame does it.
+        _passthroughEnabled = enabled;
+        if (_openxrDriver) {
+            auto display = _openxrDriver->getOpenXRDisplay();
+            if (display) display->setClearAlpha(enabled ? 0.0f : 1.0f);
+        }
+        ALOGV("setPassthroughEnabled: %s (blend mode %d)", enabled ? "true" : "false",
+              (int)_passthroughBlendMode);
+        return;
+    }
     if (_passthrough == XR_NULL_HANDLE || _passthroughLayer == XR_NULL_HANDLE) {
         ALOGW("setPassthroughEnabled(%s): XR_FB_passthrough not available on this device",
               enabled ? "true" : "false");
@@ -1532,7 +1574,10 @@ void VROSceneRendererOpenXR::renderFrame() {
     // projection layer, so the environment blend mode stays OPAQUE. The projection
     // layer's SOURCE_ALPHA bit + the display's transparent clear (alpha 0 in empty
     // regions) let the passthrough layer show through where there's no geometry.
-    endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    endInfo.environmentBlendMode =
+        (_passthroughEnabled && _passthroughLayer == XR_NULL_HANDLE)
+            ? _passthroughBlendMode
+            : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     endInfo.layerCount  = (uint32_t)layers.size();
     // OpenXR spec: layers must be NULL when layerCount==0
     endInfo.layers      = layers.empty() ? nullptr : layers.data();
