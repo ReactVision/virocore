@@ -31,6 +31,7 @@
 #include <vector>
 #include <mutex>
 #include <cmath>
+#include <functional>
 
 // Must be defined before openxr_platform.h to enable OpenGL ES + Android types
 // (XrSwapchainImageOpenGLESKHR, XrGraphicsBindingOpenGLESAndroidKHR, etc.)
@@ -82,6 +83,16 @@ public:
     void setVRModeEnabled(bool enabled) {}
     // Any thread: the render thread applies it at its next frame.
     void recenterTracking();
+
+    /*
+     Ask Horizon OS to run Space Setup (XR_FB_scene_capture). `callback` gets a
+     VROARSessionOpenXR::SceneCaptureStatus as an int and the XrResult, exactly
+     once: Unsupported (2) when the runtime has no XR_FB_scene_capture or there
+     is no room-model session, Busy when a request is already waiting, Failed
+     with the XrResult, or Completed. A request still waiting when the session
+     is destroyed is answered Failed with XR_ERROR_SESSION_LOST. Renderer thread.
+     */
+    void requestSpaceSetup(std::function<void(int status, int xrResult)> callback);
 
     // Wire up the Quest MR (AR) session when the scene is a VROARScene. For a
     // plain VR (VROScene) this behaves exactly like the base implementation.
@@ -225,6 +236,7 @@ private:
     bool            _fbSceneAvailable         = false;  // XR_FB_scene present
     bool            _fbSpatialEntityAvailable = false;  // XR_FB_spatial_entity present
     bool            _fbSpatialQueryAvailable  = false;  // XR_FB_spatial_entity_query present
+    bool            _fbSceneCaptureAvailable  = false;  // XR_FB_scene_capture present
     bool            _eyeGazeAvailable         = false;  // XR_EXT_eye_gaze_interaction present
     bool            _eyeGazeSupported         = false;  // system actually has eye tracking (Quest Pro)
     bool            _boundaryVisibilityAvailable = false;  // XR_META_boundary_visibility present
