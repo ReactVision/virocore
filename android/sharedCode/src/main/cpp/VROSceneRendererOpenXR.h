@@ -87,7 +87,7 @@ public:
     /*
      Ask Horizon OS to run Space Setup (XR_FB_scene_capture). `callback` gets a
      VROARSessionOpenXR::SceneCaptureStatus as an int and the XrResult, exactly
-     once: Unsupported (0) when the runtime has no XR_FB_scene_capture or there
+     once: Unsupported (2) when the runtime has no XR_FB_scene_capture or there
      is no room-model session, Busy when a request is already waiting, Failed
      with the XrResult, or Completed. A request still waiting when the session
      is destroyed is answered Failed with XR_ERROR_SESSION_LOST. Renderer thread.
