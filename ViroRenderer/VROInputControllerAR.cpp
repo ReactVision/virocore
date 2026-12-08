@@ -41,6 +41,9 @@ VROInputControllerAR::VROInputControllerAR(float viewportWidth, float viewportHe
     _isRotateOngoing(false),
     _lastProcessDragTimeMillis(0),
     _touchDownMillis(0){
+    // Hover follows the screen centre and a tap is hit-tested where the finger lands: the grace would
+    // send a tap to whatever the centre just left.
+    _clickGraceEnabled = false;
 }
 
 VROVector3f VROInputControllerAR::getDragForwardOffset() {
@@ -88,6 +91,15 @@ void VROInputControllerAR::onPinchScale(float scale) {
 void VROInputControllerAR::onPinchEnd() {
     _isPinchOngoing = false;
     VROInputControllerBase::onPinch(ViroCardBoard::InputSource::Controller, _latestScale, VROEventDelegate::PinchState::PinchEnd);
+}
+
+void VROInputControllerAR::onScreenTouchCancel(VROVector3f touchPos) {
+    _latestTouchPos = touchPos;
+    _isTouchOngoing = false;
+    _releaseCompletesPress = false;
+    _pressCancelled = true;
+    VROInputControllerBase::onButtonEvent(ViroCardBoard::ViewerButton, VROEventDelegate::ClickState::ClickUp);
+    _pressCancelled = false;
 }
 
 /*

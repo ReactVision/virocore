@@ -18,7 +18,10 @@
 class VROInputControllerWasm : public VROInputControllerBase {
 
 public:
-    VROInputControllerWasm(std::shared_ptr<VRODriver> driver) : VROInputControllerBase(driver) {}
+    // A mouse or finger lands exactly where it is put, so no click grace (see VROInputControllerBase).
+    VROInputControllerWasm(std::shared_ptr<VRODriver> driver) : VROInputControllerBase(driver) {
+        _clickGraceEnabled = false;
+    }
     virtual ~VROInputControllerWasm() {}
     virtual VROVector3f getDragForwardOffset();
     virtual void onProcess(const VROCamera &camera);
