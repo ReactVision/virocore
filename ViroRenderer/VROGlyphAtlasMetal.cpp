@@ -78,6 +78,7 @@ bool VROGlyphAtlasMetal::glyphWillFit(FT_Bitmap &bitmap, VROAtlasLocation *outLo
 
             _occupiedU = minU + texWidth;
             _occupiedTopV = minV;
+            _occupiedBottomV = minV + texHeight;
         }
     } else {
         // Enough horizontal room; check vertical.
