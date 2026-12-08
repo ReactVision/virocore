@@ -41,6 +41,9 @@ VROInputControllerAR::VROInputControllerAR(float viewportWidth, float viewportHe
     _isRotateOngoing(false),
     _lastProcessDragTimeMillis(0),
     _touchDownMillis(0){
+    // Hover follows the screen centre and a tap is hit-tested where the finger lands: the grace would
+    // send a tap to whatever the centre just left.
+    _clickGraceEnabled = false;
 }
 
 VROVector3f VROInputControllerAR::getDragForwardOffset() {
