@@ -45,6 +45,9 @@ android {
             jniLibs.srcDirs = ['../sharedCode/src/main/jniLibs', '../viroar/build/natives/jni']
             manifest.srcFile '../sharedCode/src/main/AndroidManifest.xml'
         }
+        test {
+            java.srcDirs = ['../sharedCode/src/test/java']
+        }
     }
 
     externalNativeBuild {
@@ -95,6 +98,7 @@ dependencies {
     implementation 'androidx.media3:media3-exoplayer-smoothstreaming:1.1.1'
     api project(':libs:gvr')
     implementation 'com.google.ar:core:1.51.0'
+    testImplementation 'junit:junit:4.13.2'
     //implementation project(path: ':sharedCode')
     implementation 'com.google.protobuf.nano:protobuf-javanano:3.0.0-alpha-7'
 }
