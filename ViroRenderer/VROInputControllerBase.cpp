@@ -155,6 +155,9 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
         } else {
             completed = pressed && focusedNode == nullptr;
         }
+        if (_pressCancelled) {
+            completed = false;
+        }
     }
 
     for (std::shared_ptr<VROEventDelegate> delegate : _delegates) {

@@ -90,6 +90,15 @@ void VROInputControllerAR::onPinchEnd() {
     VROInputControllerBase::onPinch(ViroCardBoard::InputSource::Controller, _latestScale, VROEventDelegate::PinchState::PinchEnd);
 }
 
+void VROInputControllerAR::onScreenTouchCancel(VROVector3f touchPos) {
+    _latestTouchPos = touchPos;
+    _isTouchOngoing = false;
+    _releaseCompletesPress = false;
+    _pressCancelled = true;
+    VROInputControllerBase::onButtonEvent(ViroCardBoard::ViewerButton, VROEventDelegate::ClickState::ClickUp);
+    _pressCancelled = false;
+}
+
 /*
  A touch that ends within this distance of where it started, and this soon,
  is a tap: Android's touch slop (8dp) is about 2% of a phone's shorter side,

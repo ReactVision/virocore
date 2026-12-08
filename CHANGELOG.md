@@ -15,6 +15,11 @@
 
 ### Fixed
 
+- **Android: taps, quick drags and pinches reach the scene (`ViroTouchGestureListener`).** A touch began only on the first move at least 50 ms after the finger went down, and a release before that counted as a tap only when it came within 50 ms. So:
+  - a finger that rested 50 ms or more without moving (a deliberate press, or any synthetic tap from test automation) was released with nothing sent, and the tap was lost. A release with no touch begun is now a tap however long the finger rested, unless a pinch or rotation happened.
+  - a touch began where the finger was at that first move, so a quick flick had already left the node it started on and missed it. It now begins where the finger went down, then moves to where it is.
+  - once a one-finger touch had begun, a second finger was never handed to the pinch and rotate detectors, so a pinch with the fingers landing more than 50 ms apart (nearly every real one) did nothing, or scaled by a sliver. A touch no longer begins while two fingers are down, and a second finger landing during a touch cancels it: the new `AMOTION_EVENT_ACTION_CANCEL` touch action releases the press with no click (`VROInputControllerAR::onScreenTouchCancel`) and ends any drag, and the gesture goes to the detectors.
+
 - **A glTF mesh whose primitives share one buffer view no longer overruns its vertex descriptor (`VROGeometrySubstrateOpenGL`).** The loader makes one vertex buffer per buffer view, and the substrate grouped attributes by vertex buffer alone, so every primitive of such a mesh landed in one group and `configureVertexDescriptor` wrote past its 10 attribute slots on the first frame that drew it. Older exporters (COLLADA2GLTF, the Khronos `VirtualCity` and `BrainStem` samples) write meshes this way. On Android the app aborted with `stack corruption detected (-fstack-protector)` in `readGeometrySources` on the GL thread; on the web it trapped as `memory access out of bounds` or `null function` from `VRODriverOpenGL::newGeometrySubstrate`, or left the model unopened. Attributes are now grouped by vertex buffer and geometry element, and a group past 10 attributes warns and binds the first 10.
 
 ## v3.4.0 — 3 December 2026
