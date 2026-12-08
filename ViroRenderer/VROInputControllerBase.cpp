@@ -124,7 +124,9 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
     // deliberately not a condition here.
     double now = VROTimeCurrentMillis();
     std::shared_ptr<VRONode> sticky;
-    if (lastHovered != nullptr && pending.startedMillis >= 0 &&
+    if (!_clickGraceEnabled) {
+        // No grace: the click goes to what is under the pointer.
+    } else if (lastHovered != nullptr && pending.startedMillis >= 0 &&
         (now - pending.startedMillis) < kClickGraceMillis) {
         sticky = getNodeToHandleEvent(VROEventDelegate::EventAction::OnClick, lastHovered);
     } else if (focusedNode == nullptr && lastExit.node != nullptr &&
