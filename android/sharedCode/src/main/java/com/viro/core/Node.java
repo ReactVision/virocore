@@ -30,6 +30,9 @@
  */
 package com.viro.core;
 
+import android.os.Handler;
+import android.os.Looper;
+
 import com.viro.core.internal.ExecutableAnimation;
 
 import java.lang.ref.WeakReference;
@@ -976,6 +979,7 @@ public class Node implements EventDelegate.EventDelegateCallback {
      * @return The {@link BoundingBox} of this Node.
      */
     public BoundingBox getBoundingBox() {
+        flushUmbrellaBounds();
         return new BoundingBox(nativeGetBoundingBox(mNativeRef));
     }
 
@@ -987,6 +991,7 @@ public class Node implements EventDelegate.EventDelegateCallback {
      * @return The {@link BoundingBox} of this Node.
      */
     public BoundingBox getBoundingBoxLocal() {
+        flushUmbrellaBounds();
         return new BoundingBox(nativeGetBoundingBoxLocal(mNativeRef));
     }
 
@@ -1939,15 +1944,63 @@ public class Node implements EventDelegate.EventDelegateCallback {
     }
 
     /**
+     * Coalesces the umbrella bounds updates requested on the main thread. Updating the bounds
+     * walks the entire scene, with a JNI call for every (node, descendant) pair, so performing
+     * it on each transform change makes the cost of moving a node scale with the size of the
+     * scene, and moving N nodes costs N such walks. Instead the walk is performed once, after
+     * the current main thread task completes, or earlier if the bounds are read.
+     */
+    private static final CoalescedUpdater<Node> sUmbrellaBoundsUpdater = new CoalescedUpdater<Node>(
+            new CoalescedUpdater.Poster() {
+                private Handler mHandler;
+
+                @Override
+                public void post(Runnable runnable) {
+                    if (mHandler == null) {
+                        mHandler = new Handler(Looper.getMainLooper());
+                    }
+                    mHandler.post(runnable);
+                }
+            },
+            new CoalescedUpdater.Action<Node>() {
+                @Override
+                public void update(Node node) {
+                    if (!node.mDestroyed) {
+                        node.updateUmbrellaBounds();
+                    }
+                }
+            });
+
+    /**
      * After all world transforms are finished updating, update the umbrella bounding
      * boxes of all nodes, starting at the top of the tree.
+     * <p>
+     * When invoked on the main thread the update is deferred and coalesced: any number of calls
+     * made before the main thread next goes idle result in a single update per root. The only
+     * consumers of the umbrella bounds on the application side are {@link #getBoundingBox()} and
+     * {@link #getBoundingBoxLocal()}, and both perform any pending update before reading. On any
+     * other thread the update is performed immediately, as it always has been.
      */
     protected void updateAllUmbrellaBounds() {
         PortalScene root = getParentPortalScene();
-        if (root == null) {
-            this.updateUmbrellaBounds();
+        Node target = (root == null) ? this : root;
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sUmbrellaBoundsUpdater.request(target);
         } else {
-            root.updateUmbrellaBounds();
+            target.updateUmbrellaBounds();
+        }
+    }
+
+    /**
+     * Perform any umbrella bounds update deferred by {@link #updateAllUmbrellaBounds()}, so that
+     * the bounds about to be read reflect every change made so far. Deferred updates only
+     * originate on the main thread, so only the main thread performs them: walking the scene
+     * graph from another thread while the main thread may be modifying it is not safe.
+     */
+    private static void flushUmbrellaBounds() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sUmbrellaBoundsUpdater.flush();
         }
     }
 
