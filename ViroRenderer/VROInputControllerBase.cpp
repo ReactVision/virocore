@@ -261,6 +261,11 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
             draggedObject->_position = _lastKnownPosition;
             draggedObject->_forward = _lastKnownForward;
         }
+        // The drag types that move the node set this again at DragState::Start; a FixedToPlane
+        // drag replaces _originalHitLocation there, so this is the only record of the press's
+        // reach, which the Quest laser uses for drags that leave the node in place.
+        draggedObject->_draggedDistanceFromController =
+            draggedObject->_originalHitLocation.distanceAccurate(draggedObject->_position);
         draggedObject->_lastNotifiedPosition = _lastDraggedNodePosition;
         draggedObject->_dragState = VROEventDelegate::DragState::Start;
         _draggedObjects[draggedObject->_source] = draggedObject;
