@@ -133,6 +133,13 @@ public:
      */
     void setHandOcclusionEnabled(bool enabled);
     /**
+     * Draw the tracked hands as a white outline over all virtual content, so a
+     * hand behind a panel still shows. Same conditions and threading as hand
+     * occlusion, independent of it; the hand geometry follows
+     * setHandOcclusionMode and its inflate.
+     */
+    void setHandOutlineEnabled(bool enabled);
+    /**
      * Hand geometry: Mesh (XR_FB_hand_tracking_mesh, the default) or Capsules
      * built from the joints. Mesh falls back to Capsules when the extension is
      * absent.

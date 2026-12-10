@@ -143,6 +143,7 @@ public class ViroViewOpenXR extends ViroView {
     // {opacity, edgeR, edgeG, edgeB, edgeA} or null if never set.
     private float[] mPendingPassthroughStyle = null;
     private Boolean mPendingHandOcclusionEnabled = null;
+    private Boolean mPendingHandOutlineEnabled = null;
     private Boolean mPendingHandOcclusionUseMesh = null;
     private Float mPendingHandOcclusionInflateMm = null;
 
@@ -281,6 +282,9 @@ public class ViroViewOpenXR extends ViroView {
         }
         if (mPendingHandOcclusionEnabled != null) {
             mNativeRenderer.setHandOcclusionEnabled(mPendingHandOcclusionEnabled);
+        }
+        if (mPendingHandOutlineEnabled != null) {
+            mNativeRenderer.setHandOutlineEnabled(mPendingHandOutlineEnabled);
         }
 
         // Notify caller that the renderer is ready. Posted async to keep the
@@ -546,6 +550,20 @@ public class ViroViewOpenXR extends ViroView {
         mPendingHandOcclusionEnabled = enabled;
         if (mNativeRenderer != null) {
             mNativeRenderer.setHandOcclusionEnabled(enabled);
+        }
+    }
+
+    /**
+     * Draw the user's hands as a white outline over virtual content in
+     * passthrough, so a hand behind a panel still shows, as Horizon OS does over
+     * its own panels. Off by default. Only takes effect while passthrough and
+     * hand tracking are both enabled. Independent of hand occlusion; uses the
+     * same hand geometry. Can be toggled at runtime.
+     */
+    public void setHandOutlineEnabled(boolean enabled) {
+        mPendingHandOutlineEnabled = enabled;
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setHandOutlineEnabled(enabled);
         }
     }
 
