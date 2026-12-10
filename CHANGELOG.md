@@ -15,6 +15,8 @@
   - The listener is held through a strong global reference until it is answered, not a weak one. A request still waiting when the session is destroyed is answered `STATUS_FAILED` with `XR_ERROR_SESSION_LOST` (-17), and so is one still queued for the renderer thread when the view is disposed.
   - Make the request on a user action, and say first why the app wants it. Nothing in the renderer asks by itself.
 
+- **Android: an emission map can be a video (`VROMaterial`, `VROShaderCapabilities::emissiveEGLModifier`, `VROShaderFactory::createEmissiveEGLImageModifier`).** The emission slot now accepts a `TextureEGLImage`, and the shader declares `emissive_texture` as `samplerExternalOES` for one, as the diffuse slot does. The other slots still take `Texture2D` only.
+
 ### Fixed
 
 - **Android: no thread warnings when a `highAccuracyEvents` node joins a running scene (`Node_JNI`).** `nativeSetHighAccuracyEvents` set the flag on the UI thread, which logged `does not match object's thread restriction` for each such node; it now sets it on the render thread, like the other node setters.

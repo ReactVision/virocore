@@ -209,6 +209,9 @@ std::shared_ptr<VROShaderProgram> VROShaderFactory::buildShader(VROShaderCapabil
     if (materialCapabilities.emissiveTexture && lightingModel != VROLightingModel::Constant) {
         samplers.push_back("emissive_texture");
         modifiers.push_back(createEmissiveTextureModifier());
+        if (materialCapabilities.emissiveEGLModifier) {
+            modifiers.push_back(createEmissiveEGLImageModifier());
+        }
     }
 
     // Normal Map (note this must be placed before the PBR surface modifier, which uses the normal)
@@ -1078,6 +1081,14 @@ std::shared_ptr<VROShaderModifier> VROShaderFactory::createEGLImageModifier(bool
     std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(VROShaderEntryPoint::Surface, input);
     modifier->addReplacement("uniform sampler2D diffuse_texture;", "uniform samplerExternalOES diffuse_texture;");
 
+    return modifier;
+}
+
+// The emissive map is not linearized for an image either, so a video is sampled as it comes.
+std::shared_ptr<VROShaderModifier> VROShaderFactory::createEmissiveEGLImageModifier() {
+    std::vector<std::string> input;
+    std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(VROShaderEntryPoint::Surface, input);
+    modifier->addReplacement("uniform sampler2D emissive_texture;", "uniform samplerExternalOES emissive_texture;");
     return modifier;
 }
 
