@@ -209,6 +209,9 @@ std::shared_ptr<VROShaderProgram> VROShaderFactory::buildShader(VROShaderCapabil
     if (materialCapabilities.emissiveTexture && lightingModel != VROLightingModel::Constant) {
         samplers.push_back("emissive_texture");
         modifiers.push_back(createEmissiveTextureModifier());
+        if (materialCapabilities.emissiveEGLModifier) {
+            modifiers.push_back(createEmissiveEGLImageModifier());
+        }
     }
 
     // Normal Map (note this must be placed before the PBR surface modifier, which uses the normal)
@@ -234,6 +237,13 @@ std::shared_ptr<VROShaderProgram> VROShaderFactory::buildShader(VROShaderCapabil
                 modifiers.push_back(createTexcoord1GeometryModifier());
             }
             modifiers.push_back(createAOTextureModifier(materialCapabilities.aoTexcoord1));
+        }
+        // Custom surface modifiers run before pbr_surface takes the albedo and F0 from the surface:
+        // after it, a modifier that changed the colour drew the material's base colour (white).
+        for (const std::shared_ptr<VROShaderModifier> &modifier : modifiers_in) {
+            if (modifier->getEntryPoint() == VROShaderEntryPoint::Surface) {
+                modifiers.push_back(modifier);
+            }
         }
         modifiers.push_back(createPBRSurfaceModifier());
         modifiers.push_back(createPBRDirectLightingModifier());
@@ -313,8 +323,13 @@ std::shared_ptr<VROShaderProgram> VROShaderFactory::buildShader(VROShaderCapabil
     }
     
     // Custom material modifiers. These are added to the back of the modifiers list
-    // so that they can build off the standard modifiers.
-    modifiers.insert(modifiers.end(), modifiers_in.begin(), modifiers_in.end());
+    // so that they can build off the standard modifiers (PBR surface ones are already in).
+    bool pbrSurfacePlaced = lightingModel == VROLightingModel::PhysicallyBased && lightingCapabilities.pbr;
+    for (const std::shared_ptr<VROShaderModifier> &modifier : modifiers_in) {
+        if (!(pbrSurfacePlaced && modifier->getEntryPoint() == VROShaderEntryPoint::Surface)) {
+            modifiers.push_back(modifier);
+        }
+    }
 
     // Extract required samplers from custom modifiers.
     // Modifiers can specify required samplers using a special comment format in their body:
@@ -1066,6 +1081,14 @@ std::shared_ptr<VROShaderModifier> VROShaderFactory::createEGLImageModifier(bool
     std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(VROShaderEntryPoint::Surface, input);
     modifier->addReplacement("uniform sampler2D diffuse_texture;", "uniform samplerExternalOES diffuse_texture;");
 
+    return modifier;
+}
+
+// The emissive map is not linearized for an image either, so a video is sampled as it comes.
+std::shared_ptr<VROShaderModifier> VROShaderFactory::createEmissiveEGLImageModifier() {
+    std::vector<std::string> input;
+    std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(VROShaderEntryPoint::Surface, input);
+    modifier->addReplacement("uniform sampler2D emissive_texture;", "uniform samplerExternalOES emissive_texture;");
     return modifier;
 }
 

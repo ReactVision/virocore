@@ -11,11 +11,16 @@
   JNIEXPORT return_type JNICALL              \
       Java_com_viromedia_bridge_component_VRTGameLoopView_##method_name
 
-static inline jlong toListenerRef(std::shared_ptr<VROGameLoopListener> l) {
-    return reinterpret_cast<jlong>(new PersistentRef<VROGameLoopListener>(l));
-}
-static inline std::shared_ptr<VROGameLoopListener> fromListenerRef(jlong ref) {
-    return reinterpret_cast<PersistentRef<VROGameLoopListener>*>(ref)->get();
+// The handle keeps the frame synchronizer weakly, so nativeDestroy never reads the ViroContext: when a
+// navigator unmounts, its context is disposed before the game loop view is torn down, and its native ref
+// then dangles (a SIGSEGV in dynamic_cast).
+struct GameLoopHandle {
+    std::shared_ptr<VROGameLoopListener> listener;
+    std::weak_ptr<VROFrameSynchronizer> synchronizer;
+};
+
+static inline GameLoopHandle *fromListenerRef(jlong ref) {
+    return reinterpret_cast<GameLoopHandle *>(ref);
 }
 
 // Holds the JavaVM + GlobalRef to the VRTGameLoopView for callbacks.
@@ -74,27 +79,23 @@ VRO_METHOD(jlong, nativeCreate)(VRO_ARGS jlong contextRef) {
     });
 
     frameSynchronizer->addFrameListener(listener);
-    return toListenerRef(listener);
+    return reinterpret_cast<jlong>(new GameLoopHandle{listener, frameSynchronizer});
 }
 
 VRO_METHOD(void, nativeDestroy)(VRO_ARGS jlong listenerRef, jlong contextRef) {
     VRO_METHOD_PREAMBLE;
-    auto listener = fromListenerRef(listenerRef);
-    if (!listener) return;
-
-    auto context = VRO_REF_GET(ViroContext, contextRef);
-    auto ctxAndroid = std::dynamic_pointer_cast<ViroContextAndroid>(context);
-    if (ctxAndroid) {
-        auto sync = ctxAndroid->getFrameSynchronizer();
-        if (sync) sync->removeFrameListener(listener);
+    GameLoopHandle *handle = fromListenerRef(listenerRef);
+    if (!handle) return;
+    if (auto sync = handle->synchronizer.lock()) {
+        sync->removeFrameListener(handle->listener);
     }
-    delete reinterpret_cast<PersistentRef<VROGameLoopListener>*>(listenerRef);
+    delete handle;
 }
 
 VRO_METHOD(void, nativeSetFixedHz)(VRO_ARGS jlong listenerRef, jfloat hz) {
     VRO_METHOD_PREAMBLE;
-    auto listener = fromListenerRef(listenerRef);
-    if (listener) listener->setFixedHz((float)hz);
+    GameLoopHandle *handle = fromListenerRef(listenerRef);
+    if (handle) handle->listener->setFixedHz((float)hz);
 }
 
 } // extern "C"

@@ -261,6 +261,15 @@ VROSceneRendererOpenXR::VROSceneRendererOpenXR(VRORendererConfiguration config,
                         context.getProjectionMatrix().multiply(context.getViewMatrix()), driver);
                 }
             });
+        _renderer->getRenderContext()->setOverlayPass(
+            [handOcclusion_w](const VRORenderContext &context, std::shared_ptr<VRODriver> &driver) {
+                std::shared_ptr<VROHandOcclusionOpenXR> handOcclusion = handOcclusion_w.lock();
+                if (handOcclusion) {
+                    handOcclusion->renderOutline(
+                        context.getProjectionMatrix().multiply(context.getViewMatrix()),
+                        context.getViewMatrix().invert().extractTranslation(), driver);
+                }
+            });
     }
 
     // Point-of-view node for the head position; updated each frame in renderFrame().
@@ -864,6 +873,13 @@ void VROSceneRendererOpenXR::setHandOcclusionEnabled(bool enabled) {
         _handOcclusion->setEnabled(enabled);
     }
     ALOGV("setHandOcclusionEnabled: %s", enabled ? "true" : "false");
+}
+
+void VROSceneRendererOpenXR::setHandOutlineEnabled(bool enabled) {
+    if (_handOcclusion) {
+        _handOcclusion->setOutlineEnabled(enabled);
+    }
+    ALOGV("setHandOutlineEnabled: %s", enabled ? "true" : "false");
 }
 
 void VROSceneRendererOpenXR::setHandOcclusionMode(VROHandOcclusionMode mode) {

@@ -1382,6 +1382,17 @@ public class Material {
     }
 
     /**
+     * Set a custom vec2 uniform for shader modifiers.
+     *
+     * @param uniformName The name of the uniform variable in the shader code.
+     * @param x The x component.
+     * @param y The y component.
+     */
+    public void setShaderUniform(String uniformName, float x, float y) {
+        nativeSetShaderUniformVec2(mNativeRef, uniformName, x, y);
+    }
+
+    /**
      * Set a custom vec3 uniform for shader modifiers.
      *
      * @param uniformName The name of the uniform variable in the shader code.
@@ -1529,6 +1540,7 @@ public class Material {
     private native void nativeAddShaderModifier(long nativeRef, String entryPoint, String shaderCode);
     private native void nativeAddShaderModifierWithVaryings(long nativeRef, String entryPoint, String shaderCode, String[] varyings, boolean requiresSceneDepth, boolean requiresCameraTexture);
     private native void nativeSetShaderUniformFloat(long nativeRef, String uniformName, float value);
+    private native void nativeSetShaderUniformVec2(long nativeRef, String uniformName, float x, float y);
     private native void nativeSetShaderUniformVec3(long nativeRef, String uniformName, float x, float y, float z);
     private native void nativeSetShaderUniformVec4(long nativeRef, String uniformName, float x, float y, float z, float w);
     private native void nativeSetShaderUniformMat4(long nativeRef, String uniformName, float[] matrix);

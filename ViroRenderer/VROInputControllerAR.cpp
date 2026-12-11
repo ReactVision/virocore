@@ -41,6 +41,9 @@ VROInputControllerAR::VROInputControllerAR(float viewportWidth, float viewportHe
     _isRotateOngoing(false),
     _lastProcessDragTimeMillis(0),
     _touchDownMillis(0){
+    // Hover follows the screen centre and a tap is hit-tested where the finger lands: the grace would
+    // send a tap to whatever the centre just left.
+    _clickGraceEnabled = false;
 }
 
 VROVector3f VROInputControllerAR::getDragForwardOffset() {
@@ -90,6 +93,15 @@ void VROInputControllerAR::onPinchEnd() {
     VROInputControllerBase::onPinch(ViroCardBoard::InputSource::Controller, _latestScale, VROEventDelegate::PinchState::PinchEnd);
 }
 
+void VROInputControllerAR::onScreenTouchCancel(VROVector3f touchPos) {
+    _latestTouchPos = touchPos;
+    _isTouchOngoing = false;
+    _releaseCompletesPress = false;
+    _pressCancelled = true;
+    VROInputControllerBase::onButtonEvent(ViroCardBoard::ViewerButton, VROEventDelegate::ClickState::ClickUp);
+    _pressCancelled = false;
+}
+
 /*
  A touch that ends within this distance of where it started, and this soon,
  is a tap: Android's touch slop (8dp) is about 2% of a phone's shorter side,
@@ -117,6 +129,15 @@ void VROInputControllerAR::onScreenTouchUp(VROVector3f touchPos) {
     _isTouchOngoing = false;
     VROVector3f rayFromCamera = calculateCameraRay(_latestTouchPos);
     VROInputControllerBase::updateHitNode(_latestCamera, _latestCamera.getPosition(), rayFromCamera);
+
+    // Moves are only measured once per frame, so a ReportOnly drag released before the
+    // next frame would not have passed its slop yet and the release would click.
+    std::shared_ptr<VRODraggedObject> drag = getDraggedObject(ViroCardBoard::InputSource::Controller);
+    if (drag != nullptr && drag->_draggedNode != nullptr &&
+        drag->_draggedNode->getDragType() == VRODragType::ReportOnly) {
+        VROInputControllerBase::onMove(ViroCardBoard::InputSource::Controller, _latestCamera.getPosition(),
+                                       _latestCamera.getRotation(), rayFromCamera);
+    }
 
     // The release is hit-tested again, so a tap on a moving node would miss it
     // and send onClickState without onClick.

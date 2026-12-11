@@ -83,8 +83,11 @@ static constexpr int kCapsuleSegmentCount = sizeof(kCapsuleSegments) / sizeof(kC
 
 // Linear-blend skinning, four weights per vertex. Inflation is applied along
 // the bind-pose normal before skinning; the joint transforms are rigid, so the
-// offset keeps its length.
+// offset keeps its length. The depth and outline programs share this source
+// and gl_Position is invariant, so the outline's coloured draw lands on
+// exactly the depth its depth-only draw wrote.
 static const char *kMeshVertexShader = R"(#version 300 es
+invariant gl_Position;
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec4 a_blendIndices;
@@ -92,6 +95,8 @@ layout(location = 3) in vec4 a_blendWeights;
 uniform mat4 u_viewProjection;
 uniform mat4 u_joints[26];
 uniform float u_inflate;
+out vec3 v_world;
+out vec3 v_normal;
 void main() {
     vec4 p = vec4(a_position + a_normal * u_inflate, 1.0);
     ivec4 j = ivec4(a_blendIndices);
@@ -99,6 +104,11 @@ void main() {
                    (u_joints[j.y] * p) * a_blendWeights.y +
                    (u_joints[j.z] * p) * a_blendWeights.z +
                    (u_joints[j.w] * p) * a_blendWeights.w;
+    v_world = skinned.xyz;
+    v_normal = mat3(u_joints[j.x]) * a_normal * a_blendWeights.x +
+               mat3(u_joints[j.y]) * a_normal * a_blendWeights.y +
+               mat3(u_joints[j.z]) * a_normal * a_blendWeights.z +
+               mat3(u_joints[j.w]) * a_normal * a_blendWeights.w;
     gl_Position = u_viewProjection * vec4(skinned.xyz, 1.0);
 }
 )";
@@ -106,11 +116,14 @@ void main() {
 // a_capsule.xyz is a unit direction in the capsule's frame (y along a→b),
 // a_capsule.w selects the end it hangs off.
 static const char *kCapsuleVertexShader = R"(#version 300 es
+invariant gl_Position;
 layout(location = 0) in vec4 a_capsule;
 uniform mat4 u_viewProjection;
 uniform vec3 u_a;
 uniform vec3 u_b;
 uniform float u_radius;
+out vec3 v_world;
+out vec3 v_normal;
 void main() {
     vec3 axis = u_b - u_a;
     float len = length(axis);
@@ -119,7 +132,10 @@ void main() {
     vec3 x = normalize(cross(helper, y));
     vec3 z = cross(x, y);
     vec3 centre = mix(u_a, u_b, a_capsule.w);
-    vec3 p = centre + u_radius * (x * a_capsule.x + y * a_capsule.y + z * a_capsule.z);
+    vec3 n = x * a_capsule.x + y * a_capsule.y + z * a_capsule.z;
+    vec3 p = centre + u_radius * n;
+    v_world = p;
+    v_normal = n;
     gl_Position = u_viewProjection * vec4(p, 1.0);
 }
 )";
@@ -130,6 +146,28 @@ precision mediump float;
 out vec4 frag_color;
 void main() {
     frag_color = vec4(0.0);
+}
+)";
+
+// The outline: white where the surface turns away from the eye (the hand's
+// silhouette and the sides of each finger), clear inside. The base pass target can have a tone-mapping
+// mask and a bloom attachment beside the colour; those outputs carry alpha 0,
+// so under the blend below they are left as the scene wrote them.
+static const char *kOutlineFragmentShader = R"(#version 300 es
+precision mediump float;
+in vec3 v_world;
+in vec3 v_normal;
+uniform vec3 u_eye;
+layout(location = 0) out vec4 frag_color;
+layout(location = 1) out vec4 tone_mapping_mask;
+layout(location = 2) out vec4 bright_color;
+void main() {
+    vec3 n = normalize(v_normal);
+    vec3 v = normalize(u_eye - v_world);
+    float rim = smoothstep(0.55, 0.85, 1.0 - abs(dot(n, v)));
+    frag_color = vec4(1.0, 1.0, 1.0, 0.9 * rim);
+    tone_mapping_mask = vec4(0.0);
+    bright_color = vec4(0.0);
 }
 )";
 
@@ -357,6 +395,24 @@ bool VROHandOcclusionOpenXR::initGL() {
     return true;
 }
 
+bool VROHandOcclusionOpenXR::initOutlineGL() {
+    _meshOutlineProgram = linkProgram(kMeshVertexShader, kOutlineFragmentShader);
+    _capOutlineProgram  = linkProgram(kCapsuleVertexShader, kOutlineFragmentShader);
+    if (_meshOutlineProgram == 0 || _capOutlineProgram == 0) {
+        return false;
+    }
+    _meshOutViewProjLoc = glGetUniformLocation(_meshOutlineProgram, "u_viewProjection");
+    _meshOutJointsLoc   = glGetUniformLocation(_meshOutlineProgram, "u_joints");
+    _meshOutInflateLoc  = glGetUniformLocation(_meshOutlineProgram, "u_inflate");
+    _meshOutEyeLoc      = glGetUniformLocation(_meshOutlineProgram, "u_eye");
+    _capOutViewProjLoc  = glGetUniformLocation(_capOutlineProgram, "u_viewProjection");
+    _capOutALoc         = glGetUniformLocation(_capOutlineProgram, "u_a");
+    _capOutBLoc         = glGetUniformLocation(_capOutlineProgram, "u_b");
+    _capOutRadiusLoc    = glGetUniformLocation(_capOutlineProgram, "u_radius");
+    _capOutEyeLoc       = glGetUniformLocation(_capOutlineProgram, "u_eye");
+    return true;
+}
+
 void VROHandOcclusionOpenXR::uploadMesh(HandMesh &mesh) {
     glGenVertexArrays(1, &mesh.vao);
     glGenBuffers(1, &mesh.vbo);
@@ -400,6 +456,10 @@ void VROHandOcclusionOpenXR::destroyGL() {
     if (_capsuleProgram) glDeleteProgram(_capsuleProgram);
     _meshProgram = _capsuleProgram = 0;
     _glReady = false;
+    if (_meshOutlineProgram) glDeleteProgram(_meshOutlineProgram);
+    if (_capOutlineProgram) glDeleteProgram(_capOutlineProgram);
+    _meshOutlineProgram = _capOutlineProgram = 0;
+    _outlineReady = false;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -429,13 +489,13 @@ void VROHandOcclusionOpenXR::update(XrSpace baseSpace, XrTime predictedDisplayTi
     // read once: update() and the eyes' renderDepth() must agree, or a mode switch between them
     // draws the mesh with skin matrices this frame never set
     _frameMode = _mode.load();
-    if (!_enabled) {
+    if (!_enabled && !_outline) {
         _loggedInactive = false;
         return;
     }
     if (!active) {
         if (!_loggedInactive) {
-            ALOGW("Hand occlusion is on but needs passthrough and hand tracking both enabled — "
+            ALOGW("Hand occlusion or outline is on but needs passthrough and hand tracking both enabled — "
                   "not drawing until they are");
             _loggedInactive = true;
         }
@@ -489,19 +549,65 @@ void VROHandOcclusionOpenXR::update(XrSpace baseSpace, XrTime predictedDisplayTi
     }
 }
 
-void VROHandOcclusionOpenXR::renderDepth(const VROMatrix4f &viewProjection,
-                                         std::shared_ptr<VRODriver> &driver) {
-    if (!_drawThisFrame || _glFailed) {
-        return;
+bool VROHandOcclusionOpenXR::ensureGL() {
+    if (_glFailed) {
+        return false;
     }
     if (!_glReady) {
         if (!initGL()) {
             ALOGE("Hand occlusion GL setup failed — disabled for this session");
             destroyGL();
             _glFailed = true;
-            return;
+            return false;
         }
         _glReady = true;
+    }
+    return true;
+}
+
+void VROHandOcclusionOpenXR::drawHands(GLuint meshProgram, GLint viewProjLoc, GLint jointsLoc, GLint inflateLoc,
+                                       GLuint capsuleProgram, GLint capViewProjLoc, GLint capALoc, GLint capBLoc,
+                                       GLint capRadiusLoc, const VROMatrix4f &viewProjection) {
+    const float inflate = std::max(0.0f, _inflateMm.load()) * 0.001f;
+
+    for (Hand &hand : _hands) {
+        if (!hand.havePose) continue;
+
+        if (useMesh(hand)) {
+            if (hand.mesh.vao == 0) {
+                uploadMesh(hand.mesh);
+            }
+            glUseProgram(meshProgram);
+            glUniformMatrix4fv(viewProjLoc, 1, GL_FALSE, viewProjection.getArray());
+            float joints[kJointCount * 16];
+            for (int j = 0; j < kJointCount; ++j) {
+                memcpy(&joints[j * 16], hand.skinMatrices[j].getArray(), 16 * sizeof(float));
+            }
+            glUniformMatrix4fv(jointsLoc, kJointCount, GL_FALSE, joints);
+            glUniform1f(inflateLoc, inflate);
+            glBindVertexArray(hand.mesh.vao);
+            glDrawElements(GL_TRIANGLES, hand.mesh.indexCount, GL_UNSIGNED_SHORT, (void *)0);
+        } else {
+            glUseProgram(capsuleProgram);
+            glUniformMatrix4fv(capViewProjLoc, 1, GL_FALSE, viewProjection.getArray());
+            glBindVertexArray(_capsuleVao);
+            for (const Capsule &c : hand.capsules) {
+                glUniform3f(capALoc, c.a.x, c.a.y, c.a.z);
+                glUniform3f(capBLoc, c.b.x, c.b.y, c.b.z);
+                glUniform1f(capRadiusLoc, c.radius + inflate);
+                glDrawElements(GL_TRIANGLES, _capsuleIndexCount, GL_UNSIGNED_SHORT, (void *)0);
+            }
+        }
+    }
+
+    glBindVertexArray(0);
+    glUseProgram(0);
+}
+
+void VROHandOcclusionOpenXR::renderDepth(const VROMatrix4f &viewProjection,
+                                         std::shared_ptr<VRODriver> &driver) {
+    if (!_drawThisFrame || !_enabled || !ensureGL()) {
+        return;
     }
 
     // Depth only. State goes through the driver so its cache stays in step
@@ -515,38 +621,63 @@ void VROHandOcclusionOpenXR::renderDepth(const VROMatrix4f &viewProjection,
     driver->setCullMode(VROCullMode::None);
     driver->unbindShader();
 
-    const float inflate = std::max(0.0f, _inflateMm.load()) * 0.001f;
+    drawHands(_meshProgram, _meshViewProjLoc, _meshJointsLoc, _meshInflateLoc,
+              _capsuleProgram, _capViewProjLoc, _capALoc, _capBLoc, _capRadiusLoc, viewProjection);
+}
 
-    for (Hand &hand : _hands) {
-        if (!hand.havePose) continue;
-
-        if (useMesh(hand)) {
-            if (hand.mesh.vao == 0) {
-                uploadMesh(hand.mesh);
-            }
-            glUseProgram(_meshProgram);
-            glUniformMatrix4fv(_meshViewProjLoc, 1, GL_FALSE, viewProjection.getArray());
-            float joints[kJointCount * 16];
-            for (int j = 0; j < kJointCount; ++j) {
-                memcpy(&joints[j * 16], hand.skinMatrices[j].getArray(), 16 * sizeof(float));
-            }
-            glUniformMatrix4fv(_meshJointsLoc, kJointCount, GL_FALSE, joints);
-            glUniform1f(_meshInflateLoc, inflate);
-            glBindVertexArray(hand.mesh.vao);
-            glDrawElements(GL_TRIANGLES, hand.mesh.indexCount, GL_UNSIGNED_SHORT, (void *)0);
-        } else {
-            glUseProgram(_capsuleProgram);
-            glUniformMatrix4fv(_capViewProjLoc, 1, GL_FALSE, viewProjection.getArray());
-            glBindVertexArray(_capsuleVao);
-            for (const Capsule &c : hand.capsules) {
-                glUniform3f(_capALoc, c.a.x, c.a.y, c.a.z);
-                glUniform3f(_capBLoc, c.b.x, c.b.y, c.b.z);
-                glUniform1f(_capRadiusLoc, c.radius + inflate);
-                glDrawElements(GL_TRIANGLES, _capsuleIndexCount, GL_UNSIGNED_SHORT, (void *)0);
-            }
+void VROHandOcclusionOpenXR::renderOutline(const VROMatrix4f &viewProjection, const VROVector3f &eye,
+                                           std::shared_ptr<VRODriver> &driver) {
+    if (!_drawThisFrame || !_outline || _outlineFailed || !ensureGL()) {
+        return;
+    }
+    if (!_outlineReady) {
+        if (!initOutlineGL()) {
+            ALOGE("Hand outline GL setup failed — outline disabled for this session");
+            _outlineFailed = true;
+            return;
         }
+        _outlineReady = true;
+    }
+    if (!_loggedOutline) {
+        bool mesh = useMesh(_hands[0]) || useMesh(_hands[1]);
+        ALOGV("Hand outline drawing (%s)", mesh ? "mesh" : "capsules");
+        _loggedOutline = true;
     }
 
-    glBindVertexArray(0);
-    glUseProgram(0);
+    // Drawn over everything, so the hand's outline shows in front of content
+    // and behind it. The scene's depth is no longer needed here, so it is
+    // cleared and the hands are drawn depth-only first: the second, coloured
+    // draw then keeps only each hand's nearest surface, and a finger behind the
+    // palm does not show through. State goes through the driver, except the
+    // separate alpha blend it has no setting for. The material colour mask
+    // matters too: the scene's last draw may have been a colour-masked surface.
+    driver->setStencilTestEnabled(false);
+    driver->setBlendingMode(VROBlendMode::None);
+    driver->setCullMode(VROCullMode::Back);
+    driver->setDepthWritingEnabled(true);
+    driver->setDepthReadingEnabled(true);
+    driver->setRenderTargetColorWritingMask(VROColorMaskNone);
+    driver->unbindShader();
+    glClear(GL_DEPTH_BUFFER_BIT);
+    drawHands(_meshProgram, _meshViewProjLoc, _meshJointsLoc, _meshInflateLoc,
+              _capsuleProgram, _capViewProjLoc, _capALoc, _capBLoc, _capRadiusLoc, viewProjection);
+
+    driver->setRenderTargetColorWritingMask(VROColorMaskAll);
+    driver->setMaterialColorWritingMask(VROColorMaskAll);
+    driver->setDepthWritingEnabled(false);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    // Tint the colour, keep the layer's alpha: content stays opaque over the
+    // passthrough.
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+
+    glUseProgram(_meshOutlineProgram);
+    glUniform3f(_meshOutEyeLoc, eye.x, eye.y, eye.z);
+    glUseProgram(_capOutlineProgram);
+    glUniform3f(_capOutEyeLoc, eye.x, eye.y, eye.z);
+    drawHands(_meshOutlineProgram, _meshOutViewProjLoc, _meshOutJointsLoc, _meshOutInflateLoc,
+              _capOutlineProgram, _capOutViewProjLoc, _capOutALoc, _capOutBLoc, _capOutRadiusLoc, viewProjection);
+
+    glDisable(GL_BLEND);
+    driver->setStencilTestEnabled(true);
 }

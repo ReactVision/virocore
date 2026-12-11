@@ -98,6 +98,11 @@ void VROPortalTreeRenderPass::render(std::shared_ptr<VROScene> scene,
         render(outgoingTreeNodes, nullptr, false, target, *context, driver);
     }
 
+    const VRORenderContext::OverlayPass &overlayPass = context->getOverlayPass();
+    if (overlayPass) {
+        overlayPass(*context, driver);
+    }
+
     // Render the pencil
     context->getPencil()->render(*context, driver);
 }

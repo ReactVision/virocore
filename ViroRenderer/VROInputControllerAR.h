@@ -75,6 +75,8 @@ public:
      Call this function when the screen is touched up w/ the given screen position
      */
     void onScreenTouchUp(VROVector3f touchPos);
+    // Ends the touch with no click (a second finger made it a pinch); any drag ends too.
+    void onScreenTouchCancel(VROVector3f touchPos);
   
     /*
      Call this function when a pinch gesture has begun.
