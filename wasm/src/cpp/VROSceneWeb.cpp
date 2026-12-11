@@ -1615,8 +1615,30 @@ static void setShaderUniformWithCopies(int material, const std::string &name, co
     copies.erase(std::remove_if(copies.begin(), copies.end(),
                                 [](const std::weak_ptr<VROMaterial> &c) { return c.expired(); }),
                  copies.end());
+    // On a node where a layer merged after this one sets the same uniform, the
+    // copies keep that layer's value (as in setUniformOnBaselineCopies).
+    std::set<const VROMaterial *> overridden;
+    for (const auto &node : sShaderOverrideLayers) {
+        auto applied = sShaderOverrideApplied.find(node.first);
+        if (applied == sShaderOverrideApplied.end()) continue;
+        bool seen = false, later = false;
+        for (int handle : node.second) {
+            if (handle == material) {
+                seen = true;
+                later = false;
+                continue;
+            }
+            auto layer = getMaterial(handle);
+            if (seen && layer && layer != m && materialSetsUniform(*layer, name)) later = true;
+        }
+        if (!later) continue;
+        for (const auto &geometry : applied->second) {
+            for (const auto &copy : geometry.second) overridden.insert(copy.get());
+        }
+    }
     for (const auto &weak : copies) {
-        if (auto copy = weak.lock()) copy->setShaderUniform(name, value);
+        auto copy = weak.lock();
+        if (copy && !overridden.count(copy.get())) copy->setShaderUniform(name, value);
     }
 }
 
