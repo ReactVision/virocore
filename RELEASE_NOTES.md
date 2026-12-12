@@ -1,32 +1,29 @@
 # Release Notes
 
-## v3.4.0
+## v3.5.0
 
-**Quest reads the passthrough camera for session recordings, image targets and the room under video captures, reports hand joints, and plays one-shot sounds. Every node has a rest pose to reset to. AR frames give their depth map to the CPU, and recordings carry what the camera did on each frame, with capture settings for low light.** The native build ships in `@reactvision/react-viro` 3.4.0.
+**Quest draws the wearer's hands as an outline and can ask for Space Setup, a drag can report without moving, Android plays video as an emission map, the web build takes camera planes and caps its frame rate, and a round of renderer and input fixes.**
 
 ### Quest (OpenXR)
 
-- **Passthrough camera:** `PassthroughCameraFeed` shares the left camera; `PassthroughRecordingSource` records the same video.mp4 and session.jsonl as phones; `VROImageTrackerORB` finds image targets and `VROARSessionOpenXR` publishes them as `VROARImageAnchor`s; video captures draw the room under the scene.
-- **Hand joints:** `ViroViewOpenXR.setHandUpdateListener` gets 25 joints per hand, up to 30 times a second, only while a listener is set.
-- **Input:** the menu button reaches the scene root; the input presenter holds its event delegate strongly; a `ViroInput` logcat trace follows each click.
+- **Hand outline:** `ViroViewOpenXR.setHandOutlineEnabled`, drawn over virtual content from the hand-occlusion geometry.
+- **Space Setup:** `ViroViewOpenXR.requestSpaceSetup(SpaceSetupListener)` through `XR_FB_scene_capture`, answered once on the UI thread; the room is queried again on the next frame when it completes.
+- **The laser ends at the grab point while dragging,** and no longer sticks during a drag that leaves its node in place.
 
-### Audio
+### Input
 
-- **One-shots (`VRODriver::playSoundOneShot`, `VROSoundGVR::playOneShot`, Android `SoundData.playOneShot`)** on Android and iOS: decoded once into GVR audio, up to 8 plays of a clip at once, on a background thread. Web and visionOS return false.
-- **Bundled sounds** are copied out of the package once per process and on a background thread; `VROSoundDataGVR` no longer races its delegate against its load; `ViroSound` on Android drives its player from the thread that created it.
+- **`VRODragType::ReportOnly`:** the node stays put and the drag is reported.
+- **Taps reach the scene on Android** (`ViroTouchGestureListener`), go to what is under the finger on phones and the web, and a handler-less node under a rotated parent no longer takes them.
 
-### Animation
+### Rendering
 
-- **`VRONode::captureRestPose`, `resetToRestPose` and `clearRestPose`:** transform, morph weights and skeleton. The glTF and FBX loaders capture every node they build.
+- **Android: video as an emission map** (`VROShaderFactory::createEmissiveEGLImageModifier`).
+- **`vec2` and texture shader uniforms survive a material copy;** Android can set `vec2` (`Material.setShaderUniform(String, float, float)`).
+- **Rough metal under HDR lighting is smooth,** PBR with a custom surface modifier keeps its colour, text atlas rows no longer overlap (OpenGL and Metal), particle explosions draw, and a glTF mesh sharing a buffer view no longer overruns its descriptor.
+- **Android: leaving a scene with a `ViroGameLoop` no longer crashes.**
 
-### AR
+### Web
 
-- **`VROARFrame::getDepthMap`:** depth in metres, confidence, intrinsics and pose, from LiDAR, the monocular estimator or ARCore.
-- **Recording for low light:** per-frame `exposure`, `light` and `tracking` in session.jsonl; `VROARRecordingConfig` gains `maxExposureSeconds`, `torch`, `hevc`, `bitrate` and `stills`; `VROARSession::getCaptureConditions()`.
-
-### Fixed
-
-- **Physics:** a box inferred from a scaled node keeps a solid core; the web no longer adds and removes each body twice.
-- **glTF:** byte and short skin weights no longer explode the mesh; two loads cannot share the loader's static caches.
-- **Hit tests** no longer crash on a geometry without a vertex source.
-- **Android controllers:** ray and forward-vector requests always call back.
+- **`viroUpdateTextureFromYuv` and `viroSetSourceTextureRotation`:** camera planes converted and turned on the GPU.
+- **`viroSetMaxFrameRate`** and **`viroSetShaderOverrides`** (overrides that can be cleared and re-applied).
+- **A portal's sky shows through its doorway from outside.**
