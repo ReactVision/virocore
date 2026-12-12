@@ -1073,9 +1073,18 @@ void VROInputControllerOpenXR::updateLaserViz(int source,
     // While this source drags, its hit is frozen on purpose (it anchors the drag), so ending
     // the laser there pinned it to where the drag began while the hand moved on. Follow the
     // grab point on the dragged node instead: a node grabbed away from its origin (a large
-    // drawing surface) would otherwise pull the laser to its origin.
+    // drawing surface) would otherwise pull the laser to its origin. A ReportOnly node, or a
+    // FixedToPlane node with no plane (a blocker that holds a node still), never moves, and the
+    // plane case also swaps its grab point for its origin, so for those the laser follows the
+    // ray at the press's reach.
     auto drag = getDraggedObject(source);
+    bool nodeStays = false;
     if (drag && drag->_draggedNode) {
+        VRODragType type = drag->_draggedNode->getDragType();
+        nodeStays = type == VRODragType::ReportOnly
+                 || (type == VRODragType::FixedToPlane && drag->_draggedNode->getDragPlaneNormal().isZero());
+    }
+    if (drag && drag->_draggedNode && !nodeStays) {
         hitPoint = drag->_draggedNode->getWorldPosition()
                  + (drag->_originalHitLocation - drag->_originalDraggedNodePosition);
     } else if (drag) {

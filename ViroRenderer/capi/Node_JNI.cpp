@@ -534,7 +534,13 @@ VRO_METHOD(void, nativeSetShadowCastingBitMask)(VRO_ARGS
 VRO_METHOD(void, nativeSetHighAccuracyEvents)(VRO_ARGS
                                             VRO_REF(VRONode) native_node_ref,
                                             VRO_BOOL enabled) {
-    VRO_REF_GET(VRONode, native_node_ref)->setHighAccuracyEvents(enabled);
+    std::weak_ptr<VRONode> node_w = VRO_REF_GET(VRONode, native_node_ref);
+    VROPlatformDispatchAsyncRenderer([node_w, enabled] {
+        std::shared_ptr<VRONode> node = node_w.lock();
+        if (node) {
+            node->setHighAccuracyEvents(enabled);
+        }
+    });
 }
 
 VRO_METHOD(void, nativeSetVisible)(VRO_ARGS
@@ -580,6 +586,8 @@ VRO_METHOD(void, nativeSetDragType)(VRO_ARGS
         type = VRODragType::FixedToWorld;
     } else if (VROStringUtil::strcmpinsensitive(dragTypeStr, "FixedToPlane")) {
         type = VRODragType::FixedToPlane;
+    } else if (VROStringUtil::strcmpinsensitive(dragTypeStr, "ReportOnly")) {
+        type = VRODragType::ReportOnly;
     }
 
     VROPlatformDispatchAsyncRenderer([node_w, type] {

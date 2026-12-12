@@ -82,7 +82,8 @@ VROMaterial::VROMaterial() : VROThreadRestricted(VROThreadName::Renderer),
         
     // TODO These are not yet implemented
     _emission         = new VROMaterialVisual(*this, (int)VROTextureType::None |
-                                                     (int)VROTextureType::Texture2D,
+                                                     (int)VROTextureType::Texture2D |
+                                                     (int)VROTextureType::TextureEGLImage,
                                               { 0, 0, 0, 1.0 }); // Default black: no emission unless explicitly set
     _multiply         = new VROMaterialVisual(*this, (int)VROTextureType::None |
                                                      (int)VROTextureType::Texture2D);
@@ -122,7 +123,8 @@ VROMaterial::VROMaterial(std::shared_ptr<VROMaterial> material) : VROThreadRestr
  _shaderUniformVec2s(material->_shaderUniformVec2s),
  _shaderUniformVec3s(material->_shaderUniformVec3s),
  _shaderUniformVec4s(material->_shaderUniformVec4s),
- _shaderUniformMat4s(material->_shaderUniformMat4s) {
+ _shaderUniformMat4s(material->_shaderUniformMat4s),
+ _shaderUniformTextures(material->_shaderUniformTextures) {
 
      _diffuse = new VROMaterialVisual(*this, *material->_diffuse);
      _roughness = new VROMaterialVisual(*this, *material->_roughness);
@@ -200,6 +202,7 @@ void VROMaterial::copyFrom(std::shared_ptr<VROMaterial> material) {
     _shaderUniformVec3s = material->_shaderUniformVec3s;
     _shaderUniformVec4s = material->_shaderUniformVec4s;
     _shaderUniformMat4s = material->_shaderUniformMat4s;
+    _shaderUniformTextures = material->_shaderUniformTextures;
 
     _diffuse->copyFrom(*material->_diffuse);
     _roughness->copyFrom(*material->_roughness);

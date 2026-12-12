@@ -18,6 +18,13 @@
 // Optional and off by default. It only draws while passthrough and hand
 // tracking are both on; otherwise it is a no-op.
 //
+// The outline draws the hands as a white outline over everything, as Horizon
+// OS draws hands over its panels: each eye after the scene, the hand's edges
+// (where its surface turns away from the eye) are drawn white and its inside
+// is left clear, in front of virtual content and behind it, so a hand behind
+// a card still shows. It is independent of occlusion and shares its geometry
+// and per-frame pose.
+//
 // Threading: the setters are safe from any thread. init() runs on the thread
 // that creates the session, update() and renderDepth() on the render thread
 // (the latter inside the base render pass, via VRORenderContext's depth
@@ -62,6 +69,7 @@ public:
     void setEnabled(bool enabled) { _enabled = enabled; }
     void setMode(VROHandOcclusionMode mode) { _mode = mode; }
     void setInflateMm(float mm) { _inflateMm = mm; }
+    void setOutlineEnabled(bool enabled) { _outline = enabled; }
 
     /*
      Once per frame, before the eyes are rendered. Locates both hands at the
@@ -76,6 +84,14 @@ public:
      hands depth-only with the eye's view-projection.
      */
     void renderDepth(const VROMatrix4f &viewProjection, std::shared_ptr<VRODriver> &driver);
+
+    /*
+     Per eye, from the base render pass after the scene (its overlay pass).
+     Draws the hands' outline over everything; eye is the eye's position.
+     Clears the depth buffer.
+     */
+    void renderOutline(const VROMatrix4f &viewProjection, const VROVector3f &eye,
+                       std::shared_ptr<VRODriver> &driver);
 
     void destroyGL();
 
@@ -119,6 +135,7 @@ private:
     std::atomic<bool>                 _enabled   { false };
     std::atomic<VROHandOcclusionMode> _mode      { VROHandOcclusionMode::Mesh };
     std::atomic<float>                _inflateMm { 2.0f };
+    std::atomic<bool>                 _outline   { false };
 
     PFN_xrLocateHandJointsEXT _pfnLocateHandJoints = nullptr;
     Hand                      _hands[2];
@@ -143,8 +160,30 @@ private:
     GLuint _capsuleIbo     = 0;
     GLsizei _capsuleIndexCount = 0;
 
+    // Outline programs: the same vertex shaders, a rim fragment shader. A
+    // failure here turns off the outline only, never occlusion.
+    bool   _outlineReady    = false;
+    bool   _outlineFailed   = false;
+    bool   _loggedOutline   = false;
+    GLuint _meshOutlineProgram = 0;
+    GLint  _meshOutViewProjLoc = -1;
+    GLint  _meshOutJointsLoc   = -1;
+    GLint  _meshOutInflateLoc  = -1;
+    GLint  _meshOutEyeLoc      = -1;
+    GLuint _capOutlineProgram  = 0;
+    GLint  _capOutViewProjLoc  = -1;
+    GLint  _capOutALoc         = -1;
+    GLint  _capOutBLoc         = -1;
+    GLint  _capOutRadiusLoc    = -1;
+    GLint  _capOutEyeLoc       = -1;
+
     void loadMesh(PFN_xrGetHandMeshFB getHandMesh, Hand &hand);
     bool initGL();
+    bool initOutlineGL();
+    bool ensureGL();
+    void drawHands(GLuint meshProgram, GLint viewProjLoc, GLint jointsLoc, GLint inflateLoc,
+                   GLuint capsuleProgram, GLint capViewProjLoc, GLint capALoc, GLint capBLoc, GLint capRadiusLoc,
+                   const VROMatrix4f &viewProjection);
     void uploadMesh(HandMesh &mesh);
     bool useMesh(const Hand &hand) const;
     void buildCapsules(const XrHandJointLocationEXT *joints, Hand &hand);

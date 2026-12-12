@@ -160,6 +160,10 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
         if (_pressCancelled) {
             completed = false;
         }
+        std::shared_ptr<VRODraggedObject> swipe = getDraggedObject(ray);
+        if (swipe != nullptr && swipe->_movedPastSlop) {
+            completed = false;
+        }
     }
 
     for (std::shared_ptr<VROEventDelegate> delegate : _delegates) {
@@ -257,6 +261,11 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
             draggedObject->_position = _lastKnownPosition;
             draggedObject->_forward = _lastKnownForward;
         }
+        // The drag types that move the node set this again at DragState::Start; a FixedToPlane
+        // drag replaces _originalHitLocation there, so this is the only record of the press's
+        // reach, which the Quest laser uses for drags that leave the node in place.
+        draggedObject->_draggedDistanceFromController =
+            draggedObject->_originalHitLocation.distanceAccurate(draggedObject->_position);
         draggedObject->_lastNotifiedPosition = _lastDraggedNodePosition;
         draggedObject->_dragState = VROEventDelegate::DragState::Start;
         _draggedObjects[draggedObject->_source] = draggedObject;
@@ -434,18 +443,27 @@ void VROInputControllerBase::processDragging(int source) {
         case VRODragType::FixedToWorld: // this is only supported in AR, so default to FixedDistance here
         case VRODragType::FixedDistance:
         case VRODragType::FixedDistanceOrigin:
+        case VRODragType::ReportOnly:
             draggedToPosition = getDragPositionFixedDistance(drag);
             break;
     }
 
-    draggedNode->setWorldTransform(draggedToPosition, drag->_originalDraggedNodeRotation);
+    bool reportOnly = draggedNode->getDragType() == VRODragType::ReportOnly;
+    if (reportOnly) {
+        float slop = ON_SWIPE_SLOP_RADIANS * drag->_draggedDistanceFromController;
+        if (draggedToPosition.distance(drag->_originalDraggedNodePosition) > slop) {
+            drag->_movedPastSlop = true;
+        }
+    } else {
+        draggedNode->setWorldTransform(draggedToPosition, drag->_originalDraggedNodeRotation);
+    }
 
     /*
      To avoid spamming the JNI / JS bridge, throttle the notification
      of onDrag delegates to a certain degree of accuracy.
      */
     float distance = draggedToPosition.distance(drag->_lastNotifiedPosition);
-    if (distance < ON_DRAG_DISTANCE_THRESHOLD) {
+    if (distance < (reportOnly ? ON_REPORT_DISTANCE_THRESHOLD : ON_DRAG_DISTANCE_THRESHOLD)) {
         return;
     }
 

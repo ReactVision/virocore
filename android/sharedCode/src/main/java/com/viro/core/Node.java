@@ -120,7 +120,14 @@ public class Node implements EventDelegate.EventDelegateCallback {
          * #setDragPlanePoint(Vector)}, {@link #setDragPlaneNormal(Vector)}, and {@link
          * #setDragMaxDistance(float)}.
          */
-        FIXED_TO_PLANE("FixedToPlane");
+        FIXED_TO_PLANE("FixedToPlane"),
+
+        /**
+         * The Node does not move: its {@link DragListener} gets the positions a {@link
+         * #FIXED_DISTANCE} drag would take it to, in finer steps, for a scroll or swipe the app
+         * draws itself. Once the drag passes a small slop, its release is not a click.
+         */
+        REPORT_ONLY("ReportOnly");
 
         private String mStringValue;
         private DragType(String value) {
