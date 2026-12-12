@@ -114,8 +114,10 @@ void VROGeometrySubstrateOpenGL::readGeometryElements(const std::vector<std::sha
 }
 
 void VROGeometrySubstrateOpenGL::readGeometrySources(const std::vector<std::shared_ptr<VROGeometrySource>> &sources) {
-    std::map<std::shared_ptr<VROData>, std::vector<std::shared_ptr<VROGeometrySource>>> dataMap;
-    std::map<std::shared_ptr<VROVertexBuffer>, std::vector<std::shared_ptr<VROGeometrySource>>> vboMap;
+    // Keyed by geometry element too: the glTF loader shares one vertex buffer per buffer
+    // view, which can hold every primitive's attributes, more than one descriptor holds.
+    std::map<std::pair<std::shared_ptr<VROData>, int>, std::vector<std::shared_ptr<VROGeometrySource>>> dataMap;
+    std::map<std::pair<std::shared_ptr<VROVertexBuffer>, int>, std::vector<std::shared_ptr<VROGeometrySource>>> vboMap;
 
     /*
      Sort the sources into groups defined by the data buffer (or vertex buffer) they're using.
@@ -123,11 +125,11 @@ void VROGeometrySubstrateOpenGL::readGeometrySources(const std::vector<std::shar
     for (std::shared_ptr<VROGeometrySource> source : sources) {
         std::shared_ptr<VROVertexBuffer> vertexBuffer = source->getVertexBuffer();
         if (vertexBuffer) {
-            vboMap[vertexBuffer].push_back(source);
+            vboMap[{vertexBuffer, source->getGeometryElementIndex()}].push_back(source);
         } else {
             std::shared_ptr<VROData> data = source->getData();
             if (data && data->getDataLength() > 0) {
-                dataMap[data].push_back(source);
+                dataMap[{data, source->getGeometryElementIndex()}].push_back(source);
             }
         }
     }
@@ -137,7 +139,7 @@ void VROGeometrySubstrateOpenGL::readGeometrySources(const std::vector<std::shar
      defining the attributes over the buffer.
      */
     for (auto &kv : vboMap) {
-        std::shared_ptr<VROVertexBufferOpenGL> vbo = std::dynamic_pointer_cast<VROVertexBufferOpenGL>(kv.first);
+        std::shared_ptr<VROVertexBufferOpenGL> vbo = std::dynamic_pointer_cast<VROVertexBufferOpenGL>(kv.first.first);
         std::vector<std::shared_ptr<VROGeometrySource>> group = kv.second;
         
         vbo->hydrate();
@@ -152,7 +154,7 @@ void VROGeometrySubstrateOpenGL::readGeometrySources(const std::vector<std::shar
      vertex descriptors.
      */
     for (auto &kv : dataMap) {
-        std::shared_ptr<VROData> data = kv.first;
+        std::shared_ptr<VROData> data = kv.first.first;
         std::vector<std::shared_ptr<VROGeometrySource>> group = kv.second;
         
         GLuint buffer;
@@ -176,6 +178,10 @@ VROVertexDescriptorOpenGL VROGeometrySubstrateOpenGL::configureVertexDescriptor(
     
     for (int i = 0; i < group.size(); i++) {
         std::shared_ptr<VROGeometrySource> source = group[i];
+        if (vd.numAttributes >= (int) (sizeof(vd.attributes) / sizeof(vd.attributes[0]))) {
+            pwarn("Geometry has more vertex attributes in one buffer than supported; ignoring the rest");
+            break;
+        }
 
         int attrIdx = VROGeometryUtilParseAttributeIndex(source->getSemantic());
         std::pair<GLuint, int> format = parseVertexFormat(source);

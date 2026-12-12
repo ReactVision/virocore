@@ -63,6 +63,45 @@ public:
      */
     bool initSceneDetection(XrInstance instance, XrSession session, XrSpace baseSpace);
 
+    // ── Space Setup (XR_FB_scene_capture) ──────────────────────────────────────
+    /*
+     What a Space Setup request came to. The values cross JNI as ints
+     (com.viro.core.SpaceSetupListener), so they are fixed.
+     */
+    enum class SceneCaptureStatus : int {
+        Completed   = 0,  // the completion event carried XR_SUCCESS
+        Failed      = 1,  // the call or the completion event carried another XrResult
+        Unsupported = 2,  // no XR_FB_scene_capture, or no session
+        Busy        = 3,  // a request from this session is already waiting
+    };
+    using SceneCaptureCallback = std::function<void(SceneCaptureStatus status, int xrResult)>;
+
+    /*
+     Load xrRequestSceneCaptureFB. Call after initSceneDetection(), and only when
+     the renderer enabled XR_FB_scene_capture at instance creation: the runtime
+     refuses the function otherwise. Returns false if it could not be loaded.
+     */
+    bool initSceneCapture();
+
+    /* True when a Space Setup request can be made. */
+    bool supportsSceneCapture() const {
+        return _pfnRequestSceneCapture != nullptr && _session != XR_NULL_HANDLE;
+    }
+
+    /*
+     Ask Horizon OS to run Space Setup. The callback is answered exactly once:
+     at once with Unsupported, Busy or Failed (the call itself failed), or later
+     from onSpatialEvent() when XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB
+     arrives, or with Failed and XR_ERROR_SESSION_LOST if the session is torn
+     down first. The callback is held by value (strongly) until then. When the
+     request completes the room is queried again on the next frame rather than
+     at the next 5 s tick, so new planes reach the scene at once. Render thread.
+     */
+    void requestSceneCapture(SceneCaptureCallback callback);
+
+    /* Answer a waiting Space Setup request with Failed and `reason`, if there is one. */
+    void abandonSceneCapture(XrResult reason);
+
     /* True if either plane source initialised. */
     bool hasPlaneSource() const {
         return _planeDetector != XR_NULL_HANDLE || _sceneAvailable;
@@ -225,6 +264,14 @@ private:
     std::chrono::steady_clock::time_point _lastSceneQuery;
     bool                _sceneDiagLogged = false;  // one-shot per-space diagnostics
     std::set<uint64_t>  _locatableRequested;       // spaces we've asked to enable LOCATABLE on
+
+    // ── XR_FB_scene_capture (Space Setup on request) ───────────────────────────
+    // One request at a time: the completion event carries the request id, and a
+    // second Space Setup while one is open has nothing to add.
+    PFN_xrRequestSceneCaptureFB _pfnRequestSceneCapture = nullptr;
+    bool                 _sceneCapturePending   = false;
+    XrAsyncRequestIdFB   _sceneCaptureRequestId = 0;
+    SceneCaptureCallback _sceneCaptureCallback;  // strong: answered exactly once
 
     // planeId / space → Viro anchor, for tracking new / updated / removed planes.
     std::map<uint64_t, std::shared_ptr<VROARPlaneAnchor>> _planes;     // EXT path (planeId)

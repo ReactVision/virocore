@@ -45,6 +45,7 @@ VROMaterialShaderCapabilities VROShaderCapabilities::deriveMaterialCapabilitiesK
     cap.aoMap = false;
     cap.textureTransform = false;
     cap.emissiveTexture = false;
+    cap.emissiveEGLModifier = false;
     cap.ignoresDiffuseAlpha = material.getIgnoresDiffuseAlpha();
     cap.aoTexcoord1 = false;
     cap.diffuseTextureStereoMode = VROStereoMode::None;
@@ -95,9 +96,12 @@ VROMaterialShaderCapabilities VROShaderCapabilities::deriveMaterialCapabilitiesK
     // texture is sampled
     cap.textureTransform = diffuse.hasContentsTransform();
 
-    // Emissive Map (glTF emissiveTexture), scaled by the emissive color
-    cap.emissiveTexture = material.getEmission().getTextureType() == VROTextureType::Texture2D &&
+    // Emissive Map (glTF emissiveTexture), scaled by the emissive color. An Android video is an
+    // EGL image, sampled through samplerExternalOES.
+    VROTextureType emissiveType = material.getEmission().getTextureType();
+    cap.emissiveTexture = (emissiveType == VROTextureType::Texture2D || emissiveType == VROTextureType::TextureEGLImage) &&
                           lightingModel != VROLightingModel::Constant;
+    cap.emissiveEGLModifier = cap.emissiveTexture && emissiveType == VROTextureType::TextureEGLImage;
 
     // Specular Map
     if (specular.getTextureType() == VROTextureType::Texture2D &&

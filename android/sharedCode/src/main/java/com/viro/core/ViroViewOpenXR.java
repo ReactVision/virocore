@@ -37,10 +37,15 @@ import android.os.Handler;
 import android.os.Looper;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * ViroViewOpenXR is a {@link ViroView} for rendering content in stereo VR on Meta Quest
@@ -113,6 +118,10 @@ public class ViroViewOpenXR extends ViroView {
 
     private AssetManager mAssetManager;
     private OpenXRRenderCommandQueue mRenderQueue = new OpenXRRenderCommandQueue();
+
+    // Space Setup requests not yet answered; see requestSpaceSetup.
+    private final Set<SpaceSetupRequest> mSpaceSetupRequests =
+            Collections.synchronizedSet(new HashSet<SpaceSetupRequest>());
     private List<FrameListener> mFrameListeners = new CopyOnWriteArrayList<>();
     private PlatformUtil mPlatformUtil;
     private StartupListener mStartupListener;
@@ -134,6 +143,7 @@ public class ViroViewOpenXR extends ViroView {
     // {opacity, edgeR, edgeG, edgeB, edgeA} or null if never set.
     private float[] mPendingPassthroughStyle = null;
     private Boolean mPendingHandOcclusionEnabled = null;
+    private Boolean mPendingHandOutlineEnabled = null;
     private Boolean mPendingHandOcclusionUseMesh = null;
     private Float mPendingHandOcclusionInflateMm = null;
 
@@ -272,6 +282,9 @@ public class ViroViewOpenXR extends ViroView {
         }
         if (mPendingHandOcclusionEnabled != null) {
             mNativeRenderer.setHandOcclusionEnabled(mPendingHandOcclusionEnabled);
+        }
+        if (mPendingHandOutlineEnabled != null) {
+            mNativeRenderer.setHandOutlineEnabled(mPendingHandOutlineEnabled);
         }
 
         // Notify caller that the renderer is ready. Posted async to keep the
@@ -424,6 +437,62 @@ public class ViroViewOpenXR extends ViroView {
     }
 
     /**
+     * Ask Horizon OS to run Space Setup (XR_FB_scene_capture), so the wearer can
+     * capture the room model that Quest planes come from. Make the request on a
+     * user action, and say first why the app wants it.
+     * <p>
+     * The listener is told once, on the UI thread, how it ended (see
+     * {@link SpaceSetupListener}): {@code STATUS_UNSUPPORTED} when the runtime does not
+     * offer the extension, the scene has no room-model session, or the renderer has not
+     * started; {@code STATUS_BUSY} while an earlier request is still waiting;
+     * {@code STATUS_FAILED} with the {@code XrResult} when the wearer cancels or the
+     * runtime refuses; {@code STATUS_COMPLETED} when Space Setup finished. When it has,
+     * the room is queried again at once, and new planes reach the scene's anchor
+     * callbacks without waiting for the periodic query. A request still waiting when
+     * this view is disposed is answered {@code STATUS_FAILED} with
+     * {@link SpaceSetupListener#XR_ERROR_SESSION_LOST}.
+     * <p>
+     * The listener is held strongly until it is answered.
+     *
+     * @param listener told how the request ended.
+     */
+    public void requestSpaceSetup(SpaceSetupListener listener) {
+        SpaceSetupRequest request = new SpaceSetupRequest(listener);
+        if (mDestroyed || mNativeRenderer == null) {
+            request.onSpaceSetupResult(SpaceSetupListener.STATUS_UNSUPPORTED, 0);
+            return;
+        }
+        mSpaceSetupRequests.add(request);
+        mNativeRenderer.requestSpaceSetup(request);
+    }
+
+    /**
+     * One request on its way through native. Answers its listener once, on the UI
+     * thread, whichever of native or {@link #dispose()} answers first.
+     */
+    private final class SpaceSetupRequest implements SpaceSetupListener {
+        private final SpaceSetupListener mListener;
+        private final AtomicBoolean mAnswered = new AtomicBoolean(false);
+
+        SpaceSetupRequest(SpaceSetupListener listener) {
+            mListener = listener;
+        }
+
+        @Override
+        public void onSpaceSetupResult(int status, int xrResult) {
+            if (!mAnswered.compareAndSet(false, true)) {
+                return;
+            }
+            mSpaceSetupRequests.remove(this);
+            if (mListener == null) {
+                return;
+            }
+            new Handler(Looper.getMainLooper()).post(
+                    () -> mListener.onSpaceSetupResult(status, xrResult));
+        }
+    }
+
+    /**
      * Enable or disable XR_FB_passthrough mixed-reality mode.
      * On Quest 3 / Quest Pro the camera feed is shown behind virtual content.
      * On Quest 2 the feed is grayscale. No-op on devices that do not support
@@ -481,6 +550,20 @@ public class ViroViewOpenXR extends ViroView {
         mPendingHandOcclusionEnabled = enabled;
         if (mNativeRenderer != null) {
             mNativeRenderer.setHandOcclusionEnabled(enabled);
+        }
+    }
+
+    /**
+     * Draw the user's hands as a white outline over virtual content in
+     * passthrough, so a hand behind a panel still shows, as Horizon OS does over
+     * its own panels. Off by default. Only takes effect while passthrough and
+     * hand tracking are both enabled. Independent of hand occlusion; uses the
+     * same hand geometry. Can be toggled at runtime.
+     */
+    public void setHandOutlineEnabled(boolean enabled) {
+        mPendingHandOutlineEnabled = enabled;
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setHandOutlineEnabled(enabled);
         }
     }
 
@@ -755,6 +838,13 @@ public class ViroViewOpenXR extends ViroView {
             mApplication = null;
         }
         super.dispose();
+        // Destroying the renderer answers a request the session was waiting on.
+        // One still queued for the renderer thread never reached the session, so
+        // it is answered here; a request native already answered ignores this.
+        for (SpaceSetupRequest request : new ArrayList<>(mSpaceSetupRequests)) {
+            request.onSpaceSetupResult(SpaceSetupListener.STATUS_FAILED,
+                    SpaceSetupListener.XR_ERROR_SESSION_LOST);
+        }
     }
 
     // ── Input ─────────────────────────────────────────────────────────────────────

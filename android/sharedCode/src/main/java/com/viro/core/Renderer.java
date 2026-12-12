@@ -117,6 +117,15 @@ public class Renderer {
 
     public void recenterTracking() { nativeRecenterTracking(mNativeRef); }
 
+    /**
+     * Quest: ask Horizon OS to run Space Setup (XR_FB_scene_capture). The listener is
+     * answered once, on the renderer thread; {@link SpaceSetupListener#STATUS_UNSUPPORTED}
+     * on other renderers.
+     */
+    public void requestSpaceSetup(SpaceSetupListener listener) {
+        nativeRequestSpaceSetup(mNativeRef, listener);
+    }
+
     /** Enable or disable XR_FB_passthrough mixed-reality mode (Quest 3 / Quest Pro only). */
     public void setPassthroughEnabled(boolean enabled) {
         nativeSetPassthroughEnabled(mNativeRef, enabled);
@@ -151,6 +160,14 @@ public class Renderer {
      */
     public void setHandOcclusionEnabled(boolean enabled) {
         nativeSetHandOcclusionEnabled(mNativeRef, enabled);
+    }
+
+    /**
+     * Draw the tracked hands as a white outline over virtual content (Quest only).
+     * Only draws while passthrough and hand tracking are on.
+     */
+    public void setHandOutlineEnabled(boolean enabled) {
+        nativeSetHandOutlineEnabled(mNativeRef, enabled);
     }
 
     /**
@@ -421,12 +438,14 @@ public class Renderer {
     private native String nativeGetController(long nativeRenderer);
     private native void nativeSetDebugHUDEnabled(long nativeRenderer, boolean enabled);
     private native void nativeRecenterTracking(long nativeRenderer);
+    private native void nativeRequestSpaceSetup(long nativeRenderer, SpaceSetupListener listener);
     private native void nativeSetPassthroughEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetPassthroughStyle(long nativeRenderer, float opacity,
                                                   float edgeR, float edgeG, float edgeB, float edgeA);
     private native void nativeSetHandTrackingEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetHandUpdateEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetHandOcclusionEnabled(long nativeRenderer, boolean enabled);
+    private native void nativeSetHandOutlineEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetHandOcclusionMode(long nativeRenderer, boolean useMesh);
     private native void nativeSetHandOcclusionInflateMm(long nativeRenderer, float mm);
     private native int nativeGetEyeWidth(long nativeRenderer);
