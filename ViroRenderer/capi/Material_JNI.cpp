@@ -786,6 +786,25 @@ VRO_METHOD(void, nativeSetShaderUniformFloat)(VRO_ARGS
     });
 }
 
+VRO_METHOD(void, nativeSetShaderUniformVec2)(VRO_ARGS
+                                             VRO_REF(VROMaterial) material_j,
+                                             VRO_STRING uniformName_j,
+                                             VRO_FLOAT x, VRO_FLOAT y) {
+    VRO_METHOD_PREAMBLE;
+
+    std::string uniformName = VRO_STRING_STL(uniformName_j);
+    VROVector2f value(x, y);
+
+    std::weak_ptr<VROMaterial> material_w = VRO_REF_GET(VROMaterial, material_j);
+    VROPlatformDispatchAsyncRenderer([material_w, uniformName, value] {
+        std::shared_ptr<VROMaterial> material = material_w.lock();
+        if (!material) {
+            return;
+        }
+        material->setShaderUniform(uniformName, value);
+    });
+}
+
 VRO_METHOD(void, nativeSetShaderUniformVec3)(VRO_ARGS
                                              VRO_REF(VROMaterial) material_j,
                                              VRO_STRING uniformName_j,
@@ -891,13 +910,14 @@ VRO_METHOD(void, nativeCopyShaderUniforms)(VRO_ARGS
     // Capture uniform values by value (copy them now on this thread)
     // This avoids race conditions when the render thread processes them
     auto floatUniforms = source->getShaderUniformFloats();
+    auto vec2Uniforms = source->getShaderUniformVec2s();
     auto vec3Uniforms = source->getShaderUniformVec3s();
     auto vec4Uniforms = source->getShaderUniformVec4s();
     auto mat4Uniforms = source->getShaderUniformMat4s();
     auto textureUniforms = source->getShaderUniformTextures();
 
     // Dispatch to render thread with captured values
-    VROPlatformDispatchAsyncRenderer([dest_w, floatUniforms, vec3Uniforms, vec4Uniforms, mat4Uniforms, textureUniforms] {
+    VROPlatformDispatchAsyncRenderer([dest_w, floatUniforms, vec2Uniforms, vec3Uniforms, vec4Uniforms, mat4Uniforms, textureUniforms] {
         std::shared_ptr<VROMaterial> dest = dest_w.lock();
         if (!dest) {
             return;
@@ -905,6 +925,10 @@ VRO_METHOD(void, nativeCopyShaderUniforms)(VRO_ARGS
 
         // Copy float uniforms
         for (const auto &uniform : floatUniforms) {
+            dest->setShaderUniform(uniform.first, uniform.second);
+        }
+
+        for (const auto &uniform : vec2Uniforms) {
             dest->setShaderUniform(uniform.first, uniform.second);
         }
 
@@ -953,6 +977,9 @@ VRO_METHOD(void, nativeCopyShaderModifiers)(VRO_ARGS
 
     // Copy all uniforms as well
     for (const auto &uniform : source->getShaderUniformFloats()) {
+        dest->setShaderUniform(uniform.first, uniform.second);
+    }
+    for (const auto &uniform : source->getShaderUniformVec2s()) {
         dest->setShaderUniform(uniform.first, uniform.second);
     }
     for (const auto &uniform : source->getShaderUniformVec3s()) {

@@ -2401,13 +2401,19 @@ static void viroSetLightingEnvironment(int textureHandle) {
 static void viroSetBackgroundSphere(int texture) {
     if (sScene) {
         auto t = getTexture(texture);
-        if (t) sScene->getRootNode()->setBackgroundSphere(t);
+        if (t) {
+            sScene->getRootNode()->setBackgroundSphere(t);
+            sScene->getRootNode()->useRootBackgroundDepth();
+        }
     }
 }
 static void viroSetBackgroundCube(int texture) {
     if (sScene) {
         auto t = getTexture(texture);
-        if (t) sScene->getRootNode()->setBackgroundCube(t);
+        if (t) {
+            sScene->getRootNode()->setBackgroundCube(t);
+            sScene->getRootNode()->useRootBackgroundDepth();
+        }
     }
 }
 static void viroSetBackgroundRotation(float x, float y, float z) {
@@ -2432,12 +2438,18 @@ static std::shared_ptr<VROPortal> backgroundPortal(int nodeHandle) {
 static void viroSetNodeBackgroundSphere(int node, int texture) {
     auto portal = backgroundPortal(node);
     auto t = getTexture(texture);
-    if (portal && t) portal->setBackgroundSphere(t);
+    if (portal && t) {
+        portal->setBackgroundSphere(t);
+        if (sScene && portal == sScene->getRootNode()) portal->useRootBackgroundDepth();
+    }
 }
 static void viroSetNodeBackgroundCube(int node, int texture) {
     auto portal = backgroundPortal(node);
     auto t = getTexture(texture);
-    if (portal && t) portal->setBackgroundCube(t);
+    if (portal && t) {
+        portal->setBackgroundCube(t);
+        if (sScene && portal == sScene->getRootNode()) portal->useRootBackgroundDepth();
+    }
 }
 static void viroSetNodeBackgroundRotation(int node, float x, float y, float z) {
     if (auto portal = backgroundPortal(node)) portal->setBackgroundRotation(VROQuaternion(x, y, z));

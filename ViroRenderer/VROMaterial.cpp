@@ -119,6 +119,7 @@ VROMaterial::VROMaterial(std::shared_ptr<VROMaterial> material) : VROThreadRestr
  _substrate(nullptr),
  _shaderModifiers(material->_shaderModifiers),
  _shaderUniformFloats(material->_shaderUniformFloats),
+ _shaderUniformVec2s(material->_shaderUniformVec2s),
  _shaderUniformVec3s(material->_shaderUniformVec3s),
  _shaderUniformVec4s(material->_shaderUniformVec4s),
  _shaderUniformMat4s(material->_shaderUniformMat4s) {
@@ -195,6 +196,7 @@ void VROMaterial::copyFrom(std::shared_ptr<VROMaterial> material) {
     // Copy shader modifiers (DEBUG: if substrate doesn't see them, this is the problem)
     _shaderModifiers = material->_shaderModifiers;
     _shaderUniformFloats = material->_shaderUniformFloats;
+    _shaderUniformVec2s = material->_shaderUniformVec2s;
     _shaderUniformVec3s = material->_shaderUniformVec3s;
     _shaderUniformVec4s = material->_shaderUniformVec4s;
     _shaderUniformMat4s = material->_shaderUniformMat4s;

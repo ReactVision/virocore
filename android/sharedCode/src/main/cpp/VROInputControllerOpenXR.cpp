@@ -1072,10 +1072,12 @@ void VROInputControllerOpenXR::updateLaserViz(int source,
     auto hit = getHitResultForSource(source);
     // While this source drags, its hit is frozen on purpose (it anchors the drag), so ending
     // the laser there pinned it to where the drag began while the hand moved on. Follow the
-    // dragged node instead.
+    // grab point on the dragged node instead: a node grabbed away from its origin (a large
+    // drawing surface) would otherwise pull the laser to its origin.
     auto drag = getDraggedObject(source);
     if (drag && drag->_draggedNode) {
-        hitPoint = drag->_draggedNode->getWorldPosition();
+        hitPoint = drag->_draggedNode->getWorldPosition()
+                 + (drag->_originalHitLocation - drag->_originalDraggedNodePosition);
     } else if (drag) {
         hitPoint = origin + forward.scale(drag->_draggedDistanceFromController);
     } else if (hit) {

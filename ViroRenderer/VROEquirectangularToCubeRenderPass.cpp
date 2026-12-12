@@ -33,6 +33,7 @@
 #include "VROTexture.h"
 #include "VRODriverOpenGL.h"
 #include "VRORenderUtil.h"
+#include "VROTextureSubstrateOpenGL.h"
 #include "glm/glm.hpp"
 #include "glm/gtc/matrix_transform.hpp"
 
@@ -56,7 +57,8 @@ void VROEquirectangularToCubeRenderPass::init(std::shared_ptr<VRODriver> driver)
     _shader = std::make_shared<VROShaderProgram>("equirect_to_cube_vsh", "equirect_to_cube_fsh", samplers, modifiers, 0,
                                                  std::dynamic_pointer_cast<VRODriverOpenGL>(driver));
     
-    _cubeRenderTarget = driver->newRenderTarget(VRORenderTargetType::CubeTextureHDR16, 1, 6, false, false);
+    // Mipmapped: the prefilter pass samples lower mips to blur bright texels (see render()).
+    _cubeRenderTarget = driver->newRenderTarget(VRORenderTargetType::CubeTextureHDR16, 1, 6, true, false);
     _cubeRenderTarget->setViewport( { 0, 0, 512, 512 });
     _cubeRenderTarget->hydrate();
 }
@@ -103,6 +105,15 @@ void VROEquirectangularToCubeRenderPass::render(std::shared_ptr<VROScene> scene,
         GL( glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT) );
         VRORenderUtil::renderUnitCube(&_cubeVAO, &_cubeVBO);
     }
+
+    // The prefilter pass picks a mip per sample from the solid angle it covers. With only level 0, every
+    // sample read a raw texel, and a few on a bright lamp left speckles on rough, metallic surfaces.
+    VROTextureSubstrateOpenGL *substrate =
+        (VROTextureSubstrateOpenGL *) _cubeRenderTarget->getTexture(0)->getSubstrate(0, driver, true);
+    std::pair<GLenum, GLuint> cube = substrate->getTexture();
+    GL( glBindTexture(cube.first, cube.second) );
+    GL( glGenerateMipmap(cube.first) );
+    GL( glBindTexture(cube.first, 0) );
     driver->unbindShader();
     pglpop();
     inputs.outputTarget = _cubeRenderTarget;

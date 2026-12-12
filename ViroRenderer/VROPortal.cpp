@@ -332,6 +332,29 @@ void VROPortal::installPortalBackgroundShaderModifier() {
     _background->getMaterials().front()->addShaderModifier(sPortalBackgroundShaderModifier);
 }
 
+static thread_local std::shared_ptr<VROShaderModifier> sRootBackgroundShaderModifier;
+
+void VROPortal::useRootBackgroundDepth() {
+    if (!_background) {
+        return;
+    }
+    std::shared_ptr<VROMaterial> material = _background->getMaterials().front();
+    if (sPortalBackgroundShaderModifier) {
+        material->removeShaderModifier(sPortalBackgroundShaderModifier);
+    }
+    if (!sRootBackgroundShaderModifier) {
+        // Behind the 0.9999 of a portal's background and still in front of a camera feed at 1.0.
+        std::vector<std::string> modifierCode = {
+            "_vertex.position = _vertex.position.xyww;",
+            "_vertex.position.z = _vertex.position.w * 0.99995;"
+        };
+        sRootBackgroundShaderModifier = std::make_shared<VROShaderModifier>(VROShaderEntryPoint::Vertex,
+                                                                             modifierCode);
+        sRootBackgroundShaderModifier->setName("root_background");
+    }
+    material->addShaderModifier(sRootBackgroundShaderModifier);
+}
+
 void VROPortal::setBackgroundCube(std::shared_ptr<VROTexture> textureCube) {
     passert_thread(__func__);
     _background = VROSkybox::createSkybox(textureCube);

@@ -1645,6 +1645,12 @@ std::vector<VROHitTestResult> VRONode::hitTest(const VROCamera &camera, VROVecto
     return results;
 }
 
+static bool hasRotation(const VROMatrix4f &m) {
+    const float epsilon = 1e-5f;
+    return fabsf(m[1]) > epsilon || fabsf(m[2]) > epsilon || fabsf(m[4]) > epsilon ||
+           fabsf(m[6]) > epsilon || fabsf(m[8]) > epsilon || fabsf(m[9]) > epsilon;
+}
+
 void VRONode::hitTest(const VROCamera &camera, VROVector3f origin, VROVector3f ray, bool boundsOnly,
                       std::vector<VROHitTestResult> &results) {
     passert_thread(__func__);
@@ -1671,7 +1677,23 @@ void VRONode::hitTest(const VROCamera &camera, VROVector3f origin, VROVector3f r
     if (_geometry && _computedOpacity > kHiddenOpacityThreshold && _visible) {
         VROVector3f intPt;
         if (getBoundingBox().intersectsRay(ray, origin, &intPt)) {
-            if (boundsOnly || hitTestGeometry(origin, ray, transform, &intPt)) {
+            bool hit = true;
+            if (!boundsOnly) {
+                hit = hitTestGeometry(origin, ray, transform, &intPt);
+            } else if (_geometry->getInstancedUBO() == nullptr && hasRotation(_worldTransform)) {
+                // The world box of a rotated node is the axis-aligned box around its rotated corners: much
+                // larger than the node, and nearer the camera than what sits in front of it, so it took taps
+                // meant for that. Test the geometry's own box, with the ray taken into the node's space.
+                VROMatrix4f inverse = _worldTransform.invert();
+                VROVector3f localOrigin = inverse.multiply(origin);
+                VROVector3f localRay = inverse.multiply(origin + ray) - localOrigin;
+                VROVector3f localPt;
+                hit = _geometryBoundingBox.intersectsRay(localRay, localOrigin, &localPt);
+                if (hit) {
+                    intPt = _worldTransform.multiply(localPt);
+                }
+            }
+            if (hit) {
                 results.push_back( {std::static_pointer_cast<VRONode>(shared_from_this()),
                                     intPt,
                                     origin.distance(intPt), false,
