@@ -194,6 +194,16 @@ VRO_METHOD(void, nativeSetHandOcclusionEnabled)(VRO_ARGS
     }
 }
 
+VRO_METHOD(void, nativeSetHandOutlineEnabled)(VRO_ARGS
+                                              jlong rendererRef,
+                                              jboolean enabled) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (xrRenderer) {
+        xrRenderer->setHandOutlineEnabled((bool)enabled);
+    }
+}
+
 VRO_METHOD(void, nativeSetHandOcclusionMode)(VRO_ARGS
                                              jlong rendererRef,
                                              jboolean useMesh) {

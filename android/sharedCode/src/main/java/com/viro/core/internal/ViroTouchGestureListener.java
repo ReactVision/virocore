@@ -48,6 +48,7 @@ public class ViroTouchGestureListener extends GestureDetector.SimpleOnGestureLis
     private static final int EVENT_BEGIN = MotionEvent.ACTION_DOWN;
     private static final int EVENT_END = MotionEvent.ACTION_UP;
     private static final int EVENT_MOVE = MotionEvent.ACTION_MOVE;
+    private static final int EVENT_CANCEL = MotionEvent.ACTION_CANCEL;
 
     private Renderer mNativeRenderer;
     // whether or not the renderer has been destroyed.
@@ -65,6 +66,8 @@ public class ViroTouchGestureListener extends GestureDetector.SimpleOnGestureLis
     private float mLatestScale = 1.0f;
     private float mLastTouchX = 0;
     private float mLastTouchY = 0;
+    private float mDownX = 0;
+    private float mDownY = 0;
 
     public ViroTouchGestureListener(Context context, Renderer rendererJni) {
         mNativeRenderer = rendererJni;
@@ -105,9 +108,13 @@ public class ViroTouchGestureListener extends GestureDetector.SimpleOnGestureLis
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 mFingerDownTime = System.currentTimeMillis();
+                mDownX = event.getX();
+                mDownY = event.getY();
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (mIsScaling || mIsRotating) {
+                // A second finger means a pinch or rotation is starting: starting a one-finger
+                // touch here would stop the scale and rotate detectors being fed below.
+                if (mIsScaling || mIsRotating || (!mIsTouching && event.getPointerCount() > 1)) {
                     mFingerDownTime = INVALID_FINGER_DOWN_TIME;
                     break;
                 } else if (mIsTouching) {
@@ -122,15 +129,28 @@ public class ViroTouchGestureListener extends GestureDetector.SimpleOnGestureLis
                 } else if (mFingerDownTime != INVALID_FINGER_DOWN_TIME
                         && (System.currentTimeMillis() - mFingerDownTime) > MIN_FINGER_TOUCH_DURATION) {
                     mIsTouching = true;
-                    mNativeRenderer.onTouchEvent(EVENT_BEGIN, event.getX(), event.getY());
+                    // Begin where the finger went down: a quick flick has already left the node
+                    // it started on by the time it gets here, and would miss it.
+                    mNativeRenderer.onTouchEvent(EVENT_BEGIN, mDownX, mDownY);
+                    mNativeRenderer.onTouchEvent(EVENT_MOVE, event.getX(), event.getY());
                 }
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                // A second finger turns a one-finger touch into a pinch or rotation: cancel the touch
+                // (no click, and any drag ends) so the scale and rotate detectors below are fed.
+                if (mIsTouching) {
+                    mIsTouching = false;
+                    mNativeRenderer.onTouchEvent(EVENT_CANCEL, event.getX(), event.getY());
+                }
+                mFingerDownTime = INVALID_FINGER_DOWN_TIME;
                 break;
             case MotionEvent.ACTION_UP:
                 if (mIsTouching) {
                     mIsTouching = false;
                     mNativeRenderer.onTouchEvent(EVENT_END, event.getX(), event.getY());
-                } else if ((System.currentTimeMillis() - mFingerDownTime) < MIN_FINGER_TOUCH_DURATION) {
-                    // this is a "tap"
+                } else if (mFingerDownTime != INVALID_FINGER_DOWN_TIME) {
+                    // A tap, however long the finger rested: a still finger sends no move, so a press
+                    // held past MIN_FINGER_TOUCH_DURATION never began a touch and used to be dropped.
                     handleTap(event.getX(), event.getY());
                 }
                 break;

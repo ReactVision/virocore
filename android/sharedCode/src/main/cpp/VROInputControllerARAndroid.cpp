@@ -40,6 +40,8 @@ void VROInputControllerARAndroid::onTouchEvent(int action, float x, float y) {
         onScreenTouchMove(VROVector3f(x, y));
     } else if (action == AMOTION_EVENT_ACTION_UP) {
         onScreenTouchUp(VROVector3f(x, y));
+    } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
+        onScreenTouchCancel(VROVector3f(x, y));
     } else {
         pwarn("[Viro] onTouchEvent unknown action: %d", action);
     }

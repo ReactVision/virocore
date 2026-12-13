@@ -15,6 +15,7 @@
 #include <emscripten/em_js.h>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 #include "VROLog.h"
 #include "VRORenderer.h"
@@ -648,6 +649,13 @@ static std::unordered_map<int,
     sShaderOverrideBaselines;
 // The material each node was last given as a shader override.
 static std::unordered_map<int, int> sShaderOverrideSources;
+// Per node, the materials viroSetShaderOverrides merged in order, and per
+// geometry the merged list it set, so a later call can tell a mesh still drawing
+// the merge from one whose materials were replaced since.
+static std::unordered_map<int, std::vector<int>> sShaderOverrideLayers;
+static std::unordered_map<int,
+    std::unordered_map<VROGeometry *, std::vector<std::shared_ptr<VROMaterial>>>>
+    sShaderOverrideApplied;
 
 // Per override material handle, the per-mesh copies applyShaderOverrideToNode
 // made from it. A copy takes the override's uniform values once, when it is
@@ -974,6 +982,8 @@ static void viroDestroyNode(int node) {
     sNodeAnimations.erase(node);
     sShaderOverrideBaselines.erase(node);
     sShaderOverrideSources.erase(node);
+    sShaderOverrideLayers.erase(node);
+    sShaderOverrideApplied.erase(node);
     sBillboards.erase(node);
     viroClearPhysicsBody(node);
 }
@@ -1561,11 +1571,43 @@ static void viroRemoveAllMaterialShaderModifiers(int material) {
 // re-pushes every entry to the GL uniform of the same name every frame, so
 // there's no per-frame work to do here and no thread hop needed (this file is
 // synchronous, unlike the JNI/ObjC bridges these mirror).
+static bool materialSetsUniform(const VROMaterial &m, const std::string &name) {
+    return m.getShaderUniformFloats().count(name) || m.getShaderUniformVec2s().count(name) ||
+           m.getShaderUniformVec3s().count(name) || m.getShaderUniformVec4s().count(name) ||
+           m.getShaderUniformMat4s().count(name) || m.getShaderUniformTextures().count(name);
+}
+
+// Forwards a uniform set on `m` to the copies viroSetShaderOverrides merged from
+// it as a baseline, except where one of the node's overrides sets the same
+// uniform, since the override is merged on top.
+template <typename T>
+static void setUniformOnBaselineCopies(const std::shared_ptr<VROMaterial> &m, const std::string &name, const T &value) {
+    for (const auto &node : sShaderOverrideBaselines) {
+        auto layers = sShaderOverrideLayers.find(node.first);
+        auto applied = sShaderOverrideApplied.find(node.first);
+        if (layers == sShaderOverrideLayers.end() || applied == sShaderOverrideApplied.end()) continue;
+        bool overridden = false;
+        for (int handle : layers->second) {
+            auto layer = getMaterial(handle);
+            if (layer && layer != m && materialSetsUniform(*layer, name)) overridden = true;
+        }
+        if (overridden) continue;
+        for (const auto &geometry : node.second) {
+            auto merged = applied->second.find(geometry.first);
+            if (merged == applied->second.end()) continue;
+            for (size_t i = 0; i < geometry.second.size() && i < merged->second.size(); i++) {
+                if (geometry.second[i] == m) merged->second[i]->setShaderUniform(name, value);
+            }
+        }
+    }
+}
+
 template <typename T>
 static void setShaderUniformWithCopies(int material, const std::string &name, const T &value) {
     auto m = getMaterial(material);
     if (!m) return;
     m->setShaderUniform(name, value);
+    setUniformOnBaselineCopies(m, name, value);
 
     auto it = sShaderOverrideCopies.find(material);
     if (it == sShaderOverrideCopies.end()) return;
@@ -1573,8 +1615,30 @@ static void setShaderUniformWithCopies(int material, const std::string &name, co
     copies.erase(std::remove_if(copies.begin(), copies.end(),
                                 [](const std::weak_ptr<VROMaterial> &c) { return c.expired(); }),
                  copies.end());
+    // On a node where a layer merged after this one sets the same uniform, the
+    // copies keep that layer's value (as in setUniformOnBaselineCopies).
+    std::set<const VROMaterial *> overridden;
+    for (const auto &node : sShaderOverrideLayers) {
+        auto applied = sShaderOverrideApplied.find(node.first);
+        if (applied == sShaderOverrideApplied.end()) continue;
+        bool seen = false, later = false;
+        for (int handle : node.second) {
+            if (handle == material) {
+                seen = true;
+                later = false;
+                continue;
+            }
+            auto layer = getMaterial(handle);
+            if (seen && layer && layer != m && materialSetsUniform(*layer, name)) later = true;
+        }
+        if (!later) continue;
+        for (const auto &geometry : applied->second) {
+            for (const auto &copy : geometry.second) overridden.insert(copy.get());
+        }
+    }
     for (const auto &weak : copies) {
-        if (auto copy = weak.lock()) copy->setShaderUniform(name, value);
+        auto copy = weak.lock();
+        if (copy && !overridden.count(copy.get())) copy->setShaderUniform(name, value);
     }
 }
 
@@ -1907,8 +1971,11 @@ static void mergeShaderOverride(const std::shared_ptr<VROMaterial> &source,
         dest->setChromaKeyFilteringColor(source->getChromaKeyFilteringColor());
         dest->setChromaKeyFilteringEnabled(source->isChromaKeyFilteringEnabled());
     }
+    // Twice over, a modifier declares its uniforms twice and the program fails to
+    // compile: a model whose materials and override are the same material, or a
+    // baseline that already carries this source's merge.
     for (const auto &modifier : source->getShaderModifiers()) {
-        dest->addShaderModifier(modifier);
+        if (!dest->hasShaderModifier(modifier)) dest->addShaderModifier(modifier);
     }
     for (const auto &u : source->getShaderUniformFloats())   dest->setShaderUniform(u.first, u.second);
     for (const auto &u : source->getShaderUniformVec2s())    dest->setShaderUniform(u.first, u.second);
@@ -1959,6 +2026,89 @@ static void viroApplyShaderOverride(int nodeHandle, int materialHandle) {
     sShaderOverrideSources[nodeHandle] = materialHandle;
     applyShaderOverrideToNode(node, material, sShaderOverrideBaselines[nodeHandle],
                               sShaderOverrideCopies[materialHandle]);
+}
+
+// Puts back the materials the last viroSetShaderOverrides merged onto, on each
+// mesh still drawing that merge, and forgets them. A mesh whose materials were
+// replaced since (a materials prop, a rebuilt geometry) keeps its new ones.
+static void restoreShaderOverrideBaselines(int nodeHandle) {
+    auto baselines = sShaderOverrideBaselines.find(nodeHandle);
+    auto applied = sShaderOverrideApplied.find(nodeHandle);
+    auto node = getNode(nodeHandle);
+    if (node && baselines != sShaderOverrideBaselines.end() && applied != sShaderOverrideApplied.end()) {
+        std::function<void(const std::shared_ptr<VRONode> &)> restore = [&](const std::shared_ptr<VRONode> &n) {
+            std::shared_ptr<VROGeometry> geometry = n->getGeometry();
+            if (geometry) {
+                auto merged = applied->second.find(geometry.get());
+                auto baseline = baselines->second.find(geometry.get());
+                if (merged != applied->second.end() && baseline != baselines->second.end() &&
+                    geometry->getMaterials() == merged->second) {
+                    geometry->setMaterials(baseline->second);
+                }
+            }
+            for (const auto &child : n->getChildNodes()) restore(child);
+        };
+        restore(node);
+    }
+    sShaderOverrideBaselines.erase(nodeHandle);
+    sShaderOverrideApplied.erase(nodeHandle);
+}
+
+// Replaces the node's shader overrides with `handles`, merged in order onto the
+// materials its meshes draw now (so the first can be a model's materials prop
+// and the second its override), or only restores when `handles` is empty.
+// Unlike viroApplyShaderOverride, the baseline is read afresh on every call, so
+// materials set since the last call become what the overrides merge onto.
+static void setShaderOverrides(int nodeHandle, const std::vector<int> &handles) {
+    restoreShaderOverrideBaselines(nodeHandle);
+    sShaderOverrideSources.erase(nodeHandle);
+    sShaderOverrideLayers.erase(nodeHandle);
+
+    auto node = getNode(nodeHandle);
+    std::vector<std::pair<int, std::shared_ptr<VROMaterial>>> sources;
+    for (int handle : handles) {
+        if (auto material = getMaterial(handle)) sources.emplace_back(handle, material);
+    }
+    if (!node || sources.empty()) return;
+    sShaderOverrideLayers[nodeHandle] = handles;
+
+    for (const auto &source : sources) {
+        auto &copies = sShaderOverrideCopies[source.first];
+        copies.erase(std::remove_if(copies.begin(), copies.end(),
+                                    [](const std::weak_ptr<VROMaterial> &c) { return c.expired(); }),
+                     copies.end());
+    }
+    auto &baselines = sShaderOverrideBaselines[nodeHandle];
+    auto &applied = sShaderOverrideApplied[nodeHandle];
+    std::function<void(const std::shared_ptr<VRONode> &)> merge = [&](const std::shared_ptr<VRONode> &n) {
+        std::shared_ptr<VROGeometry> geometry = n->getGeometry();
+        // Empty means the loader has not populated it yet (see applyShaderOverrideToNode).
+        if (geometry && !geometry->getMaterials().empty()) {
+            // A geometry two nodes share is merged once, from its own materials.
+            auto baseline = baselines.find(geometry.get());
+            if (baseline == baselines.end()) {
+                baseline = baselines.emplace(geometry.get(), geometry->getMaterials()).first;
+            }
+            std::vector<std::shared_ptr<VROMaterial>> merged;
+            merged.reserve(baseline->second.size());
+            for (const auto &original : baseline->second) {
+                auto copy = std::make_shared<VROMaterial>(original);
+                for (const auto &source : sources) {
+                    mergeShaderOverride(source.second, copy);
+                    sShaderOverrideCopies[source.first].push_back(copy);
+                }
+                merged.push_back(copy);
+            }
+            geometry->setMaterials(merged);
+            applied[geometry.get()] = merged;
+        }
+        for (const auto &child : n->getChildNodes()) merge(child);
+    };
+    merge(node);
+}
+
+static void viroSetShaderOverrides(int nodeHandle, emscripten::val materialHandles) {
+    setShaderOverrides(nodeHandle, emscripten::convertJSArrayToNumberVector<int>(materialHandles));
 }
 
 // --- Textures ---
@@ -2334,6 +2484,24 @@ static void viroSetMaterialTexture(int material, int channel, int texture) {
     for (const auto &entry : sShaderOverrideSources) {
         if (entry.second == material) viroApplyShaderOverride(entry.first, material);
     }
+    // The same for a node whose meshes were merged from this material (a shape's
+    // `materials`): the merge copied it before the texture arrived. Collected
+    // first, as setShaderOverrides erases and re-inserts the node's entries.
+    std::vector<std::pair<int, std::vector<int>>> layered;
+    for (const auto &entry : sShaderOverrideLayers) {
+        bool uses = std::find(entry.second.begin(), entry.second.end(), material) != entry.second.end();
+        auto baselines = sShaderOverrideBaselines.find(entry.first);
+        if (!uses && baselines != sShaderOverrideBaselines.end()) {
+            for (const auto &geometry : baselines->second) {
+                if (std::find(geometry.second.begin(), geometry.second.end(), m) != geometry.second.end()) {
+                    uses = true;
+                    break;
+                }
+            }
+        }
+        if (uses) layered.push_back(entry);
+    }
+    for (const auto &entry : layered) setShaderOverrides(entry.first, entry.second);
 }
 static void viroDestroyTexture(int texture) {
     sTextures.erase(texture);
@@ -2401,13 +2569,19 @@ static void viroSetLightingEnvironment(int textureHandle) {
 static void viroSetBackgroundSphere(int texture) {
     if (sScene) {
         auto t = getTexture(texture);
-        if (t) sScene->getRootNode()->setBackgroundSphere(t);
+        if (t) {
+            sScene->getRootNode()->setBackgroundSphere(t);
+            sScene->getRootNode()->useRootBackgroundDepth();
+        }
     }
 }
 static void viroSetBackgroundCube(int texture) {
     if (sScene) {
         auto t = getTexture(texture);
-        if (t) sScene->getRootNode()->setBackgroundCube(t);
+        if (t) {
+            sScene->getRootNode()->setBackgroundCube(t);
+            sScene->getRootNode()->useRootBackgroundDepth();
+        }
     }
 }
 static void viroSetBackgroundRotation(float x, float y, float z) {
@@ -2432,12 +2606,18 @@ static std::shared_ptr<VROPortal> backgroundPortal(int nodeHandle) {
 static void viroSetNodeBackgroundSphere(int node, int texture) {
     auto portal = backgroundPortal(node);
     auto t = getTexture(texture);
-    if (portal && t) portal->setBackgroundSphere(t);
+    if (portal && t) {
+        portal->setBackgroundSphere(t);
+        if (sScene && portal == sScene->getRootNode()) portal->useRootBackgroundDepth();
+    }
 }
 static void viroSetNodeBackgroundCube(int node, int texture) {
     auto portal = backgroundPortal(node);
     auto t = getTexture(texture);
-    if (portal && t) portal->setBackgroundCube(t);
+    if (portal && t) {
+        portal->setBackgroundCube(t);
+        if (sScene && portal == sScene->getRootNode()) portal->useRootBackgroundDepth();
+    }
 }
 static void viroSetNodeBackgroundRotation(int node, float x, float y, float z) {
     if (auto portal = backgroundPortal(node)) portal->setBackgroundRotation(VROQuaternion(x, y, z));
@@ -3260,6 +3440,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroSetMaterialShaderUniformVec4", &viroSetMaterialShaderUniformVec4);
     emscripten::function("viroSetMaterialShaderUniformMat4", &viroSetMaterialShaderUniformMat4);
     emscripten::function("viroApplyShaderOverride", &viroApplyShaderOverride);
+    emscripten::function("viroSetShaderOverrides", &viroSetShaderOverrides);
 
     emscripten::function("viroCreateTextureRGBA", &viroCreateTextureRGBA);
     emscripten::function("viroSetTextureStereoMode", &viroSetTextureStereoMode);
