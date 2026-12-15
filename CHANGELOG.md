@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## Unreleased
+
+### Fixed
+
+- **Android: the game loop no longer races the render thread (`VROGameLoop_JNI`).** `nativeCreate` and `nativeDestroy` added and removed the game loop's frame listener on the UI thread while the render thread walked the frame synchronizer's listener list without a lock, so mounting or unmounting a `ViroGameLoop` mid-frame could crash; `nativeSetFixedHz` likewise reset the fixed-step accumulator under the render thread's feet. All three now run on the render thread, as `nativeAddFrameListener` does.
+- **Android: a touch taken by a parent view ends (`ViroTouchGestureListener`).** `ACTION_CANCEL`, sent when a scroll view or a system gesture takes the touch, was ignored, so a node being dragged kept its drag and the next touch started mid-drag. It now cancels the touch: the drag ends and no click fires.
+- **iOS: a cancelled gesture ends instead of moving (`VROViewAR`, `VROViewScene`).** A cancelled pan (an incoming call, a system gesture) was sent as one more touch move, so the drag never ended; it now cancels the touch through `onScreenTouchCancel`, with no click. A cancelled pinch or rotation now ends like a lifted finger instead of being dropped mid-gesture.
+- **Web: a shader that fails to compile no longer takes the scene down (`VROShaderProgram`).** A vertex or fragment shader that failed to compile (usually a bad shader modifier) aborted, which on the web build ended the whole page. On the web build the program is now deleted, the error logged, and the elements using it are skipped; the failure is remembered, so the shader is not compiled again every frame (a link failure is still retried, for the drivers that need it). Native builds still abort.
+- **Web: shader overrides reach only as far as native (`viroSetShaderOverrides`, `viroApplyShaderOverride`).** Both merged the override into every mesh under the node, so an override on a shape also restyled the shapes nested in it. Both take a third argument, `recursive`: true for a loaded model (the whole subtree, as before), false for a shape (its own geometry only). The merges redone when a texture arrives keep the node's setting. **Binding change:** `viroSetShaderOverrides(node, materials, recursive)` and `viroApplyShaderOverride(node, material, recursive)`; callers must pass the new argument.
+
 ## v3.5.0 — 12 December 2026
 
 ### Added
