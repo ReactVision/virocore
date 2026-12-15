@@ -2697,6 +2697,9 @@ std::string VROARSessionARCore::rvGetScanDiagnosticsJson() {
                << ",\"minPoints\":"           << d.minPoints
                << ",\"minViewpointPairs\":"   << d.minViewpointPairs
                << ",\"minSpreadMeters\":"     << d.minSpreadMeters
+               << ",\"storedFeatures\":"      << d.storedFeatures
+               << ",\"minStoredFeatures\":"   << d.minStoredFeatures
+               << ",\"recommendedStoredFeatures\":" << d.recommendedStoredFeatures
                << "}";
             return os.str();
         }

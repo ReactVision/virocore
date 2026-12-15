@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+### Added
+
+- **`rvGetScanDiagnosticsJson` covers anchor-placed hosts and adds `storedFeatures`, `minStoredFeatures` and `recommendedStoredFeatures`,** from ReactVisionCCA's `ScanDiagnostics`. Needs the matching ReactVisionCCA build, since the struct changed.
+
 ## v3.5.0 — 12 December 2026
 
 ### Added
