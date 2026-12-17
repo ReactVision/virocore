@@ -1153,7 +1153,7 @@ public class ViroViewARCore extends ViroView {
      */
     public enum CameraImageResolution {
         /**
-         * 640x480 until something that needs more starts (ReactVision cloud anchors, a
+         * 640x480 until something that needs more starts (ReactVision cloud anchors, VPS, a
          * {@link CameraImageListener} or a recording), which pauses ARCore for a moment to raise it.
          */
         AUTO(0),

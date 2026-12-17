@@ -1190,7 +1190,10 @@ static const int32_t kMinCameraConfigArea = 640 * 480;
     }
 
     void SessionNative::resume() {
-        ArSession_resume(_session);
+        ArStatus status = ArSession_resume(_session);
+        if (status != AR_SUCCESS) {
+            __android_log_print(ANDROID_LOG_WARN, "ViroARCore", "ArSession_resume failed: %d", (int)status);
+        }
     }
 
     void SessionNative::update(Frame *frame) {

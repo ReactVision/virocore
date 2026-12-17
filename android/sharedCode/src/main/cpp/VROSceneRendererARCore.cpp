@@ -187,8 +187,9 @@ void VROSceneRendererARCore::updateARBackground(std::unique_ptr<VROARFrame> &fra
     }
 
     bool isFrontCamera = std::dynamic_pointer_cast<VROARSessionARCore>(_session)->isFrontCameraEnabled();
+    int cameraConfigGeneration = std::dynamic_pointer_cast<VROARSessionARCore>(_session)->getCameraConfigGeneration();
     bool cameraSwitchPending = (isFrontCamera != _lastFrontCameraEnabled);
-    if (cameraSwitchPending) {
+    if (cameraSwitchPending || cameraConfigGeneration != _lastCameraConfigGeneration) {
         forceReset = true;
     }
 
@@ -245,6 +246,10 @@ void VROSceneRendererARCore::updateARBackground(std::unique_ptr<VROARFrame> &fra
             BL.x, BL.y, TL.x, TL.y, BR.x, BR.y, TR.x, TR.y);
         _cameraBackground->setTextureCoordinates(BL, BR, TL, TR);
         _lastFrontCameraEnabled = isFrontCamera;
+        if (!anyNaN || isFrontCamera) {
+            // Otherwise ARCore has not settled on the new config yet: read them again next frame.
+            _lastCameraConfigGeneration = cameraConfigGeneration;
+        }
 
         if (!_sceneController->getScene()->getRootNode()->getBackground()) {
             _sceneController->getScene()->getRootNode()->setBackground(_cameraBackground);

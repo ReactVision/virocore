@@ -401,13 +401,16 @@ bool VROARSessionARCore::needsCameraImageResolutionChange() const {
   return !_frontCameraEnabled && wantsHighResolutionImage() != _highResolutionImageSelected;
 }
 
-void VROARSessionARCore::applyCameraImageResolution() {
+bool VROARSessionARCore::canChangeCameraImageResolution() const {
   // Before the camera texture exists the session has not run: run() selects the config, since
   // updateARCoreConfig() would resume ARCore with no texture to draw into.
-  if (_session == nullptr || _cameraTextureId == 0 || !needsCameraImageResolutionChange()) {
-    return;
+  return _session != nullptr && _cameraTextureId != 0 && needsCameraImageResolutionChange();
+}
+
+void VROARSessionARCore::applyCameraImageResolution() {
+  if (canChangeCameraImageResolution()) {
+    updateARCoreConfig();
   }
-  updateARCoreConfig();
 }
 
 void VROARSessionARCore::setCameraImageResolution(VROCameraImageResolution resolution) {
@@ -530,6 +533,16 @@ bool VROARSessionARCore::updateARCoreConfig() {
     config->setAugmentedFaceMode(true);
   }
 
+  // ARCore does not resume after a camera config change while a camera image is open, and the last
+  // frame keeps the one a camera image listener read until the next frame replaces it.
+  if (_currentFrame) {
+    std::shared_ptr<VROARCameraARCore> camera =
+        std::dynamic_pointer_cast<VROARCameraARCore>(_currentFrame->getCamera());
+    if (camera) {
+      camera->releaseImage();
+    }
+  }
+
   // ARCore requires the session to be paused before calling configure() or setCameraConfig().
   _session->pause();
 
@@ -539,12 +552,14 @@ bool VROARSessionARCore::updateARCoreConfig() {
   // front→back and back→front require an explicit hardware switch.
   if (_frontCameraEnabled) {
       _session->selectCameraConfig(true, true);
+      ++_cameraConfigGeneration;
   } else if (_cloudAnchorsDisabledForFaceMode || needsCameraImageResolutionChange()) {
       // Switching back to back camera after face mode — must explicitly
       // reselect back camera hardware config (front was selected for face mode) —
       // or changing the resolution of the CPU image.
       _highResolutionImageSelected = wantsHighResolutionImage();
       _session->selectCameraConfig(false, _highResolutionImageSelected);
+      ++_cameraConfigGeneration;
   }
 
   arcore::ConfigStatus status = _session->configure(config);
@@ -562,6 +577,7 @@ bool VROARSessionARCore::updateARCoreConfig() {
     // Reselect back camera hardware config while still paused.
     _highResolutionImageSelected = wantsHighResolutionImage();
     _session->selectCameraConfig(false, _highResolutionImageSelected);
+    ++_cameraConfigGeneration;
 
     // Reconfigure with back-camera settings. After Augmented Faces, ARCore
     // cannot restore ENVIRONMENTAL_HDR or cloud anchors without recreating the
@@ -3246,8 +3262,8 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
     // A recording is reconstructed from its images, so it gets the high resolution. It needs the
     // same reconfigure, so both are done in one.
     _recordingNeedsHighResolution = true;
-    bool raiseResolution = _session != nullptr && needsCameraImageResolutionChange();
-    if ((_recordingTorch && !_torchEnabled) || raiseResolution) {
+    _highResolutionImageNeeded = true;  // an Auto session stays there, see the header
+    if ((_recordingTorch && !_torchEnabled) || canChangeCameraImageResolution()) {
         _torchEnabled = _torchEnabled || _recordingTorch;
         updateARCoreConfig();
     }
@@ -3269,9 +3285,11 @@ void VROARSessionARCore::stopRecording(std::function<void(const VROARRecordingRe
     _recordingStatus = VROARRecordingStatus::None;
     _recordingDepth = false;
     setRecordingJavaCallback(nullptr);
-    if (_recordingTorch) {
+    // Only Low goes back down: Auto stays high, see startRecording().
+    _recordingNeedsHighResolution = false;
+    if (_recordingTorch || canChangeCameraImageResolution()) {
+        _torchEnabled = _torchEnabled && !_recordingTorch;
         _recordingTorch = false;
-        _torchEnabled = false;
         updateARCoreConfig();
     }
     if (onStopped) {

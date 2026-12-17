@@ -187,6 +187,7 @@ private:
     VROViewport _lastViewport;
     VROOcclusionMode _lastOcclusionMode = VROOcclusionMode::Disabled;
     bool _lastFrontCameraEnabled = false;
+    int _lastCameraConfigGeneration = 0;
     // Last valid back camera texcoords, used as fallback for front camera (Augmented Faces
     // returns NaN from ArFrame_transformCoordinates2d, so we derive front texcoords from back).
     VROVector3f _lastBackBL, _lastBackBR, _lastBackTL, _lastBackTR;

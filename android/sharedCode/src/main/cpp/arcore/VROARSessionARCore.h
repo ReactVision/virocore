@@ -56,7 +56,7 @@ namespace ReactVisionCCA { class RVCCAGeospatialProvider; }
 /*
  The size of the camera image ARCore hands to the CPU. It does not change the camera background,
  which draws the GPU texture. Auto is 640x480 until something that needs more starts: the
- ReactVision cloud anchor provider, a camera image listener or a recording.
+ ReactVision cloud anchor provider, a VPS query, a camera image listener or a recording.
  */
 enum class VROCameraImageResolution {
     Auto = 0,
@@ -148,6 +148,12 @@ public:
      resolution, where it stays: dropping back would pause ARCore again.
      */
     void requireHighResolutionImage();
+
+    /*
+     Goes up each time another camera config is selected. Its texture can have another aspect
+     ratio, so the camera background has to read its texture coordinates again.
+     */
+    int getCameraConfigGeneration() const { return _cameraConfigGeneration; }
 
     bool isDepthModeEnabled() const { return _depthMode != arcore::DepthMode::Disabled; }
     bool isSemanticModeEnabled() const { return _semanticMode != arcore::SemanticMode::Disabled; }
@@ -514,10 +520,12 @@ private:
     bool _highResolutionImageNeeded = false;   // see requireHighResolutionImage()
     bool _recordingNeedsHighResolution = false;
     bool _highResolutionImageSelected = true;  // the camera config now in ARCore
+    int _cameraConfigGeneration = 0;
 
     bool wantsHighResolutionImage() const;
     // False with the front camera, whose config has one size; going back selects the right one.
     bool needsCameraImageResolutionChange() const;
+    bool canChangeCameraImageResolution() const;
     void applyCameraImageResolution();
     bool updateARCoreConfig();
     arcore::DepthMode computeNeededDepthMode() const;
