@@ -4,6 +4,7 @@
 #include "VROGameLoopListener.h"
 #include "PersistentRef.h"
 #include "VRODefines.h"
+#include "VROPlatformUtil.h"
 #include VRO_C_INCLUDE
 #include "ViroContextAndroid_JNI.h"
 
@@ -78,7 +79,14 @@ VRO_METHOD(jlong, nativeCreate)(VRO_ARGS jlong contextRef) {
         ctx->emit("notifyFixedUpdate", "(F)V", (jfloat)dt);
     });
 
-    frameSynchronizer->addFrameListener(listener);
+    // The render thread iterates the synchronizer's listener list without a lock, so the list is only
+    // changed on the render thread.
+    std::weak_ptr<VROFrameSynchronizer> synchronizer_w = frameSynchronizer;
+    VROPlatformDispatchAsyncRenderer([synchronizer_w, listener] {
+        if (auto sync = synchronizer_w.lock()) {
+            sync->addFrameListener(listener);
+        }
+    });
     return reinterpret_cast<jlong>(new GameLoopHandle{listener, frameSynchronizer});
 }
 
@@ -86,16 +94,26 @@ VRO_METHOD(void, nativeDestroy)(VRO_ARGS jlong listenerRef, jlong contextRef) {
     VRO_METHOD_PREAMBLE;
     GameLoopHandle *handle = fromListenerRef(listenerRef);
     if (!handle) return;
-    if (auto sync = handle->synchronizer.lock()) {
-        sync->removeFrameListener(handle->listener);
-    }
+    std::shared_ptr<VROGameLoopListener> listener = handle->listener;
+    std::weak_ptr<VROFrameSynchronizer> synchronizer_w = handle->synchronizer;
     delete handle;
+    VROPlatformDispatchAsyncRenderer([synchronizer_w, listener] {
+        if (auto sync = synchronizer_w.lock()) {
+            sync->removeFrameListener(listener);
+        }
+    });
 }
 
 VRO_METHOD(void, nativeSetFixedHz)(VRO_ARGS jlong listenerRef, jfloat hz) {
     VRO_METHOD_PREAMBLE;
     GameLoopHandle *handle = fromListenerRef(listenerRef);
-    if (handle) handle->listener->setFixedHz((float)hz);
+    if (!handle) return;
+    // The accumulator is read and written on the render thread in onFrameWillRender.
+    std::shared_ptr<VROGameLoopListener> listener = handle->listener;
+    float fixedHz = (float)hz;
+    VROPlatformDispatchAsyncRenderer([listener, fixedHz] {
+        listener->setFixedHz(fixedHz);
+    });
 }
 
 } // extern "C"

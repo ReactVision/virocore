@@ -75,6 +75,7 @@ VROShaderProgram::VROShaderProgram(std::string vertexShader, std::string fragmen
     _shaderName(fragmentShader),
     _program(0),
     _failedToLink(false),
+    _failedToCompile(false),
     _samplers(samplers),
     _driver(driver) {
     
@@ -167,6 +168,11 @@ VROShaderProgram::~VROShaderProgram() {
 #pragma mark Compiling and Linking
 
 bool VROShaderProgram::hydrate() {
+    // A compile failure is in the source, not the driver: compiling it again every frame would fail
+    // the same way, so it is not retried (link failures are, see below).
+    if (_failedToCompile) {
+        return false;
+    }
     passert (_program == 0);
 
 #if kDebugShaders
@@ -303,7 +309,16 @@ bool VROShaderProgram::compileAndLink() {
         pwarn("Failed to compile vertex shader \"%s\" with code:\n",
                _shaderName.c_str());
         VROStringUtil::printCode(_vertexSource);
+#if VRO_PLATFORM_WASM
+        // On the web a bad shader modifier must not take the page down: the program is dropped and
+        // the elements using it are skipped.
+        perr("Failed to compile vertex shader %s; elements using it will not be drawn", _shaderName.c_str());
+        GL( glDeleteProgram(_program) );
+        _program = 0;
+        _failedToCompile = true;
+#else
         pabort("Failed to compile vertex shader %s", _shaderName.c_str());
+#endif
         return false;
     }
 
@@ -311,7 +326,15 @@ bool VROShaderProgram::compileAndLink() {
         pwarn("Failed to compile fragment shader \"%s\" with code:\n",
                _shaderName.c_str());
         VROStringUtil::printCode(_fragmentSource);
+#if VRO_PLATFORM_WASM
+        perr("Failed to compile fragment shader %s; elements using it will not be drawn", _shaderName.c_str());
+        GL( glDeleteShader(vertShader) );
+        GL( glDeleteProgram(_program) );
+        _program = 0;
+        _failedToCompile = true;
+#else
         pabort("Failed to compile fragment shader %s", _shaderName.c_str());
+#endif
         return false;
     }
 
