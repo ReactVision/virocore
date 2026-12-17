@@ -656,6 +656,10 @@ static std::unordered_map<int, std::vector<int>> sShaderOverrideLayers;
 static std::unordered_map<int,
     std::unordered_map<VROGeometry *, std::vector<std::shared_ptr<VROMaterial>>>>
     sShaderOverrideApplied;
+// Per node, whether its overrides reach the whole subtree (a loaded model) or
+// only the node's own geometry (a shape), as native does. Kept so the merges
+// redone when a texture arrives keep the same reach.
+static std::unordered_map<int, bool> sShaderOverrideRecursive;
 
 // Per override material handle, the per-mesh copies applyShaderOverrideToNode
 // made from it. A copy takes the override's uniform values once, when it is
@@ -984,6 +988,7 @@ static void viroDestroyNode(int node) {
     sShaderOverrideSources.erase(node);
     sShaderOverrideLayers.erase(node);
     sShaderOverrideApplied.erase(node);
+    sShaderOverrideRecursive.erase(node);
     sBillboards.erase(node);
     viroClearPhysicsBody(node);
 }
@@ -1990,7 +1995,8 @@ static void applyShaderOverrideToNode(
     const std::shared_ptr<VRONode> &node,
     const std::shared_ptr<VROMaterial> &source,
     std::unordered_map<VROGeometry *, std::vector<std::shared_ptr<VROMaterial>>> &baselines,
-    std::vector<std::weak_ptr<VROMaterial>> &copies) {
+    std::vector<std::weak_ptr<VROMaterial>> &copies,
+    bool recursive) {
 
     std::shared_ptr<VROGeometry> geometry = node->getGeometry();
     // An empty material list means the loader has not populated this geometry
@@ -2012,20 +2018,24 @@ static void applyShaderOverrideToNode(
         geometry->setMaterials(merged);
     }
 
+    if (!recursive) return;
     for (const auto &child : node->getChildNodes()) {
-        applyShaderOverrideToNode(child, source, baselines, copies);
+        applyShaderOverrideToNode(child, source, baselines, copies, recursive);
     }
 }
 
-static void viroApplyShaderOverride(int nodeHandle, int materialHandle) {
+// recursive: true for a loaded model (every mesh under the node), false for a
+// shape (its own geometry only, not its children).
+static void viroApplyShaderOverride(int nodeHandle, int materialHandle, bool recursive) {
     auto node = getNode(nodeHandle);
     auto material = getMaterial(materialHandle);
     if (!node || !material) {
         return;
     }
     sShaderOverrideSources[nodeHandle] = materialHandle;
+    sShaderOverrideRecursive[nodeHandle] = recursive;
     applyShaderOverrideToNode(node, material, sShaderOverrideBaselines[nodeHandle],
-                              sShaderOverrideCopies[materialHandle]);
+                              sShaderOverrideCopies[materialHandle], recursive);
 }
 
 // Puts back the materials the last viroSetShaderOverrides merged onto, on each
@@ -2059,7 +2069,7 @@ static void restoreShaderOverrideBaselines(int nodeHandle) {
 // and the second its override), or only restores when `handles` is empty.
 // Unlike viroApplyShaderOverride, the baseline is read afresh on every call, so
 // materials set since the last call become what the overrides merge onto.
-static void setShaderOverrides(int nodeHandle, const std::vector<int> &handles) {
+static void setShaderOverrides(int nodeHandle, const std::vector<int> &handles, bool recursive) {
     restoreShaderOverrideBaselines(nodeHandle);
     sShaderOverrideSources.erase(nodeHandle);
     sShaderOverrideLayers.erase(nodeHandle);
@@ -2071,6 +2081,7 @@ static void setShaderOverrides(int nodeHandle, const std::vector<int> &handles) 
     }
     if (!node || sources.empty()) return;
     sShaderOverrideLayers[nodeHandle] = handles;
+    sShaderOverrideRecursive[nodeHandle] = recursive;
 
     for (const auto &source : sources) {
         auto &copies = sShaderOverrideCopies[source.first];
@@ -2102,13 +2113,21 @@ static void setShaderOverrides(int nodeHandle, const std::vector<int> &handles) 
             geometry->setMaterials(merged);
             applied[geometry.get()] = merged;
         }
+        if (!recursive) return;
         for (const auto &child : n->getChildNodes()) merge(child);
     };
     merge(node);
 }
 
-static void viroSetShaderOverrides(int nodeHandle, emscripten::val materialHandles) {
-    setShaderOverrides(nodeHandle, emscripten::convertJSArrayToNumberVector<int>(materialHandles));
+// recursive: as viroApplyShaderOverride.
+static void viroSetShaderOverrides(int nodeHandle, emscripten::val materialHandles, bool recursive) {
+    setShaderOverrides(nodeHandle, emscripten::convertJSArrayToNumberVector<int>(materialHandles),
+                       recursive);
+}
+
+static bool shaderOverrideIsRecursive(int nodeHandle) {
+    auto it = sShaderOverrideRecursive.find(nodeHandle);
+    return it == sShaderOverrideRecursive.end() || it->second;
 }
 
 // --- Textures ---
@@ -2482,7 +2501,9 @@ static void viroSetMaterialTexture(int material, int channel, int texture) {
     // A registered material's textures load after the model it overrides has
     // usually been merged, so merge again where this is the current override.
     for (const auto &entry : sShaderOverrideSources) {
-        if (entry.second == material) viroApplyShaderOverride(entry.first, material);
+        if (entry.second == material) {
+            viroApplyShaderOverride(entry.first, material, shaderOverrideIsRecursive(entry.first));
+        }
     }
     // The same for a node whose meshes were merged from this material (a shape's
     // `materials`): the merge copied it before the texture arrived. Collected
@@ -2501,7 +2522,9 @@ static void viroSetMaterialTexture(int material, int channel, int texture) {
         }
         if (uses) layered.push_back(entry);
     }
-    for (const auto &entry : layered) setShaderOverrides(entry.first, entry.second);
+    for (const auto &entry : layered) {
+        setShaderOverrides(entry.first, entry.second, shaderOverrideIsRecursive(entry.first));
+    }
 }
 static void viroDestroyTexture(int texture) {
     sTextures.erase(texture);
