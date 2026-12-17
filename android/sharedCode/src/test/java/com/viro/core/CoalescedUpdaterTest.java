@@ -1,3 +1,10 @@
+//
+//  CoalescedUpdaterTest.java
+//  ViroCore
+//
+//  Copyright © 2026 ReactVision. All rights reserved.
+//  MIT License — see LICENSE file.
+
 package com.viro.core;
 
 import static org.junit.Assert.assertEquals;
