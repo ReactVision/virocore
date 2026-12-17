@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- **Android and Quest: moving many nodes in a frame updates the scene's bounds once (`Node.updateAllUmbrellaBounds`, `CoalescedUpdater`).** Every `setPosition`, `setRotation` and `setScale` walked the whole scene on the main thread, with a JNI call for each node and descendant, so a game that moved eleven nodes a frame paid for eleven walks. Calls made in one main-thread task now cost one walk per scene. `getBoundingBox()` and `getBoundingBoxLocal()` run a pending update first, so on the main thread they never return bounds older than the last change. World transforms are still updated at once.
+
 ### Fixed
 
 - **Android: the game loop no longer races the render thread (`VROGameLoop_JNI`).** `nativeCreate` and `nativeDestroy` added and removed the game loop's frame listener on the UI thread while the render thread walked the frame synchronizer's listener list without a lock, so mounting or unmounting a `ViroGameLoop` mid-frame could crash; `nativeSetFixedHz` likewise reset the fixed-step accumulator under the render thread's feet. All three now run on the render thread, as `nativeAddFrameListener` does.
