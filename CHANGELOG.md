@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`rvGetScanDiagnosticsJson` covers anchor-placed hosts and adds `storedFeatures`, `minStoredFeatures` and `recommendedStoredFeatures`,** from ReactVisionCCA's `ScanDiagnostics`. Needs the matching ReactVisionCCA build, since the struct changed.
+
 ### Changed
 
 - **Android: the AR camera image handed to the CPU can be 640x480 (`ViroViewARCore.setCameraImageResolution`, `VROARSessionARCore`).** Every AR session asked ARCore for a 1080p CPU image, which ReactVision cloud anchors need, and paid for it on every frame whether or not anything read it. `AUTO` starts at 640x480, with the largest GPU texture on offer, so the camera background stays as sharp, and goes up to 1080p once something needs it: the ReactVision cloud anchor provider, a VPS query frame, a `CameraImageListener` or a recording. `LOW` holds at 640x480 for everything but a recording, and goes back to it when the recording stops. `HIGH`, the default here, is the behavior of earlier versions. A change while the session runs pauses the camera for a moment.
