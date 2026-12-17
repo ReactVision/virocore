@@ -4,6 +4,7 @@
 
 ### Changed
 
+- **Android: the AR camera image handed to the CPU can be 640x480 (`ViroViewARCore.setCameraImageResolution`, `VROARSessionARCore`).** Every AR session asked ARCore for a 1080p CPU image, which ReactVision cloud anchors need, and paid for it on every frame whether or not anything read it. `AUTO` starts at 640x480, with the largest GPU texture on offer, so the camera background stays as sharp, and goes up to 1080p once something needs it: the ReactVision cloud anchor provider, a `CameraImageListener` or a recording. `LOW` holds at 640x480 for everything but a recording. `HIGH`, the default here, is the behavior of earlier versions. A change while the session runs pauses the camera for a moment.
 - **Android and Quest: moving many nodes in a frame updates the scene's bounds once (`Node.updateAllUmbrellaBounds`, `CoalescedUpdater`).** Every `setPosition`, `setRotation` and `setScale` walked the whole scene on the main thread, with a JNI call for each node and descendant, so a game that moved eleven nodes a frame paid for eleven walks. Calls made in one main-thread task now cost one walk per scene. `getBoundingBox()` and `getBoundingBoxLocal()` run a pending update first, so on the main thread they never return bounds older than the last change. World transforms are still updated at once.
 
 ### Fixed
