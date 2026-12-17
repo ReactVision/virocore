@@ -15,6 +15,7 @@
 #include <emscripten/em_js.h>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 #include "VROLog.h"
 #include "VRORenderer.h"
@@ -122,11 +123,25 @@ private:
     bool _toggled;
 };
 
+// The shortest time between two drawn frames, in ms; 0 draws on every display
+// frame. Set by viroSetMaxFrameRate.
+static double sMinFrameInterval = 0;
+static double sNextFrameTime = 0;
+
 // emscripten_set_main_loop requires a plain C-style callback.
 static void VROSceneWebMainLoop() {
-    if (sInstance != nullptr) {
-        sInstance->drawFrame();
+    if (sInstance == nullptr) return;
+    if (sMinFrameInterval > 0) {
+        // Display frames arrive a little early or late, so one within a few ms
+        // of its slot is drawn. Slots advance by the interval, not from the time
+        // drawn, or a cap that does not divide the display rate would round down
+        // to one that does (24 fps for 30 on a 72 Hz display).
+        double now = emscripten_get_now();
+        if (now < sNextFrameTime - 4) return;
+        sNextFrameTime = now - sNextFrameTime > sMinFrameInterval ? now + sMinFrameInterval
+                                                                   : sNextFrameTime + sMinFrameInterval;
     }
+    sInstance->drawFrame();
 }
 
 VROSceneWeb::VROSceneWeb(std::string canvasSelector, int width, int height) :
@@ -576,6 +591,12 @@ static void setViroSceneSize(int width, int height) {
     }
 }
 
+// Draw at most `fps` frames a second; 0 or less draws on every display frame.
+// A skipped display frame keeps the previous picture on the canvas.
+static void viroSetMaxFrameRate(float fps) {
+    sMinFrameInterval = fps > 0 ? 1000.0 / fps : 0;
+}
+
 // Stops drawing for good: a disposed renderer, or one whose WebGL context was
 // lost, would otherwise keep running beside the renderer that replaces it.
 static void viroStopMainLoop() {
@@ -628,6 +649,17 @@ static std::unordered_map<int,
     sShaderOverrideBaselines;
 // The material each node was last given as a shader override.
 static std::unordered_map<int, int> sShaderOverrideSources;
+// Per node, the materials viroSetShaderOverrides merged in order, and per
+// geometry the merged list it set, so a later call can tell a mesh still drawing
+// the merge from one whose materials were replaced since.
+static std::unordered_map<int, std::vector<int>> sShaderOverrideLayers;
+static std::unordered_map<int,
+    std::unordered_map<VROGeometry *, std::vector<std::shared_ptr<VROMaterial>>>>
+    sShaderOverrideApplied;
+// Per node, whether its overrides reach the whole subtree (a loaded model) or
+// only the node's own geometry (a shape), as native does. Kept so the merges
+// redone when a texture arrives keep the same reach.
+static std::unordered_map<int, bool> sShaderOverrideRecursive;
 
 // Per override material handle, the per-mesh copies applyShaderOverrideToNode
 // made from it. A copy takes the override's uniform values once, when it is
@@ -954,6 +986,9 @@ static void viroDestroyNode(int node) {
     sNodeAnimations.erase(node);
     sShaderOverrideBaselines.erase(node);
     sShaderOverrideSources.erase(node);
+    sShaderOverrideLayers.erase(node);
+    sShaderOverrideApplied.erase(node);
+    sShaderOverrideRecursive.erase(node);
     sBillboards.erase(node);
     viroClearPhysicsBody(node);
 }
@@ -1541,11 +1576,43 @@ static void viroRemoveAllMaterialShaderModifiers(int material) {
 // re-pushes every entry to the GL uniform of the same name every frame, so
 // there's no per-frame work to do here and no thread hop needed (this file is
 // synchronous, unlike the JNI/ObjC bridges these mirror).
+static bool materialSetsUniform(const VROMaterial &m, const std::string &name) {
+    return m.getShaderUniformFloats().count(name) || m.getShaderUniformVec2s().count(name) ||
+           m.getShaderUniformVec3s().count(name) || m.getShaderUniformVec4s().count(name) ||
+           m.getShaderUniformMat4s().count(name) || m.getShaderUniformTextures().count(name);
+}
+
+// Forwards a uniform set on `m` to the copies viroSetShaderOverrides merged from
+// it as a baseline, except where one of the node's overrides sets the same
+// uniform, since the override is merged on top.
+template <typename T>
+static void setUniformOnBaselineCopies(const std::shared_ptr<VROMaterial> &m, const std::string &name, const T &value) {
+    for (const auto &node : sShaderOverrideBaselines) {
+        auto layers = sShaderOverrideLayers.find(node.first);
+        auto applied = sShaderOverrideApplied.find(node.first);
+        if (layers == sShaderOverrideLayers.end() || applied == sShaderOverrideApplied.end()) continue;
+        bool overridden = false;
+        for (int handle : layers->second) {
+            auto layer = getMaterial(handle);
+            if (layer && layer != m && materialSetsUniform(*layer, name)) overridden = true;
+        }
+        if (overridden) continue;
+        for (const auto &geometry : node.second) {
+            auto merged = applied->second.find(geometry.first);
+            if (merged == applied->second.end()) continue;
+            for (size_t i = 0; i < geometry.second.size() && i < merged->second.size(); i++) {
+                if (geometry.second[i] == m) merged->second[i]->setShaderUniform(name, value);
+            }
+        }
+    }
+}
+
 template <typename T>
 static void setShaderUniformWithCopies(int material, const std::string &name, const T &value) {
     auto m = getMaterial(material);
     if (!m) return;
     m->setShaderUniform(name, value);
+    setUniformOnBaselineCopies(m, name, value);
 
     auto it = sShaderOverrideCopies.find(material);
     if (it == sShaderOverrideCopies.end()) return;
@@ -1553,8 +1620,30 @@ static void setShaderUniformWithCopies(int material, const std::string &name, co
     copies.erase(std::remove_if(copies.begin(), copies.end(),
                                 [](const std::weak_ptr<VROMaterial> &c) { return c.expired(); }),
                  copies.end());
+    // On a node where a layer merged after this one sets the same uniform, the
+    // copies keep that layer's value (as in setUniformOnBaselineCopies).
+    std::set<const VROMaterial *> overridden;
+    for (const auto &node : sShaderOverrideLayers) {
+        auto applied = sShaderOverrideApplied.find(node.first);
+        if (applied == sShaderOverrideApplied.end()) continue;
+        bool seen = false, later = false;
+        for (int handle : node.second) {
+            if (handle == material) {
+                seen = true;
+                later = false;
+                continue;
+            }
+            auto layer = getMaterial(handle);
+            if (seen && layer && layer != m && materialSetsUniform(*layer, name)) later = true;
+        }
+        if (!later) continue;
+        for (const auto &geometry : applied->second) {
+            for (const auto &copy : geometry.second) overridden.insert(copy.get());
+        }
+    }
     for (const auto &weak : copies) {
-        if (auto copy = weak.lock()) copy->setShaderUniform(name, value);
+        auto copy = weak.lock();
+        if (copy && !overridden.count(copy.get())) copy->setShaderUniform(name, value);
     }
 }
 
@@ -1887,8 +1976,11 @@ static void mergeShaderOverride(const std::shared_ptr<VROMaterial> &source,
         dest->setChromaKeyFilteringColor(source->getChromaKeyFilteringColor());
         dest->setChromaKeyFilteringEnabled(source->isChromaKeyFilteringEnabled());
     }
+    // Twice over, a modifier declares its uniforms twice and the program fails to
+    // compile: a model whose materials and override are the same material, or a
+    // baseline that already carries this source's merge.
     for (const auto &modifier : source->getShaderModifiers()) {
-        dest->addShaderModifier(modifier);
+        if (!dest->hasShaderModifier(modifier)) dest->addShaderModifier(modifier);
     }
     for (const auto &u : source->getShaderUniformFloats())   dest->setShaderUniform(u.first, u.second);
     for (const auto &u : source->getShaderUniformVec2s())    dest->setShaderUniform(u.first, u.second);
@@ -1903,7 +1995,8 @@ static void applyShaderOverrideToNode(
     const std::shared_ptr<VRONode> &node,
     const std::shared_ptr<VROMaterial> &source,
     std::unordered_map<VROGeometry *, std::vector<std::shared_ptr<VROMaterial>>> &baselines,
-    std::vector<std::weak_ptr<VROMaterial>> &copies) {
+    std::vector<std::weak_ptr<VROMaterial>> &copies,
+    bool recursive) {
 
     std::shared_ptr<VROGeometry> geometry = node->getGeometry();
     // An empty material list means the loader has not populated this geometry
@@ -1925,20 +2018,116 @@ static void applyShaderOverrideToNode(
         geometry->setMaterials(merged);
     }
 
+    if (!recursive) return;
     for (const auto &child : node->getChildNodes()) {
-        applyShaderOverrideToNode(child, source, baselines, copies);
+        applyShaderOverrideToNode(child, source, baselines, copies, recursive);
     }
 }
 
-static void viroApplyShaderOverride(int nodeHandle, int materialHandle) {
+// recursive: true for a loaded model (every mesh under the node), false for a
+// shape (its own geometry only, not its children).
+static void viroApplyShaderOverride(int nodeHandle, int materialHandle, bool recursive) {
     auto node = getNode(nodeHandle);
     auto material = getMaterial(materialHandle);
     if (!node || !material) {
         return;
     }
     sShaderOverrideSources[nodeHandle] = materialHandle;
+    sShaderOverrideRecursive[nodeHandle] = recursive;
     applyShaderOverrideToNode(node, material, sShaderOverrideBaselines[nodeHandle],
-                              sShaderOverrideCopies[materialHandle]);
+                              sShaderOverrideCopies[materialHandle], recursive);
+}
+
+// Puts back the materials the last viroSetShaderOverrides merged onto, on each
+// mesh still drawing that merge, and forgets them. A mesh whose materials were
+// replaced since (a materials prop, a rebuilt geometry) keeps its new ones.
+static void restoreShaderOverrideBaselines(int nodeHandle) {
+    auto baselines = sShaderOverrideBaselines.find(nodeHandle);
+    auto applied = sShaderOverrideApplied.find(nodeHandle);
+    auto node = getNode(nodeHandle);
+    if (node && baselines != sShaderOverrideBaselines.end() && applied != sShaderOverrideApplied.end()) {
+        std::function<void(const std::shared_ptr<VRONode> &)> restore = [&](const std::shared_ptr<VRONode> &n) {
+            std::shared_ptr<VROGeometry> geometry = n->getGeometry();
+            if (geometry) {
+                auto merged = applied->second.find(geometry.get());
+                auto baseline = baselines->second.find(geometry.get());
+                if (merged != applied->second.end() && baseline != baselines->second.end() &&
+                    geometry->getMaterials() == merged->second) {
+                    geometry->setMaterials(baseline->second);
+                }
+            }
+            for (const auto &child : n->getChildNodes()) restore(child);
+        };
+        restore(node);
+    }
+    sShaderOverrideBaselines.erase(nodeHandle);
+    sShaderOverrideApplied.erase(nodeHandle);
+}
+
+// Replaces the node's shader overrides with `handles`, merged in order onto the
+// materials its meshes draw now (so the first can be a model's materials prop
+// and the second its override), or only restores when `handles` is empty.
+// Unlike viroApplyShaderOverride, the baseline is read afresh on every call, so
+// materials set since the last call become what the overrides merge onto.
+static void setShaderOverrides(int nodeHandle, const std::vector<int> &handles, bool recursive) {
+    restoreShaderOverrideBaselines(nodeHandle);
+    sShaderOverrideSources.erase(nodeHandle);
+    sShaderOverrideLayers.erase(nodeHandle);
+
+    auto node = getNode(nodeHandle);
+    std::vector<std::pair<int, std::shared_ptr<VROMaterial>>> sources;
+    for (int handle : handles) {
+        if (auto material = getMaterial(handle)) sources.emplace_back(handle, material);
+    }
+    if (!node || sources.empty()) return;
+    sShaderOverrideLayers[nodeHandle] = handles;
+    sShaderOverrideRecursive[nodeHandle] = recursive;
+
+    for (const auto &source : sources) {
+        auto &copies = sShaderOverrideCopies[source.first];
+        copies.erase(std::remove_if(copies.begin(), copies.end(),
+                                    [](const std::weak_ptr<VROMaterial> &c) { return c.expired(); }),
+                     copies.end());
+    }
+    auto &baselines = sShaderOverrideBaselines[nodeHandle];
+    auto &applied = sShaderOverrideApplied[nodeHandle];
+    std::function<void(const std::shared_ptr<VRONode> &)> merge = [&](const std::shared_ptr<VRONode> &n) {
+        std::shared_ptr<VROGeometry> geometry = n->getGeometry();
+        // Empty means the loader has not populated it yet (see applyShaderOverrideToNode).
+        if (geometry && !geometry->getMaterials().empty()) {
+            // A geometry two nodes share is merged once, from its own materials.
+            auto baseline = baselines.find(geometry.get());
+            if (baseline == baselines.end()) {
+                baseline = baselines.emplace(geometry.get(), geometry->getMaterials()).first;
+            }
+            std::vector<std::shared_ptr<VROMaterial>> merged;
+            merged.reserve(baseline->second.size());
+            for (const auto &original : baseline->second) {
+                auto copy = std::make_shared<VROMaterial>(original);
+                for (const auto &source : sources) {
+                    mergeShaderOverride(source.second, copy);
+                    sShaderOverrideCopies[source.first].push_back(copy);
+                }
+                merged.push_back(copy);
+            }
+            geometry->setMaterials(merged);
+            applied[geometry.get()] = merged;
+        }
+        if (!recursive) return;
+        for (const auto &child : n->getChildNodes()) merge(child);
+    };
+    merge(node);
+}
+
+// recursive: as viroApplyShaderOverride.
+static void viroSetShaderOverrides(int nodeHandle, emscripten::val materialHandles, bool recursive) {
+    setShaderOverrides(nodeHandle, emscripten::convertJSArrayToNumberVector<int>(materialHandles),
+                       recursive);
+}
+
+static bool shaderOverrideIsRecursive(int nodeHandle) {
+    auto it = sShaderOverrideRecursive.find(nodeHandle);
+    return it == sShaderOverrideRecursive.end() || it->second;
 }
 
 // --- Textures ---
@@ -1981,6 +2170,8 @@ struct WebSourceTexture {
     bool sRGB;
     int width;
     int height;
+    // Quarter turns clockwise that viroUpdateTextureFromYuv applies to the planes.
+    int turns = 0;
 };
 static std::unordered_map<int, WebSourceTexture> sSourceTextures;
 
@@ -2009,6 +2200,188 @@ EM_JS(int, viro_upload_texture_source, (GLuint name, emscripten::EM_VAL sourceHa
     gl.bindTexture(gl.TEXTURE_2D, previous);
     // Both sizes fit in 16 bits; pack them so one call answers both.
     return (w << 16) | h;
+});
+
+// Fill GL texture `name` from a camera frame's planes, converting YUV to RGB on
+// the GPU. A CPU-backed frame handed to texSubImage2D is converted and copied
+// whole by the browser, which cost about 30 ms a frame on a Pixel 6 Pro; the
+// planes are a third of the bytes and the conversion is one small draw.
+//
+// `data` is a Uint8Array holding the planes at the given offsets and strides.
+// nv12 has one interleaved chroma plane (at uOffset); otherwise U and V are
+// separate. kr and kb are the luma coefficients of the frame's matrix. `turns`
+// quarter turns clockwise are applied in the same draw, and an odd count gives
+// a texture height x width in size. The
+// texture is SRGB8_ALPHA8 and GL encodes on write, so the shader decodes first
+// and the stored bytes are the frame's own R'G'B'.
+//
+// GL state is put back where reading it is free. isProgram and the color mask
+// and UNPACK_ROW_LENGTH queries each wait for the GPU process (about 6 ms a
+// frame together on the same phone), so those are not read: the mask is left
+// all-on, which VRODriverOpenGL::willRenderFrame sets every frame anyway, and
+// the row length returns to 0, which nothing else here changes.
+//
+// Returns 1 when the texture was filled, 2 when the context is lost (nothing to
+// do), 0 when the layout does not fit the data or the shader failed.
+EM_JS(int, viro_upload_texture_yuv, (GLuint name, emscripten::EM_VAL dataHandle,
+                                     int width, int height, bool nv12,
+                                     int yOffset, int yStride, int uOffset, int uStride,
+                                     int vOffset, int vStride, bool fullRange,
+                                     float kr, float kb, bool sRGB, int turns,
+                                     int prevWidth, int prevHeight), {
+    var data = Emval.toValue(dataHandle);
+    var gl = GLctx;
+    if (gl.isContextLost()) return 2;
+    var cw = (width + 1) >> 1;
+    var ch = (height + 1) >> 1;
+    var planes = nv12
+        ? [[width, height, yOffset, yStride, 1], [cw, ch, uOffset, uStride, 2]]
+        : [[width, height, yOffset, yStride, 1], [cw, ch, uOffset, uStride, 1], [cw, ch, vOffset, vStride, 1]];
+    for (var i = 0; i < planes.length; i++) {
+        var p = planes[i];
+        if (p[3] < p[0] * p[4] || p[2] + (p[1] - 1) * p[3] + p[0] * p[4] > data.length) return 0;
+    }
+
+    var st = Module.viroYuvUpload;
+    if (!st || st.gl !== gl) {
+        // Nothing made before a lost context is usable after it.
+        gl.canvas.addEventListener("webglcontextlost", function() { Module.viroYuvUpload = null; }, { once: true });
+        var compile = function(type, source) {
+            var shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            return shader;
+        };
+        var program = gl.createProgram();
+        gl.attachShader(program, compile(gl.VERTEX_SHADER,
+            "#version 300 es\n" +
+            "uniform int u_turns;\n" +
+            "out vec2 v_uv;\n" +
+            "void main() {\n" +
+            "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n" +
+            "  v_uv = u_turns == 1 ? vec2(p.y, 1.0 - p.x) : u_turns == 2 ? 1.0 - p\n" +
+            "       : u_turns == 3 ? vec2(1.0 - p.y, p.x) : p;\n" +
+            "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n" +
+            "}\n"));
+        gl.attachShader(program, compile(gl.FRAGMENT_SHADER,
+            "#version 300 es\n" +
+            "precision highp float;\n" +
+            "uniform sampler2D u_y; uniform sampler2D u_u; uniform sampler2D u_v;\n" +
+            "uniform bool u_nv12; uniform bool u_full; uniform bool u_encoded; uniform vec2 u_k;\n" +
+            "in vec2 v_uv; out vec4 color;\n" +
+            "void main() {\n" +
+            "  float y = texture(u_y, v_uv).r;\n" +
+            "  vec2 c = u_nv12 ? texture(u_u, v_uv).rg : vec2(texture(u_u, v_uv).r, texture(u_v, v_uv).r);\n" +
+            "  c -= 128.0 / 255.0;\n" +
+            "  if (!u_full) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }\n" +
+            "  float r = y + 2.0 * (1.0 - u_k.x) * c.y;\n" +
+            "  float b = y + 2.0 * (1.0 - u_k.y) * c.x;\n" +
+            "  float g = (y - u_k.x * r - u_k.y * b) / (1.0 - u_k.x - u_k.y);\n" +
+            "  vec3 rgb = clamp(vec3(r, g, b), 0.0, 1.0);\n" +
+            "  if (u_encoded) rgb = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, rgb));\n" +
+            "  color = vec4(rgb, 1.0);\n" +
+            "}\n"));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            if (!gl.isContextLost()) console.warn("viro: camera plane shader failed: " + gl.getProgramInfoLog(program));
+            gl.deleteProgram(program);
+            return 0;
+        }
+        var uniform = function(n) { return gl.getUniformLocation(program, n); };
+        st = Module.viroYuvUpload = {
+            gl: gl, program: program, vao: gl.createVertexArray(), fbo: gl.createFramebuffer(),
+            textures: [null, null, null], sizes: ["", "", ""],
+            samplers: [uniform("u_y"), uniform("u_u"), uniform("u_v")],
+            nv12: uniform("u_nv12"), full: uniform("u_full"), encoded: uniform("u_encoded"), k: uniform("u_k"),
+            turns: uniform("u_turns")
+        };
+    }
+
+    var active = gl.getParameter(gl.ACTIVE_TEXTURE);
+    var unpackBuffer = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
+    var alignment = gl.getParameter(gl.UNPACK_ALIGNMENT);
+    var bound = [];
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    for (var i = 0; i < 3; i++) {
+        gl.activeTexture(gl.TEXTURE0 + i);
+        bound.push(gl.getParameter(gl.TEXTURE_BINDING_2D));
+        // NV12 has no third plane; its sampler reads the chroma texture again.
+        var p = planes[Math.min(i, planes.length - 1)];
+        var size = p[0] + "x" + p[1] + "x" + p[4];
+        if (i < planes.length && st.sizes[i] !== size) {
+            if (st.textures[i]) gl.deleteTexture(st.textures[i]);
+            st.textures[i] = gl.createTexture();
+            st.sizes[i] = size;
+            gl.bindTexture(gl.TEXTURE_2D, st.textures[i]);
+            gl.texStorage2D(gl.TEXTURE_2D, 1, p[4] === 2 ? gl.RG8 : gl.R8, p[0], p[1]);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        }
+        gl.bindTexture(gl.TEXTURE_2D, st.textures[Math.min(i, planes.length - 1)]);
+        if (i < planes.length) {
+            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, p[3] / p[4]);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, p[0], p[1], p[4] === 2 ? gl.RG : gl.RED,
+                             gl.UNSIGNED_BYTE, data, p[2]);
+        }
+    }
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, unpackBuffer);
+
+    var target = GL.textures[name];
+    var outWidth = (turns & 1) ? height : width;
+    var outHeight = (turns & 1) ? width : height;
+    if (outWidth !== prevWidth || outHeight !== prevHeight) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, target);
+        gl.texImage2D(gl.TEXTURE_2D, 0, sRGB ? gl.SRGB8_ALPHA8 : gl.RGBA8, outWidth, outHeight, 0,
+                      gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindTexture(gl.TEXTURE_2D, st.textures[0]);
+    }
+
+    var drawFbo = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
+    var readFbo = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    var viewport = gl.getParameter(gl.VIEWPORT);
+    var program = gl.getParameter(gl.CURRENT_PROGRAM);
+    var vao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+    var caps = [gl.BLEND, gl.DEPTH_TEST, gl.STENCIL_TEST, gl.SCISSOR_TEST, gl.CULL_FACE,
+                gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE];
+    var enabled = caps.map(function(c) { return gl.isEnabled(c); });
+    caps.forEach(function(c) { gl.disable(c); });
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, st.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+    gl.viewport(0, 0, outWidth, outHeight);
+    gl.colorMask(true, true, true, true);
+    gl.useProgram(st.program);
+    gl.uniform1i(st.turns, turns);
+    for (var i = 0; i < 3; i++) gl.uniform1i(st.samplers[i], i);
+    gl.uniform1i(st.nv12, nv12 ? 1 : 0);
+    gl.uniform1i(st.full, fullRange ? 1 : 0);
+    gl.uniform1i(st.encoded, sRGB ? 1 : 0);
+    gl.uniform2f(st.k, kr, kb);
+    gl.bindVertexArray(st.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // Detached, so sampling the texture later is never a feedback loop.
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+
+    gl.bindVertexArray(vao);
+    gl.useProgram(program);
+    gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawFbo);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFbo);
+    caps.forEach(function(c, i) { if (enabled[i]) gl.enable(c); });
+    for (var i = 0; i < 3; i++) {
+        gl.activeTexture(gl.TEXTURE0 + i);
+        gl.bindTexture(gl.TEXTURE_2D, bound[i]);
+    }
+    gl.activeTexture(active);
+    return 1;
 });
 
 // Create an empty source texture. sRGB as for viroCreateTextureRGBA: true for a
@@ -2055,6 +2428,35 @@ static bool viroUpdateTextureFromSource(int texture, emscripten::val source) {
     return true;
 }
 
+// Fill a source texture from a camera frame's planes; see viro_upload_texture_yuv.
+// matrix: 0 = BT.601, 1 = BT.709, 2 = BT.2020. False when the texture is not a
+// source texture, the layout does not fit the data or the shader failed.
+static bool viroUpdateTextureFromYuv(int texture, emscripten::val data, int width, int height,
+                                     bool nv12, int yOffset, int yStride, int uOffset, int uStride,
+                                     int vOffset, int vStride, bool fullRange, int matrix) {
+    auto it = sSourceTextures.find(texture);
+    if (it == sSourceTextures.end() || width <= 0 || height <= 0) return false;
+    WebSourceTexture &t = it->second;
+    float kr = matrix == 1 ? 0.2126f : matrix == 2 ? 0.2627f : 0.299f;
+    float kb = matrix == 1 ? 0.0722f : matrix == 2 ? 0.0593f : 0.114f;
+    int result = viro_upload_texture_yuv(t.name, data.as_handle(), width, height, nv12, yOffset,
+                                         yStride, uOffset, uStride, vOffset, vStride, fullRange,
+                                         kr, kb, t.sRGB, t.turns, t.width, t.height);
+    if (result == 1) {
+        t.width = (t.turns & 1) ? height : width;
+        t.height = (t.turns & 1) ? width : height;
+    }
+    return result != 0;
+}
+
+// Quarter turns clockwise that viroUpdateTextureFromYuv applies to the planes
+// it is given, for a camera whose planes are not upright. The texture comes out
+// upright, so an odd count swaps its width and height.
+static void viroSetSourceTextureRotation(int texture, int quarterTurns) {
+    auto it = sSourceTextures.find(texture);
+    if (it != sSourceTextures.end()) it->second.turns = quarterTurns & 3;
+}
+
 // mode: 0=Clamp,1=Repeat,2=ClampToBorder,3=Mirror
 static VROWrapMode wrapModeValue(int mode) {
     switch (mode) {
@@ -2099,7 +2501,29 @@ static void viroSetMaterialTexture(int material, int channel, int texture) {
     // A registered material's textures load after the model it overrides has
     // usually been merged, so merge again where this is the current override.
     for (const auto &entry : sShaderOverrideSources) {
-        if (entry.second == material) viroApplyShaderOverride(entry.first, material);
+        if (entry.second == material) {
+            viroApplyShaderOverride(entry.first, material, shaderOverrideIsRecursive(entry.first));
+        }
+    }
+    // The same for a node whose meshes were merged from this material (a shape's
+    // `materials`): the merge copied it before the texture arrived. Collected
+    // first, as setShaderOverrides erases and re-inserts the node's entries.
+    std::vector<std::pair<int, std::vector<int>>> layered;
+    for (const auto &entry : sShaderOverrideLayers) {
+        bool uses = std::find(entry.second.begin(), entry.second.end(), material) != entry.second.end();
+        auto baselines = sShaderOverrideBaselines.find(entry.first);
+        if (!uses && baselines != sShaderOverrideBaselines.end()) {
+            for (const auto &geometry : baselines->second) {
+                if (std::find(geometry.second.begin(), geometry.second.end(), m) != geometry.second.end()) {
+                    uses = true;
+                    break;
+                }
+            }
+        }
+        if (uses) layered.push_back(entry);
+    }
+    for (const auto &entry : layered) {
+        setShaderOverrides(entry.first, entry.second, shaderOverrideIsRecursive(entry.first));
     }
 }
 static void viroDestroyTexture(int texture) {
@@ -2168,13 +2592,19 @@ static void viroSetLightingEnvironment(int textureHandle) {
 static void viroSetBackgroundSphere(int texture) {
     if (sScene) {
         auto t = getTexture(texture);
-        if (t) sScene->getRootNode()->setBackgroundSphere(t);
+        if (t) {
+            sScene->getRootNode()->setBackgroundSphere(t);
+            sScene->getRootNode()->useRootBackgroundDepth();
+        }
     }
 }
 static void viroSetBackgroundCube(int texture) {
     if (sScene) {
         auto t = getTexture(texture);
-        if (t) sScene->getRootNode()->setBackgroundCube(t);
+        if (t) {
+            sScene->getRootNode()->setBackgroundCube(t);
+            sScene->getRootNode()->useRootBackgroundDepth();
+        }
     }
 }
 static void viroSetBackgroundRotation(float x, float y, float z) {
@@ -2199,12 +2629,18 @@ static std::shared_ptr<VROPortal> backgroundPortal(int nodeHandle) {
 static void viroSetNodeBackgroundSphere(int node, int texture) {
     auto portal = backgroundPortal(node);
     auto t = getTexture(texture);
-    if (portal && t) portal->setBackgroundSphere(t);
+    if (portal && t) {
+        portal->setBackgroundSphere(t);
+        if (sScene && portal == sScene->getRootNode()) portal->useRootBackgroundDepth();
+    }
 }
 static void viroSetNodeBackgroundCube(int node, int texture) {
     auto portal = backgroundPortal(node);
     auto t = getTexture(texture);
-    if (portal && t) portal->setBackgroundCube(t);
+    if (portal && t) {
+        portal->setBackgroundCube(t);
+        if (sScene && portal == sScene->getRootNode()) portal->useRootBackgroundDepth();
+    }
 }
 static void viroSetNodeBackgroundRotation(int node, float x, float y, float z) {
     if (auto portal = backgroundPortal(node)) portal->setBackgroundRotation(VROQuaternion(x, y, z));
@@ -2949,6 +3385,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroSetCollisionCallback", &viroSetCollisionCallback);
     emscripten::function("viroOnTouch", &viroOnTouch);
     emscripten::function("viroStopMainLoop", &viroStopMainLoop);
+    emscripten::function("viroSetMaxFrameRate", &viroSetMaxFrameRate);
     emscripten::function("viroOnPinch", &viroOnPinch);
     emscripten::function("viroOnPointerHover", &viroOnPointerHover);
     emscripten::function("viroOnRotate", &viroOnRotate);
@@ -3026,6 +3463,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroSetMaterialShaderUniformVec4", &viroSetMaterialShaderUniformVec4);
     emscripten::function("viroSetMaterialShaderUniformMat4", &viroSetMaterialShaderUniformMat4);
     emscripten::function("viroApplyShaderOverride", &viroApplyShaderOverride);
+    emscripten::function("viroSetShaderOverrides", &viroSetShaderOverrides);
 
     emscripten::function("viroCreateTextureRGBA", &viroCreateTextureRGBA);
     emscripten::function("viroSetTextureStereoMode", &viroSetTextureStereoMode);
@@ -3035,6 +3473,8 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroDestroyTexture", &viroDestroyTexture);
     emscripten::function("viroCreateSourceTexture", &viroCreateSourceTexture);
     emscripten::function("viroUpdateTextureFromSource", &viroUpdateTextureFromSource);
+    emscripten::function("viroUpdateTextureFromYuv", &viroUpdateTextureFromYuv);
+    emscripten::function("viroSetSourceTextureRotation", &viroSetSourceTextureRotation);
     emscripten::function("viroSetMaterialShaderUniformTexture", &viroSetMaterialShaderUniformTexture);
     emscripten::function("viroCreateTextureCubeRGBA", &viroCreateTextureCubeRGBA);
     emscripten::function("viroLoadRadianceHDRTexture", &viroLoadRadianceHDRTexture);

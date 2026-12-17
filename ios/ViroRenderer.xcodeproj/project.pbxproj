@@ -903,6 +903,7 @@
 		8FDDE2091CCFD6A100674DE2 /* VROViewMetal.m in Sources */ = {isa = PBXBuildFile; fileRef = 8FDDE2071CCFD69D00674DE2 /* VROViewMetal.m */; };
 		8FDDE2121CD00F2600674DE2 /* CoreText.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8FDDE2111CD00F2600674DE2 /* CoreText.framework */; };
 		8FE382101EF06FED005038CB /* VROARSession.h in Headers */ = {isa = PBXBuildFile; fileRef = 8F1F065D1EF06FBB006FC8C2 /* VROARSession.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		A7C3E1F02B5D4C0011AA0002 /* VROARCaptureConditions.h in Headers */ = {isa = PBXBuildFile; fileRef = A7C3E1F02B5D4C0011AA0001 /* VROARCaptureConditions.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8FE382121EF06FED005038CB /* VROARCamera.h in Headers */ = {isa = PBXBuildFile; fileRef = 8F1F06591EF06FBB006FC8C2 /* VROARCamera.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8FE382131EF06FED005038CB /* VROARAnchor.h in Headers */ = {isa = PBXBuildFile; fileRef = 8F1F06581EF06FBB006FC8C2 /* VROARAnchor.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8FE382141EF06FED005038CB /* VROARPlaneAnchor.h in Headers */ = {isa = PBXBuildFile; fileRef = 8F1F065C1EF06FBB006FC8C2 /* VROARPlaneAnchor.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -1605,6 +1606,7 @@
 		8F1F065B1EF06FBB006FC8C2 /* VROARHitTestResult.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = VROARHitTestResult.h; sourceTree = "<group>"; };
 		8F1F065C1EF06FBB006FC8C2 /* VROARPlaneAnchor.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = VROARPlaneAnchor.h; sourceTree = "<group>"; };
 		8F1F065D1EF06FBB006FC8C2 /* VROARSession.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = VROARSession.h; sourceTree = "<group>"; };
+		A7C3E1F02B5D4C0011AA0001 /* VROARCaptureConditions.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = VROARCaptureConditions.h; sourceTree = "<group>"; };
 		8F201C4D21010E0B00637A75 /* VROPolygonTest.cpp */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.objcpp; path = VROPolygonTest.cpp; sourceTree = "<group>"; };
 		8F201C4E21010E0B00637A75 /* VROPolygonTest.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROPolygonTest.h; sourceTree = "<group>"; };
 		8F201C552101597200637A75 /* VROVectorizer.cpp */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.objcpp; fileEncoding = 4; path = VROVectorizer.cpp; sourceTree = "<group>"; };
@@ -2845,6 +2847,7 @@
 				8A2DA3AC1F8B2C0F001FC3BA /* VROInputControllerAR.cpp */,
 				8A2DA3AB1F8B2C0F001FC3BA /* VROInputPresenterAR.h */,
 				8F1F065D1EF06FBB006FC8C2 /* VROARSession.h */,
+				A7C3E1F02B5D4C0011AA0001 /* VROARCaptureConditions.h */,
 				E1E71AAC2EE4B64E00CA1D20 /* VROSemantics.h */,
 				8F1F065A1EF06FBB006FC8C2 /* VROARFrame.h */,
 				8F1F06591EF06FBB006FC8C2 /* VROARCamera.h */,
@@ -4195,6 +4198,7 @@
 				A566EB301E1B129E008B4AE2 /* VROSceneController.h in Headers */,
 				8AE44CA02021542000CE8394 /* VROARImageTargetiOS.h in Headers */,
 				8FE382101EF06FED005038CB /* VROARSession.h in Headers */,
+				A7C3E1F02B5D4C0011AA0002 /* VROARCaptureConditions.h in Headers */,
 				8F37D9F01F4B21A80029D23E /* VROToneMappingRenderPass.h in Headers */,
 				8FEACEF92018073D0082D18B /* VROIBLPreprocess.h in Headers */,
 				A566EB1D1E1AEB0D008B4AE2 /* VROEventDelegate.h in Headers */,

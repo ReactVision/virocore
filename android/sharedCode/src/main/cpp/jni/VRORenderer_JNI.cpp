@@ -35,6 +35,7 @@
 #include "VROSceneRendererGVR.h"
 // VROSceneRendererOVR.h (VrApi) removed in 2.57.3 — see nativeCreateRendererOVR below.
 #include "VROSceneRendererOpenXR.h"
+#include "VROARSessionOpenXR.h"
 #include "VROSceneRendererSceneView.h"
 #include "VROPlatformUtil.h"
 #include "VROSample.h"
@@ -173,6 +174,16 @@ VRO_METHOD(void, nativeSetHandTrackingEnabled)(VRO_ARGS
     }
 }
 
+VRO_METHOD(void, nativeSetHandUpdateEnabled)(VRO_ARGS
+                                             jlong rendererRef,
+                                             jboolean enabled) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (xrRenderer) {
+        xrRenderer->setHandUpdateEnabled((bool)enabled);
+    }
+}
+
 VRO_METHOD(void, nativeSetHandOcclusionEnabled)(VRO_ARGS
                                                 jlong rendererRef,
                                                 jboolean enabled) {
@@ -180,6 +191,16 @@ VRO_METHOD(void, nativeSetHandOcclusionEnabled)(VRO_ARGS
     auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
     if (xrRenderer) {
         xrRenderer->setHandOcclusionEnabled((bool)enabled);
+    }
+}
+
+VRO_METHOD(void, nativeSetHandOutlineEnabled)(VRO_ARGS
+                                              jlong rendererRef,
+                                              jboolean enabled) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (xrRenderer) {
+        xrRenderer->setHandOutlineEnabled((bool)enabled);
     }
 }
 
@@ -209,6 +230,27 @@ VRO_METHOD(jint, nativeGetEyeWidth)(VRO_ARGS
     auto base = Renderer::native(rendererRef);
     auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
     return xrRenderer ? (jint)xrRenderer->getEyeWidth() : 0;
+}
+
+// The homography that puts a passthrough camera frame under the recorded eye; null while
+// passthrough is off. lens = [qx, qy, qz, qw, tx, ty, tz], intrinsics = [fx, fy, cx, cy].
+VRO_METHOD(jfloatArray, nativePassthroughBackgroundTransform)(VRO_ARGS
+                                                             jlong rendererRef, jlong monotonicNs,
+                                                             jfloatArray lens_j, jfloatArray intrinsics_j,
+                                                             jint width, jint height) {
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(Renderer::native(rendererRef));
+    if (!xrRenderer || env->GetArrayLength(lens_j) < 7 || env->GetArrayLength(intrinsics_j) < 4) {
+        return nullptr;
+    }
+    float lens[7], K[4], H[9];
+    env->GetFloatArrayRegion(lens_j, 0, 7, lens);
+    env->GetFloatArrayRegion(intrinsics_j, 0, 4, K);
+    if (!xrRenderer->passthroughBackgroundTransform((int64_t) monotonicNs, lens, lens + 4, K, width, height, H)) {
+        return nullptr;
+    }
+    jfloatArray out = env->NewFloatArray(9);
+    if (out) env->SetFloatArrayRegion(out, 0, 9, H);
+    return out;
 }
 
 VRO_METHOD(jint, nativeGetEyeHeight)(VRO_ARGS
@@ -552,6 +594,47 @@ VRO_METHOD(void, nativeRecenterTracking)(VRO_ARGS
     if (xrRenderer) {
         xrRenderer->recenterTracking();
     }
+}
+
+// Answers a com.viro.core.SpaceSetupListener once, then drops the global ref.
+static void invokeSpaceSetupCallback(jobject callbackRef, int status, int xrResult) {
+    JNIEnv *env = VROPlatformGetJNIEnv();
+    VROPlatformCallHostFunction(callbackRef, "onSpaceSetupResult", "(II)V",
+                                (jint)status, (jint)xrResult);
+    env->DeleteGlobalRef(callbackRef);
+}
+
+// VR-only (OpenXR / Quest): ask Horizon OS to run Space Setup.
+//
+// The listener is held through a strong global reference until it is answered,
+// not a weak one: nothing else is guaranteed to hold it, and a listener collected
+// while Space Setup runs would leave the app's promise unsettled for good (the
+// fault getControllerRayAsync has). The session answers exactly once, on the
+// renderer thread, and the reference is deleted after that answer.
+VRO_METHOD(void, nativeRequestSpaceSetup)(VRO_ARGS
+                                          jlong native_renderer,
+                                          jobject callback) {
+    jobject callbackRef = env->NewGlobalRef(callback);
+    std::weak_ptr<VROSceneRendererOpenXR> xrRenderer_w =
+            std::dynamic_pointer_cast<VROSceneRendererOpenXR>(Renderer::native(native_renderer));
+    if (xrRenderer_w.expired()) {
+        // Not an OpenXR renderer: no Space Setup to ask for.
+        invokeSpaceSetupCallback(callbackRef,
+                                 (int)VROARSessionOpenXR::SceneCaptureStatus::Unsupported, 0);
+        return;
+    }
+    // The OpenXR session and its event loop live on the renderer thread.
+    VROPlatformDispatchAsyncRenderer([xrRenderer_w, callbackRef] {
+        std::shared_ptr<VROSceneRendererOpenXR> xrRenderer = xrRenderer_w.lock();
+        if (!xrRenderer) {
+            invokeSpaceSetupCallback(callbackRef,
+                                     (int)VROARSessionOpenXR::SceneCaptureStatus::Unsupported, 0);
+            return;
+        }
+        xrRenderer->requestSpaceSetup([callbackRef](int status, int xrResult) {
+            invokeSpaceSetupCallback(callbackRef, status, xrResult);
+        });
+    });
 }
 
 VRO_METHOD(VRO_FLOAT_ARRAY, nativeProjectPoint)(VRO_ARGS

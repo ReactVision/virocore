@@ -74,6 +74,11 @@ public:
                             float minDistance,
                             float maxDistance);
     static const int kMaxOneShotVoices = 8;
+    /*
+     True when one-shots have decoded this file into the given engine. A sound
+     object playing the same file leaves it loaded when it is destroyed.
+     */
+    static bool isOneShotClip(std::shared_ptr<gvr::AudioApi> gvrAudio, const std::string &path);
 
     static std::shared_ptr<VROSoundGVR> create(std::shared_ptr<VROSoundData> data,
                                                std::shared_ptr<gvr::AudioApi> gvrAudio,

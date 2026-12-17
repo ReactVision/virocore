@@ -86,6 +86,7 @@ void VROMorpher::addTarget(std::vector<std::shared_ptr<VROGeometrySource>> morph
     target->isCPU = false;
 
     _morphTargets[name] = target;
+    _restWeights[name] = weight;
     configureMorphTargets();
 }
 
@@ -554,8 +555,11 @@ void VROMorpher::setWeightForTarget(std::string key, float targetWeight, bool sh
     }
 
     /*
-     Else if animating, update weights in VROMorphTargets through VROAnimations.
+     Else if animating, update weights in VROMorphTargets through VROAnimations. This is the
+     app's own weight (animations set theirs without animating), so it is also the weight
+     the target rests at.
      */
+    _restWeights[key] = targetWeight;
     std::shared_ptr<VROMorphTarget> target = _morphTargets[key];
     std::shared_ptr<VROMorpher> morpher = std::dynamic_pointer_cast<VROMorpher>(shared_from_this());
     std::weak_ptr<VROMorpher> morpher_w = morpher;
@@ -599,6 +603,36 @@ void VROMorpher::setWeightForTarget(std::string key, float targetWeight, bool sh
             morpher->_hybridAnimationDuration = w;
         }, 0, 1));
         return;
+    }
+}
+
+float VROMorpher::getWeightForTarget(std::string key) {
+    auto it = _morphTargets.find(key);
+    if (it == _morphTargets.end()) {
+        return 0;
+    }
+    // Hybrid blends from startWeight to endWeight on the GPU; once set, endWeight is shown.
+    if (_computeLocation == VROMorpher::ComputeLocation::Hybrid) {
+        return it->second->endWeight;
+    }
+    return it->second->startWeight;
+}
+
+void VROMorpher::captureRestWeights() {
+    for (auto &kv : _morphTargets) {
+        _restWeights[kv.first] = getWeightForTarget(kv.first);
+    }
+}
+
+void VROMorpher::resetToRestWeights() {
+    for (auto &kv : _restWeights) {
+        if (_morphTargets.find(kv.first) == _morphTargets.end()) {
+            continue;
+        }
+        if (getWeightForTarget(kv.first) == kv.second) {
+            continue;
+        }
+        setWeightForTarget(kv.first, kv.second, false);
     }
 }
 

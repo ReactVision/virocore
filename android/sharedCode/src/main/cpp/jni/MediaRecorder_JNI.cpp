@@ -97,6 +97,28 @@ VRO_METHOD(void, nativeClearWatermark)(VRO_ARGS
         recorder->nativeClearWatermark();
     });
 }
+// The latest passthrough frame under a headset recording (any thread); a null y clears it.
+VRO_METHOD(void, nativeSetPassthroughBackground)(VRO_ARGS
+                                                 jlong recorder_j, jbyteArray y_j, jbyteArray uv_j,
+                                                 jint width, jint height, jfloatArray H_j) {
+    std::shared_ptr<MediaRecorder_JNI> recorder = MediaRecorder::native(recorder_j);
+    if (!recorder) return;
+    if (!y_j || !uv_j || !H_j || env->GetArrayLength(H_j) < 9
+            || env->GetArrayLength(y_j) < (jsize) width * height
+            || env->GetArrayLength(uv_j) < (jsize) (width / 2) * (height / 2) * 2) {
+        float zero[9] = {0};
+        recorder->setPassthroughBackground(nullptr, nullptr, 0, 0, zero);
+        return;
+    }
+    float H[9];
+    env->GetFloatArrayRegion(H_j, 0, 9, H);
+    jbyte *y = env->GetByteArrayElements(y_j, nullptr);
+    jbyte *uv = env->GetByteArrayElements(uv_j, nullptr);
+    recorder->setPassthroughBackground((const uint8_t *) y, (const uint8_t *) uv, width, height, H);
+    env->ReleaseByteArrayElements(y_j, y, JNI_ABORT);
+    env->ReleaseByteArrayElements(uv_j, uv, JNI_ABORT);
+}
+
 } // extern "C"
 
 

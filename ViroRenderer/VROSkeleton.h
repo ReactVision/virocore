@@ -68,6 +68,14 @@ public:
     }
 
     /*
+     Record the current transform of every bone as its rest transform, or return every
+     bone to its rest transform. Without a capture the rest transform is the bind pose.
+     See VROBone::captureRestTransform().
+     */
+    void captureRestPose();
+    void resetToRestPose();
+
+    /*
      Returns a map of bone attachment nodes associated with this skeleton.
      */
     const std::map<int, std::map<std::string, std::shared_ptr<VRONode>>> getBoneAttachments() const {

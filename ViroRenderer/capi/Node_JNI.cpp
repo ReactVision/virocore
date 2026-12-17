@@ -534,7 +534,13 @@ VRO_METHOD(void, nativeSetShadowCastingBitMask)(VRO_ARGS
 VRO_METHOD(void, nativeSetHighAccuracyEvents)(VRO_ARGS
                                             VRO_REF(VRONode) native_node_ref,
                                             VRO_BOOL enabled) {
-    VRO_REF_GET(VRONode, native_node_ref)->setHighAccuracyEvents(enabled);
+    std::weak_ptr<VRONode> node_w = VRO_REF_GET(VRONode, native_node_ref);
+    VROPlatformDispatchAsyncRenderer([node_w, enabled] {
+        std::shared_ptr<VRONode> node = node_w.lock();
+        if (node) {
+            node->setHighAccuracyEvents(enabled);
+        }
+    });
 }
 
 VRO_METHOD(void, nativeSetVisible)(VRO_ARGS
@@ -580,6 +586,8 @@ VRO_METHOD(void, nativeSetDragType)(VRO_ARGS
         type = VRODragType::FixedToWorld;
     } else if (VROStringUtil::strcmpinsensitive(dragTypeStr, "FixedToPlane")) {
         type = VRODragType::FixedToPlane;
+    } else if (VROStringUtil::strcmpinsensitive(dragTypeStr, "ReportOnly")) {
+        type = VRODragType::ReportOnly;
     }
 
     VROPlatformDispatchAsyncRenderer([node_w, type] {
@@ -722,6 +730,42 @@ VRO_METHOD(VRO_STRING_ARRAY, nativeGetAnimationKeys)(VRO_ARGS
         ++i;
     }
     return array;
+}
+
+VRO_METHOD(void, nativeCaptureRestPose)(VRO_ARGS
+                                        VRO_REF(VRONode) native_node_ref,
+                                        VRO_BOOL recursive) {
+    std::weak_ptr<VRONode> node_w = VRO_REF_GET(VRONode, native_node_ref);
+    VROPlatformDispatchAsyncRenderer([node_w, recursive] {
+        std::shared_ptr<VRONode> node = node_w.lock();
+        if (node) {
+            node->captureRestPose(recursive);
+        }
+    });
+}
+
+// Queued behind any terminate already sent for the node's animations, so the reset is
+// what the next frame shows.
+VRO_METHOD(void, nativeResetToRestPose)(VRO_ARGS
+                                        VRO_REF(VRONode) native_node_ref) {
+    std::weak_ptr<VRONode> node_w = VRO_REF_GET(VRONode, native_node_ref);
+    VROPlatformDispatchAsyncRenderer([node_w] {
+        std::shared_ptr<VRONode> node = node_w.lock();
+        if (node) {
+            node->resetToRestPose();
+        }
+    });
+}
+
+VRO_METHOD(void, nativeClearRestPose)(VRO_ARGS
+                                      VRO_REF(VRONode) native_node_ref) {
+    std::weak_ptr<VRONode> node_w = VRO_REF_GET(VRONode, native_node_ref);
+    VROPlatformDispatchAsyncRenderer([node_w] {
+        std::shared_ptr<VRONode> node = node_w.lock();
+        if (node) {
+            node->clearRestPose();
+        }
+    });
 }
 
 VRO_METHOD(void, nativeSetEventDelegate)(VRO_ARGS

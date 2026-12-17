@@ -30,6 +30,9 @@
  */
 package com.viro.core;
 
+import android.os.Handler;
+import android.os.Looper;
+
 import com.viro.core.internal.ExecutableAnimation;
 
 import java.lang.ref.WeakReference;
@@ -120,7 +123,14 @@ public class Node implements EventDelegate.EventDelegateCallback {
          * #setDragPlanePoint(Vector)}, {@link #setDragPlaneNormal(Vector)}, and {@link
          * #setDragMaxDistance(float)}.
          */
-        FIXED_TO_PLANE("FixedToPlane");
+        FIXED_TO_PLANE("FixedToPlane"),
+
+        /**
+         * The Node does not move: its {@link DragListener} gets the positions a {@link
+         * #FIXED_DISTANCE} drag would take it to, in finer steps, for a scroll or swipe the app
+         * draws itself. Once the drag passes a small slop, its release is not a click.
+         */
+        REPORT_ONLY("ReportOnly");
 
         private String mStringValue;
         private DragType(String value) {
@@ -976,6 +986,7 @@ public class Node implements EventDelegate.EventDelegateCallback {
      * @return The {@link BoundingBox} of this Node.
      */
     public BoundingBox getBoundingBox() {
+        flushUmbrellaBounds();
         return new BoundingBox(nativeGetBoundingBox(mNativeRef));
     }
 
@@ -987,6 +998,7 @@ public class Node implements EventDelegate.EventDelegateCallback {
      * @return The {@link BoundingBox} of this Node.
      */
     public BoundingBox getBoundingBoxLocal() {
+        flushUmbrellaBounds();
         return new BoundingBox(nativeGetBoundingBoxLocal(mNativeRef));
     }
 
@@ -1252,6 +1264,41 @@ public class Node implements EventDelegate.EventDelegateCallback {
         }
         ExecutableAnimation executable = new ExecutableAnimation(this, key);
         return new Animation(executable, this);
+    }
+
+    /**
+     * Record this Node's current position, rotation and scale as its rest pose, along with the
+     * morph target weights and skeleton of its geometry. {@link #resetToRestPose()} returns the
+     * Node to it. Nodes loaded from a 3D model (glTF, FBX) are captured as they load, so a model
+     * rests in the pose it loaded in.
+     * <p>
+     * Runs on the rendering thread, in order with this Node's other updates and animations.
+     *
+     * @param recursive True to capture every Node below this one as well.
+     */
+    public void captureRestPose(boolean recursive) {
+        nativeCaptureRestPose(mNativeRef, recursive);
+    }
+
+    /**
+     * Return this Node to its rest pose at once, without animating: its rest position, rotation
+     * and scale if it has one (see {@link #captureRestPose(boolean)}), the rest morph weights and
+     * skeleton of its geometry, and the same for every child that has a rest pose, recursively.
+     * A skinned model's skeleton rests in its bind pose.
+     * <p>
+     * Runs on the rendering thread, in order with this Node's other updates: terminate the
+     * animations driving the Node first, or they write over the reset on their next frame.
+     */
+    public void resetToRestPose() {
+        nativeResetToRestPose(mNativeRef);
+    }
+
+    /**
+     * Forget this Node's own rest position, rotation and scale (its children keep theirs), so
+     * that {@link #resetToRestPose()} no longer moves it.
+     */
+    public void clearRestPose() {
+        nativeClearRestPose(mNativeRef);
     }
 
 // +---------------------------------------------------------------------------+
@@ -1789,6 +1836,9 @@ public class Node implements EventDelegate.EventDelegateCallback {
     private native float[] nativeGetBoundingBox(long boundingBox);
     private native float[] nativeGetBoundingBoxLocal(long boundingBox);
     private native String[] nativeGetAnimationKeys(long nodeReference);
+    private native void nativeCaptureRestPose(long nodeReference, boolean recursive);
+    private native void nativeResetToRestPose(long nodeReference);
+    private native void nativeClearRestPose(long nodeReference);
     private native void nativeSetTag(long nodeReference, String tag);
     private native void nativeSetCamera(long nodeReference, long cameraReference);
     private native void nativeClearCamera(long nodeReference);
@@ -1901,15 +1951,63 @@ public class Node implements EventDelegate.EventDelegateCallback {
     }
 
     /**
+     * Coalesces the umbrella bounds updates requested on the main thread. Updating the bounds
+     * walks the entire scene, with a JNI call for every (node, descendant) pair, so performing
+     * it on each transform change makes the cost of moving a node scale with the size of the
+     * scene, and moving N nodes costs N such walks. Instead the walk is performed once, after
+     * the current main thread task completes, or earlier if the bounds are read.
+     */
+    private static final CoalescedUpdater<Node> sUmbrellaBoundsUpdater = new CoalescedUpdater<Node>(
+            new CoalescedUpdater.Poster() {
+                private Handler mHandler;
+
+                @Override
+                public void post(Runnable runnable) {
+                    if (mHandler == null) {
+                        mHandler = new Handler(Looper.getMainLooper());
+                    }
+                    mHandler.post(runnable);
+                }
+            },
+            new CoalescedUpdater.Action<Node>() {
+                @Override
+                public void update(Node node) {
+                    if (!node.mDestroyed) {
+                        node.updateUmbrellaBounds();
+                    }
+                }
+            });
+
+    /**
      * After all world transforms are finished updating, update the umbrella bounding
      * boxes of all nodes, starting at the top of the tree.
+     * <p>
+     * When invoked on the main thread the update is deferred and coalesced: any number of calls
+     * made before the main thread next goes idle result in a single update per root. The only
+     * consumers of the umbrella bounds on the application side are {@link #getBoundingBox()} and
+     * {@link #getBoundingBoxLocal()}, and both perform any pending update before reading. On any
+     * other thread the update is performed immediately, as it always has been.
      */
     protected void updateAllUmbrellaBounds() {
         PortalScene root = getParentPortalScene();
-        if (root == null) {
-            this.updateUmbrellaBounds();
+        Node target = (root == null) ? this : root;
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sUmbrellaBoundsUpdater.request(target);
         } else {
-            root.updateUmbrellaBounds();
+            target.updateUmbrellaBounds();
+        }
+    }
+
+    /**
+     * Perform any umbrella bounds update deferred by {@link #updateAllUmbrellaBounds()}, so that
+     * the bounds about to be read reflect every change made so far. Deferred updates only
+     * originate on the main thread, so only the main thread performs them: walking the scene
+     * graph from another thread while the main thread may be modifying it is not safe.
+     */
+    private static void flushUmbrellaBounds() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sUmbrellaBoundsUpdater.flush();
         }
     }
 

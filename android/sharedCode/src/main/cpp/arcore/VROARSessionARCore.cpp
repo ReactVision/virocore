@@ -474,6 +474,7 @@ bool VROARSessionARCore::updateARCoreConfig() {
   arcore::Config *config =
       _session->createConfig(effectiveLightingMode, effectivePlaneFindingMode, _updateMode,
                              effectiveCloudAnchorMode, _focusMode, effectiveDepthMode, effectiveSemanticMode, effectiveGeospatialMode);
+  config->setTorchEnabled(_torchEnabled && !_frontCameraEnabled);
 
   if (getImageTrackingImpl() == VROImageTrackingImpl::ARCore &&
       _currentARCoreImageDatabase) {
@@ -523,6 +524,7 @@ bool VROARSessionARCore::updateARCoreConfig() {
                                _planeFindingMode, _updateMode,
                                arcore::CloudAnchorMode::Disabled, _focusMode, effectiveDepthMode,
                                effectiveSemanticMode, effectiveGeospatialMode);
+    backConfig->setTorchEnabled(_torchEnabled);
     status = _session->configure(backConfig);
     delete (backConfig);
     if (status == arcore::ConfigStatus::Success) {
@@ -1034,6 +1036,7 @@ std::unique_ptr<VROARFrame> &VROARSessionARCore::updateFrame() {
   if (isSemanticModeEnabled()) {
       updateSemanticTexture();
   }
+  updateCaptureConditions(arFrame);
   if (_recordingStatus == VROARRecordingStatus::Recording && _recordingJavaCallback) {
       recordFrameForRecording(arFrame);
   }
@@ -3189,6 +3192,17 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
                       isDepthModeEnabled() &&
                       _session->isDepthModeSupported(arcore::DepthMode::Automatic);
     _lastRecordedDepthTimestampNs = -1;
+    // The torch needs a reconfigure (a pause and resume of ARCore), so it is set once,
+    // here, before the first recorded frame. ARCore has no exposure control, so
+    // config.maxExposureSeconds is not honoured on Android.
+    _recordingTorch = config.torch && !_frontCameraEnabled && _session != nullptr;
+    if (_recordingTorch && !_torchEnabled) {
+        _torchEnabled = true;
+        updateARCoreConfig();
+    }
+    if (config.maxExposureSeconds > 0) {
+        pinfo("VROARSessionARCore: ARCore cannot cap the exposure, recording with the camera's own");
+    }
     _recordingStatus = VROARRecordingStatus::Recording;
     if (onSuccess) {
         onSuccess();
@@ -3204,6 +3218,11 @@ void VROARSessionARCore::stopRecording(std::function<void(const VROARRecordingRe
     _recordingStatus = VROARRecordingStatus::None;
     _recordingDepth = false;
     setRecordingJavaCallback(nullptr);
+    if (_recordingTorch) {
+        _recordingTorch = false;
+        _torchEnabled = false;
+        updateARCoreConfig();
+    }
     if (onStopped) {
         VROARRecordingResult result;
         if (status == VROARRecordingStatus::Recording) {
@@ -3218,6 +3237,41 @@ void VROARSessionARCore::stopRecording(std::function<void(const VROARRecordingRe
 
 VROARRecordingStatus VROARSessionARCore::getRecordingStatus() const {
     return _recordingStatus;
+}
+
+VROARCaptureConditions VROARSessionARCore::getCaptureConditions() const {
+    std::lock_guard<std::mutex> lock(_captureMutex);
+    return _captureMonitor.getConditions();
+}
+
+void VROARSessionARCore::updateCaptureConditions(VROARFrameARCore *arFrame) {
+    int64_t exposureNs = -1;
+    int32_t iso = -1;
+    _frame->getExposure(&exposureNs, &iso);
+    _frameExposureSeconds = exposureNs > 0 ? exposureNs / 1e9 : -1;
+    _frameIso = iso > 0 ? iso : -1;
+    // Pixel intensity is only defined in ambient-intensity mode; HDR leaves it at 0
+    float light = _lightingMode == arcore::LightingMode::AmbientIntensity ? arFrame->getAmbientLightIntensity() : -1;
+    _frameLight = light > 0 ? light : -1;
+
+    std::shared_ptr<VROARCamera> camera = arFrame->getCamera();
+    VROARTrackingState state = camera->getTrackingState();
+    _frameTrackingState = state == VROARTrackingState::Normal ? 0 :
+                          state == VROARTrackingState::Limited ? 1 : 2;
+    _frameTrackingReason = _frameTrackingState == 0 ? 0 : (int) _frame->getTrackingFailureReason();
+
+    float fx = 0, fy = 0, cx = 0, cy = 0;
+    std::shared_ptr<VROARCameraARCore> cameraARCore = std::dynamic_pointer_cast<VROARCameraARCore>(camera);
+    if (cameraARCore) {
+        cameraARCore->getImageIntrinsics(&fx, &fy, &cx, &cy);
+    }
+    int width = 0, height = 0;
+    _frame->getImageDimensions(&width, &height);
+
+    std::lock_guard<std::mutex> lock(_captureMutex);
+    _captureMonitor.update(_frame->getTimestampNs() / 1e9, camera->getRotation(), fx, width,
+                           _frameExposureSeconds, _frameIso, _frameLight, false,
+                           _frameTrackingState == 0);
 }
 
 void VROARSessionARCore::setRecordingJavaCallback(jobject javaARScene) {
@@ -3344,10 +3398,20 @@ void VROARSessionARCore::recordFrameForRecording(VROARFrameARCore *arFrame) {
         env->SetIntArrayRegion(depthDimsArr, 0, 2, depthDims);
     }
 
+    // conditions = [exposure seconds, ISO, pixel intensity, tracking state (0 normal,
+    // 1 limited, 2 not available), arcore::TrackingFailureReason]; -1 where unknown.
+    // Set by updateCaptureConditions() for this same frame.
+    jdouble conditions[5] = { _frameExposureSeconds, _frameIso, _frameLight,
+                              (double) _frameTrackingState, (double) _frameTrackingReason };
+    jdoubleArray conditionsArr = env->NewDoubleArray(5);
+    env->SetDoubleArrayRegion(conditionsArr, 0, 5, conditions);
+
     VROPlatformCallHostFunction(_recordingJavaCallback, "onRecordingFrame",
-                                "([B[B[B[IJ[F[D[B[B[IJ)V",
+                                "([B[B[B[IJ[F[D[B[B[IJ[D)V",
                                 yArr, uArr, vArr, dimsArr, (jlong) timestampNs, poseArr, geoArr,
-                                depthArr, confidenceArr, depthDimsArr, (jlong) depthTimestampNs);
+                                depthArr, confidenceArr, depthDimsArr, (jlong) depthTimestampNs,
+                                conditionsArr);
+    env->DeleteLocalRef(conditionsArr);
 
     if (depthArr) {
         env->DeleteLocalRef(depthArr);

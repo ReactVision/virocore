@@ -184,8 +184,11 @@ void VROFBXLoader::injectFBX(std::shared_ptr<VRONode> fbxNode,
                              std::function<void(std::shared_ptr<VRONode> node, bool success)> onFinish) {
     if (fbxNode) {
         // The top-level fbxNode is a dummy; all of the data is stored in the children, so we
-        // simply transfer those children over to the destination node
+        // simply transfer those children over to the destination node. Each is captured as
+        // it loaded first (skeletons in the first frame of their first animation): that is
+        // the rest pose a reset returns the model to.
         for (std::shared_ptr<VRONode> child : fbxNode->getChildNodes()) {
+            child->captureRestPose(true);
             node->addChildNode(child);
         }
         

@@ -678,6 +678,15 @@ VROVector3f VROParticleEmitter::getExplosionInitialVel(VROVector3f particlePosit
 
     // Calculate applied impulse, that has an inverse square relationship to distance.
     float distance = particlePosition.distance(_explosionCenter);
+    if (distance < 1e-6f) {
+        // A particle on the explosion centre (the default point volume with the default centre)
+        // has no direction, and dividing by its distance would make every position NaN. Send it
+        // a random way at the speed it would have one metre out.
+        float theta = 6.282 * random(0, 1);
+        float phi = acos(2 * random(0, 1) - 1.0);
+        VROVector3f direction(cos(theta) * sin(phi), sin(theta) * sin(phi), cos(phi));
+        return direction * _impulseExplosionMagnitude / kAssumedParticleMass;
+    }
     float invDistance = 1.0f / distance;
     float impulseMag = _impulseExplosionMagnitude * invDistance * invDistance;
 

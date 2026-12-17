@@ -57,6 +57,7 @@
 #include "VROInstancedUBO.h"
 #include "VROPlatformUtil.h"
 #include "VROMorpher.h"
+#include "VROSkeleton.h"
 
 // Opacity below which a node is considered hidden
 static const float kHiddenOpacityThreshold = 0.02;
@@ -1562,6 +1563,68 @@ std::set<std::shared_ptr<VROMorpher>> VRONode::getMorphers(bool recursive) {
     return result;
 }
 
+#pragma mark - Rest Pose
+
+void VRONode::captureRestPose(bool recursive) {
+    passert_thread(__func__);
+    VRONodeRestPose pose;
+    pose.position = _position;
+    pose.scale = _scale;
+    pose.rotation = _rotation;
+    pose.euler = _euler;
+    _restPose = pose;
+
+    if (_geometry) {
+        const std::shared_ptr<VROSkinner> &skinner = _geometry->getSkinner();
+        if (skinner && skinner->getSkeleton()) {
+            skinner->getSkeleton()->captureRestPose();
+        }
+        for (auto &kv : _geometry->getMorphers()) {
+            kv.second->captureRestWeights();
+        }
+    }
+
+    if (recursive) {
+        for (std::shared_ptr<VRONode> &child : _subnodes) {
+            child->captureRestPose(true);
+        }
+    }
+}
+
+void VRONode::resetToRestPose() {
+    passert_thread(__func__);
+    if (_restPose) {
+        // Written directly, as an animation's last frame writes them: no transaction is
+        // opened, so nothing animates back.
+        _position = _restPose->position;
+        _scale = _restPose->scale;
+        _rotation = _restPose->rotation;
+        _euler = _restPose->euler;
+        notifyTransformUpdate(true);
+    }
+
+    if (_geometry) {
+        const std::shared_ptr<VROSkinner> &skinner = _geometry->getSkinner();
+        if (skinner && skinner->getSkeleton()) {
+            skinner->getSkeleton()->resetToRestPose();
+        }
+        for (auto &kv : _geometry->getMorphers()) {
+            kv.second->resetToRestWeights();
+        }
+    }
+
+    for (std::shared_ptr<VRONode> &child : _subnodes) {
+        if (child->hasRestPose()) {
+            child->resetToRestPose();
+        }
+    }
+}
+
+void VRONode::clearRestPose() {
+    passert_thread(__func__);
+    _restPose = std::experimental::nullopt;
+}
+
 #pragma mark - Hit Testing
 
 VROBoundingBox VRONode::getBoundingBox() const {
@@ -1580,6 +1643,12 @@ std::vector<VROHitTestResult> VRONode::hitTest(const VROCamera &camera, VROVecto
     VROMatrix4f identity;
     hitTest(camera, origin, ray, boundsOnly, results);
     return results;
+}
+
+static bool hasRotation(const VROMatrix4f &m) {
+    const float epsilon = 1e-5f;
+    return fabsf(m[1]) > epsilon || fabsf(m[2]) > epsilon || fabsf(m[4]) > epsilon ||
+           fabsf(m[6]) > epsilon || fabsf(m[8]) > epsilon || fabsf(m[9]) > epsilon;
 }
 
 void VRONode::hitTest(const VROCamera &camera, VROVector3f origin, VROVector3f ray, bool boundsOnly,
@@ -1608,7 +1677,23 @@ void VRONode::hitTest(const VROCamera &camera, VROVector3f origin, VROVector3f r
     if (_geometry && _computedOpacity > kHiddenOpacityThreshold && _visible) {
         VROVector3f intPt;
         if (getBoundingBox().intersectsRay(ray, origin, &intPt)) {
-            if (boundsOnly || hitTestGeometry(origin, ray, transform, &intPt)) {
+            bool hit = true;
+            if (!boundsOnly) {
+                hit = hitTestGeometry(origin, ray, transform, &intPt);
+            } else if (_geometry->getInstancedUBO() == nullptr && hasRotation(_worldTransform)) {
+                // The world box of a rotated node is the axis-aligned box around its rotated corners: much
+                // larger than the node, and nearer the camera than what sits in front of it, so it took taps
+                // meant for that. Test the geometry's own box, with the ray taken into the node's space.
+                VROMatrix4f inverse = _worldTransform.invert();
+                VROVector3f localOrigin = inverse.multiply(origin);
+                VROVector3f localRay = inverse.multiply(origin + ray) - localOrigin;
+                VROVector3f localPt;
+                hit = _geometryBoundingBox.intersectsRay(localRay, localOrigin, &localPt);
+                if (hit) {
+                    intPt = _worldTransform.multiply(localPt);
+                }
+            }
+            if (hit) {
                 results.push_back( {std::static_pointer_cast<VRONode>(shared_from_this()),
                                     intPt,
                                     origin.distance(intPt), false,
@@ -1625,8 +1710,15 @@ void VRONode::hitTest(const VROCamera &camera, VROVector3f origin, VROVector3f r
 bool VRONode::hitTestGeometry(VROVector3f origin, VROVector3f ray,
                               VROMatrix4f transform, VROVector3f *intPt) {
     passert_thread(__func__);
-    std::shared_ptr<VROGeometrySource> vertexSource = _geometry->getGeometrySourcesForSemantic(VROGeometrySourceSemantic::Vertex).front();
-    
+    // A geometry with no vertex source (an empty model part, a text not yet laid out) has
+    // no triangles to hit; front() on the empty vector crashed the hit test.
+    std::vector<std::shared_ptr<VROGeometrySource>> vertexSources =
+        _geometry->getGeometrySourcesForSemantic(VROGeometrySourceSemantic::Vertex);
+    if (vertexSources.empty()) {
+        return false;
+    }
+    std::shared_ptr<VROGeometrySource> vertexSource = vertexSources.front();
+
     bool hit = false;
     float currentDistance = FLT_MAX;
     std::string tag = getTag();

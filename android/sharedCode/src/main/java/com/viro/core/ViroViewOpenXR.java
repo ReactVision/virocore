@@ -37,10 +37,15 @@ import android.os.Handler;
 import android.os.Looper;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * ViroViewOpenXR is a {@link ViroView} for rendering content in stereo VR on Meta Quest
@@ -113,11 +118,16 @@ public class ViroViewOpenXR extends ViroView {
 
     private AssetManager mAssetManager;
     private OpenXRRenderCommandQueue mRenderQueue = new OpenXRRenderCommandQueue();
+
+    // Space Setup requests not yet answered; see requestSpaceSetup.
+    private final Set<SpaceSetupRequest> mSpaceSetupRequests =
+            Collections.synchronizedSet(new HashSet<SpaceSetupRequest>());
     private List<FrameListener> mFrameListeners = new CopyOnWriteArrayList<>();
     private PlatformUtil mPlatformUtil;
     private StartupListener mStartupListener;
     private volatile InputFocusListener mInputFocusListener;
     private volatile RoomMoveListener mRoomMoveListener;
+    private volatile HandUpdateListener mHandUpdateListener;
     private Application mApplication; // for unregistering ActivityLifecycleCallbacks
     private boolean mResumed = false;  // tracks renderer.onResume / onPause balance
     private ViroMediaRecorder mMediaRecorder; // lazily created; see getRecorder()
@@ -129,9 +139,11 @@ public class ViroViewOpenXR extends ViroView {
     // Boolean (nullable) so "never set" is distinguishable from "set to false".
     private Boolean mPendingPassthroughEnabled = null;
     private Boolean mPendingHandTrackingEnabled = null;
+    private boolean mHandUpdateEnabled = false;
     // {opacity, edgeR, edgeG, edgeB, edgeA} or null if never set.
     private float[] mPendingPassthroughStyle = null;
     private Boolean mPendingHandOcclusionEnabled = null;
+    private Boolean mPendingHandOutlineEnabled = null;
     private Boolean mPendingHandOcclusionUseMesh = null;
     private Float mPendingHandOcclusionInflateMm = null;
 
@@ -255,6 +267,9 @@ public class ViroViewOpenXR extends ViroView {
         if (mPendingHandTrackingEnabled != null) {
             mNativeRenderer.setHandTrackingEnabled(mPendingHandTrackingEnabled);
         }
+        if (mHandUpdateEnabled) {
+            mNativeRenderer.setHandUpdateEnabled(true);
+        }
         if (mPendingPassthroughStyle != null) {
             float[] s = mPendingPassthroughStyle;
             mNativeRenderer.setPassthroughStyle(s[0], s[1], s[2], s[3], s[4]);
@@ -267,6 +282,9 @@ public class ViroViewOpenXR extends ViroView {
         }
         if (mPendingHandOcclusionEnabled != null) {
             mNativeRenderer.setHandOcclusionEnabled(mPendingHandOcclusionEnabled);
+        }
+        if (mPendingHandOutlineEnabled != null) {
+            mNativeRenderer.setHandOutlineEnabled(mPendingHandOutlineEnabled);
         }
 
         // Notify caller that the renderer is ready. Posted async to keep the
@@ -419,6 +437,62 @@ public class ViroViewOpenXR extends ViroView {
     }
 
     /**
+     * Ask Horizon OS to run Space Setup (XR_FB_scene_capture), so the wearer can
+     * capture the room model that Quest planes come from. Make the request on a
+     * user action, and say first why the app wants it.
+     * <p>
+     * The listener is told once, on the UI thread, how it ended (see
+     * {@link SpaceSetupListener}): {@code STATUS_UNSUPPORTED} when the runtime does not
+     * offer the extension, the scene has no room-model session, or the renderer has not
+     * started; {@code STATUS_BUSY} while an earlier request is still waiting;
+     * {@code STATUS_FAILED} with the {@code XrResult} when the wearer cancels or the
+     * runtime refuses; {@code STATUS_COMPLETED} when Space Setup finished. When it has,
+     * the room is queried again at once, and new planes reach the scene's anchor
+     * callbacks without waiting for the periodic query. A request still waiting when
+     * this view is disposed is answered {@code STATUS_FAILED} with
+     * {@link SpaceSetupListener#XR_ERROR_SESSION_LOST}.
+     * <p>
+     * The listener is held strongly until it is answered.
+     *
+     * @param listener told how the request ended.
+     */
+    public void requestSpaceSetup(SpaceSetupListener listener) {
+        SpaceSetupRequest request = new SpaceSetupRequest(listener);
+        if (mDestroyed || mNativeRenderer == null) {
+            request.onSpaceSetupResult(SpaceSetupListener.STATUS_UNSUPPORTED, 0);
+            return;
+        }
+        mSpaceSetupRequests.add(request);
+        mNativeRenderer.requestSpaceSetup(request);
+    }
+
+    /**
+     * One request on its way through native. Answers its listener once, on the UI
+     * thread, whichever of native or {@link #dispose()} answers first.
+     */
+    private final class SpaceSetupRequest implements SpaceSetupListener {
+        private final SpaceSetupListener mListener;
+        private final AtomicBoolean mAnswered = new AtomicBoolean(false);
+
+        SpaceSetupRequest(SpaceSetupListener listener) {
+            mListener = listener;
+        }
+
+        @Override
+        public void onSpaceSetupResult(int status, int xrResult) {
+            if (!mAnswered.compareAndSet(false, true)) {
+                return;
+            }
+            mSpaceSetupRequests.remove(this);
+            if (mListener == null) {
+                return;
+            }
+            new Handler(Looper.getMainLooper()).post(
+                    () -> mListener.onSpaceSetupResult(status, xrResult));
+        }
+    }
+
+    /**
      * Enable or disable XR_FB_passthrough mixed-reality mode.
      * On Quest 3 / Quest Pro the camera feed is shown behind virtual content.
      * On Quest 2 the feed is grayscale. No-op on devices that do not support
@@ -476,6 +550,20 @@ public class ViroViewOpenXR extends ViroView {
         mPendingHandOcclusionEnabled = enabled;
         if (mNativeRenderer != null) {
             mNativeRenderer.setHandOcclusionEnabled(enabled);
+        }
+    }
+
+    /**
+     * Draw the user's hands as a white outline over virtual content in
+     * passthrough, so a hand behind a panel still shows, as Horizon OS does over
+     * its own panels. Off by default. Only takes effect while passthrough and
+     * hand tracking are both enabled. Independent of hand occlusion; uses the
+     * same hand geometry. Can be toggled at runtime.
+     */
+    public void setHandOutlineEnabled(boolean enabled) {
+        mPendingHandOutlineEnabled = enabled;
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setHandOutlineEnabled(enabled);
         }
     }
 
@@ -574,6 +662,7 @@ public class ViroViewOpenXR extends ViroView {
                 return null;
             }
             mMediaRecorder = new ViroMediaRecorder(getContext(), mNativeRenderer, width, height);
+            mMediaRecorder.setHeadsetPassthrough(getContext(), mNativeRenderer);
         }
         return mMediaRecorder;
     }
@@ -584,6 +673,10 @@ public class ViroViewOpenXR extends ViroView {
             return;
         }
         super.setScene(scene);
+        if (scene instanceof ARScene) {
+            // Image targets and recording read the passthrough camera, which needs a context.
+            ((ARScene) scene).setHeadsetContext(getContext());
+        }
         // If the renderer is not yet initialized (waiting for host Activity to
         // resume), the scene is applied later inside initRenderer().
         if (mNativeRenderer != null) {
@@ -745,6 +838,13 @@ public class ViroViewOpenXR extends ViroView {
             mApplication = null;
         }
         super.dispose();
+        // Destroying the renderer answers a request the session was waiting on.
+        // One still queued for the renderer thread never reached the session, so
+        // it is answered here; a request native already answered ignores this.
+        for (SpaceSetupRequest request : new ArrayList<>(mSpaceSetupRequests)) {
+            request.onSpaceSetupResult(SpaceSetupListener.STATUS_FAILED,
+                    SpaceSetupListener.XR_ERROR_SESSION_LOST);
+        }
     }
 
     // ── Input ─────────────────────────────────────────────────────────────────────
@@ -845,6 +945,55 @@ public class ViroViewOpenXR extends ViroView {
 
     public void setRoomMoveListener(RoomMoveListener listener) {
         mRoomMoveListener = listener;
+    }
+
+    /**
+     * Called by native code on the UI thread with the newest hand joints, at
+     * most 30 times a second. A hand that is not tracked is null.
+     *
+     * @hide
+     */
+    void onNativeHandUpdate(float[] left, float[] right) {
+        HandUpdateListener listener = mHandUpdateListener;
+        if (listener != null) {
+            listener.onHandUpdate(left, right);
+        }
+    }
+
+    /**
+     * Told on the UI thread where the tracked hands' joints are, at most 30
+     * times a second while either hand is tracked, and once when neither is
+     * any longer. Updates the UI thread has not taken yet are replaced by the
+     * newest, never queued.
+     * <p>
+     * A hand that is not tracked is null. A tracked hand is {@link #HAND_JOINT_COUNT}
+     * joints in XR_EXT_hand_tracking order from the wrist (wrist; thumb
+     * metacarpal, proximal, distal, tip; then index, middle, ring and little
+     * metacarpal, proximal, intermediate, distal, tip; the palm is left out),
+     * each as x, y, z in metres in scene coordinates and its radius in metres:
+     * {@link #HAND_JOINT_COUNT} times 4 floats.
+     */
+    public interface HandUpdateListener {
+        void onHandUpdate(float[] left, float[] right);
+    }
+
+    /** Joints in each hand of a {@link HandUpdateListener} update. */
+    public static final int HAND_JOINT_COUNT = 25;
+
+    /**
+     * Set the listener for hand joints, or null to stop them. While no listener
+     * is set the renderer neither copies nor sends any joints.
+     */
+    public void setHandUpdateListener(HandUpdateListener listener) {
+        mHandUpdateListener = listener;
+        boolean enabled = listener != null;
+        if (enabled == mHandUpdateEnabled) {
+            return;
+        }
+        mHandUpdateEnabled = enabled;
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setHandUpdateEnabled(enabled);
+        }
     }
 
     /**

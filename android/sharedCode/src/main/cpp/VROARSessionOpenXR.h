@@ -27,6 +27,8 @@
 #define ANDROID_VROARSESSIONOPENXR_H
 
 #include <map>
+#include <functional>
+#include <mutex>
 #include <memory>
 #include <chrono>
 #include <vector>
@@ -61,6 +63,47 @@ public:
      */
     bool initSceneDetection(XrInstance instance, XrSession session, XrSpace baseSpace);
 
+    // ── Space Setup (XR_FB_scene_capture) ──────────────────────────────────────
+    /*
+     What a Space Setup request came to. The values cross JNI as ints
+     (com.viro.core.SpaceSetupListener), so they are fixed.
+     */
+    enum class SceneCaptureStatus : int {
+        Completed   = 0,  // the completion event carried XR_SUCCESS
+        Failed      = 1,  // the call or the completion event carried another XrResult
+        Unsupported = 2,  // no XR_FB_scene_capture, or no session
+        Busy        = 3,  // a request from this session is already waiting
+    };
+    using SceneCaptureCallback = std::function<void(SceneCaptureStatus status, int xrResult)>;
+
+    /*
+     Load xrRequestSceneCaptureFB. Call after initSceneDetection(), and only when
+     the renderer enabled XR_FB_scene_capture at instance creation: the runtime
+     refuses the function otherwise. Returns false if it could not be loaded.
+     */
+    bool initSceneCapture();
+
+    /* True when a Space Setup request can be made. */
+    bool supportsSceneCapture() const {
+        return _pfnRequestSceneCapture != nullptr && _session != XR_NULL_HANDLE;
+    }
+
+    /*
+     Ask Horizon OS to run Space Setup. The callback is answered exactly once:
+     at once with Unsupported, Busy or Failed (the call itself failed), or later
+     from onSpatialEvent() when XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB
+     arrives, or with Failed and XR_ERROR_SESSION_LOST if the session is torn
+     down first. The callback is held by value (strongly) until then. When the
+     request completes the room is queried again on the next frame rather than
+     at the next 5 s tick, so new planes reach the scene at once. Render thread.
+     */
+    void requestSceneCapture(SceneCaptureCallback callback);
+
+    /* Answer a waiting Space Setup request with Failed and `reason`, if there is one. */
+    void abandonSceneCapture(XrResult reason);
+
+    /* True if either plane source initialised. */
+
     /*
      Load XR_ANDROID_trackables entry points and create a plane tracker. Returns false
      if the extension or tracker is unavailable. Android XR tracks planes continuously
@@ -93,6 +136,20 @@ public:
 
     /* The renderer replaced the base space (an app's recentre): room planes are located again in it. */
     void replaceBaseSpace(XrSpace baseSpace);
+
+    /*
+     Where the head was at a CLOCK_MONOTONIC time, in the session's world:
+     out = [qx, qy, qz, qw, px, py, pz]. Set by the renderer, which owns the
+     spaces; recording uses it to pose passthrough camera frames.
+     */
+    void setHeadLocator(std::function<bool(int64_t, float *)> locator) {
+        std::lock_guard<std::mutex> lock(_headLocatorMutex);
+        _headLocator = std::move(locator);
+    }
+    bool locateHeadAtMonotonicNs(int64_t monotonicNs, float out[7]) {
+        std::lock_guard<std::mutex> lock(_headLocatorMutex);
+        return _headLocator && _headLocator(monotonicNs, out);
+    }
 
     // ── Hit testing ────────────────────────────────────────────────────────────
     /*
@@ -146,8 +203,20 @@ public:
     void setNumberOfTrackedImages(int numImages) override {}
     void loadARImageDatabase(std::shared_ptr<VROARImageDatabase> db) override {}
     void unloadARImageDatabase() override {}
-    void addARImageTarget(std::shared_ptr<VROARImageTarget> target) override {}
-    void removeARImageTarget(std::shared_ptr<VROARImageTarget> target) override {}
+    void addARImageTarget(std::shared_ptr<VROARImageTarget> target) override;
+    void removeARImageTarget(std::shared_ptr<VROARImageTarget> target) override;
+
+    /*
+     Image targets from the passthrough camera. The headset's runtime tracks no
+     images, so each frame the camera delivers (on its own thread) is searched
+     for every target, and a found target becomes or moves its image anchor.
+     y is the frame's luma plane; cameraPose is [qx, qy, qz, qw, px, py, pz] in
+     the session's world with GL camera axes, intrinsics in frame pixels.
+     Returns how many targets were found.
+     */
+    int processCameraFrame(const uint8_t *y, int width, int height, int stride,
+                           const float cameraPose[7], float fx, float fy, float cx, float cy);
+    bool hasImageTargets() const;
     void addARObjectTarget(std::shared_ptr<VROARObjectTarget> target) override {}
     void removeARObjectTarget(std::shared_ptr<VROARObjectTarget> target) override {}
     void hostCloudAnchor(std::shared_ptr<VROARAnchor> anchor, int ttlDays,
@@ -170,6 +239,11 @@ public:
 private:
 
     // ── OpenXR handles (not owned — owned by VROSceneRendererOpenXR) ───────────
+    struct ImageTargetState;
+    std::vector<std::shared_ptr<ImageTargetState>> _imageTargets;
+    mutable std::mutex _imageTargetsMutex;
+    std::function<bool(int64_t, float *)> _headLocator;
+    std::mutex _headLocatorMutex;
     XrInstance _instance    = XR_NULL_HANDLE;
     XrSession  _session     = XR_NULL_HANDLE;
     XrSpace    _baseSpace    = XR_NULL_HANDLE;
@@ -201,6 +275,14 @@ private:
     std::chrono::steady_clock::time_point _lastSceneQuery;
     bool                _sceneDiagLogged = false;  // one-shot per-space diagnostics
     std::set<uint64_t>  _locatableRequested;       // spaces we've asked to enable LOCATABLE on
+
+    // ── XR_FB_scene_capture (Space Setup on request) ───────────────────────────
+    // One request at a time: the completion event carries the request id, and a
+    // second Space Setup while one is open has nothing to add.
+    PFN_xrRequestSceneCaptureFB _pfnRequestSceneCapture = nullptr;
+    bool                 _sceneCapturePending   = false;
+    XrAsyncRequestIdFB   _sceneCaptureRequestId = 0;
+    SceneCaptureCallback _sceneCaptureCallback;  // strong: answered exactly once
 
     // ── XR_ANDROID_trackables ──────────────────────────────────────────────────
     XrTrackableTrackerANDROID _trackablePlaneTracker = XR_NULL_HANDLE;

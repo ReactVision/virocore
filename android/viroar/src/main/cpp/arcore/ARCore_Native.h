@@ -20,6 +20,7 @@ namespace arcore {
         virtual ~ConfigNative();
         virtual void setAugmentedImageDatabase(AugmentedImageDatabase *database);
         virtual void setAugmentedFaceMode(bool enabled);
+        virtual void setTorchEnabled(bool enabled);
         ArConfig *_config;
         ArSession *_session;
     };
@@ -175,6 +176,7 @@ namespace arcore {
         virtual TrackingState getTrackingState();
         virtual TrackingFailureReason getTrackingFailureReason();
         virtual void getLightEstimate(LightEstimate *outLightEstimate);
+        virtual bool getExposure(int64_t *outExposureNs, int32_t *outIso);
         virtual bool hasDisplayGeometryChanged();
         virtual void hitTest(float x, float y, HitResultList *outList);
         virtual void hitTest(float px, float py, float pz, float qx, float qy, float qz, HitResultList *outList);

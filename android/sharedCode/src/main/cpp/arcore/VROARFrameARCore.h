@@ -74,6 +74,7 @@ public:
     bool hasDepthData() const override;
     int getDepthImageWidth() const override;
     int getDepthImageHeight() const override;
+    bool getDepthMap(VROARDepthMap *out) override;
 
     /*
      * Scene Semantics methods.

@@ -130,6 +130,9 @@ bool VROAVRecorderAndroid::onRenderedFrameTexture(std::shared_ptr<VRORenderTarge
         // gamma-encode them before the encoder reads the surface, otherwise recorded video
         // is noticeably darker than the live view. In non-linear mode the framebuffer is
         // already sRGB-encoded and can be blit straight through.
+        // On a headset with passthrough, the room goes down first; the scene blends over it.
+        drawPassthroughBackground(driver);
+
         if (driver->getColorRenderingMode() == VROColorRenderingMode::Linear) {
             getGammaPostProcess(driver)->blit({ input->getTexture(0) }, driver);
         } else {
@@ -252,4 +255,146 @@ std::shared_ptr<VROImagePostProcess> VROAVRecorderAndroid::getGammaPostProcess(s
     }
 
     return _gammaPostProcess;
+}
+// ──────────────────────────────────────────────────────────────────────────────
+// Passthrough background (headset recordings)
+// ──────────────────────────────────────────────────────────────────────────────
+
+void VROAVRecorderAndroid::setPassthroughBackground(const uint8_t *y, const uint8_t *uv,
+                                                    int width, int height, const float H[9]) {
+    std::lock_guard<std::mutex> lock(_backgroundMutex);
+    if (!y || !uv || width <= 0 || height <= 0) {
+        _hasBackground = false;
+        return;
+    }
+    _backgroundY.assign(y, y + (size_t) width * height);
+    _backgroundUV.assign(uv, uv + (size_t) (width / 2) * (height / 2) * 2);
+    _backgroundWidth = width;
+    _backgroundHeight = height;
+    memcpy(_backgroundH, H, sizeof(_backgroundH));
+    _backgroundFresh = true;
+    _hasBackground = true;
+}
+
+namespace {
+GLuint compileBackgroundShader(GLenum type, const char *src) {
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+        pwarn("Passthrough background shader failed: %s", log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+}  // namespace
+
+void VROAVRecorderAndroid::drawPassthroughBackground(std::shared_ptr<VRODriver> driver) {
+    std::lock_guard<std::mutex> lock(_backgroundMutex);
+    if (!_hasBackground) {
+        return;
+    }
+    if (_backgroundProgram == 0) {
+        static const char *vs =
+            "#version 300 es\n"
+            "out vec2 v_ndc;\n"
+            "void main() {\n"
+            "  vec2 p = vec2(float((gl_VertexID & 1) * 2 - 1), float((gl_VertexID >> 1) * 2 - 1));\n"
+            "  v_ndc = p;\n"
+            "  gl_Position = vec4(p, 0.0, 1.0);\n"
+            "}\n";
+        static const char *fs =
+            "#version 300 es\n"
+            "precision highp float;\n"
+            "in vec2 v_ndc;\n"
+            "uniform mat3 u_H;\n"
+            "uniform sampler2D u_y;\n"
+            "uniform sampler2D u_uv;\n"
+            "out vec4 o;\n"
+            "void main() {\n"
+            "  vec3 h = u_H * vec3(v_ndc, 1.0);\n"
+            "  vec2 uv = h.xy / h.z;\n"
+            "  if (h.z <= 0.0 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {\n"
+            "    o = vec4(0.0, 0.0, 0.0, 1.0);\n"
+            "    return;\n"
+            "  }\n"
+            "  float y = texture(u_y, uv).r;\n"
+            "  vec2 c = texture(u_uv, uv).rg - 0.5;\n"
+            "  o = vec4(y + 1.402 * c.y, y - 0.344 * c.x - 0.714 * c.y, y + 1.772 * c.x, 1.0);\n"
+            "}\n";
+        GLuint v = compileBackgroundShader(GL_VERTEX_SHADER, vs);
+        GLuint f = compileBackgroundShader(GL_FRAGMENT_SHADER, fs);
+        if (!v || !f) {
+            _hasBackground = false;   // do not try every frame
+            return;
+        }
+        _backgroundProgram = glCreateProgram();
+        glAttachShader(_backgroundProgram, v);
+        glAttachShader(_backgroundProgram, f);
+        glLinkProgram(_backgroundProgram);
+        glDeleteShader(v);
+        glDeleteShader(f);
+        GLint linked = 0;
+        glGetProgramiv(_backgroundProgram, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            pwarn("Passthrough background program failed to link");
+            glDeleteProgram(_backgroundProgram);
+            _backgroundProgram = 0;
+            _hasBackground = false;
+            return;
+        }
+        glUseProgram(_backgroundProgram);
+        glUniform1i(glGetUniformLocation(_backgroundProgram, "u_y"), 0);
+        glUniform1i(glGetUniformLocation(_backgroundProgram, "u_uv"), 1);
+        _backgroundHLoc = glGetUniformLocation(_backgroundProgram, "u_H");
+        glGenTextures(1, &_backgroundYTex);
+        glGenTextures(1, &_backgroundUVTex);
+        for (GLuint t : {_backgroundYTex, _backgroundUVTex}) {
+            glBindTexture(GL_TEXTURE_2D, t);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+        _backgroundFresh = true;
+    }
+
+    // Through the driver, so its cached state stays true.
+    driver->setBlendingMode(VROBlendMode::None);
+    driver->setDepthReadingEnabled(false);
+    driver->setDepthWritingEnabled(false);
+    driver->setCullMode(VROCullMode::None);
+
+    GLint vao = 0;
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glBindVertexArray(0);
+    glUseProgram(_backgroundProgram);
+    glUniformMatrix3fv(_backgroundHLoc, 1, GL_TRUE, _backgroundH);   // H is row-major
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, _backgroundYTex);
+    if (_backgroundFresh) {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, _backgroundWidth, _backgroundHeight, 0, GL_RED,
+                     GL_UNSIGNED_BYTE, _backgroundY.data());
+    }
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, _backgroundUVTex);
+    if (_backgroundFresh) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, _backgroundWidth / 2, _backgroundHeight / 2, 0, GL_RG,
+                     GL_UNSIGNED_BYTE, _backgroundUV.data());
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        _backgroundFresh = false;
+    }
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glBindVertexArray((GLuint) vao);
+    glActiveTexture(GL_TEXTURE0);
+    // Shader and texture bindings changed behind the driver's back.
+    std::static_pointer_cast<VRODriverOpenGL>(driver)->invalidateGLStateCache();
 }

@@ -46,6 +46,7 @@
 #include "VROARImageTargetAndroid.h"
 #include "arcore/ARUtils_JNI.h"
 #include "VROARFrame.h"
+#include "VROARSessionOpenXR.h"
 
 #if VRO_PLATFORM_ANDROID
 #define VRO_METHOD(return_type, method_name) \
@@ -1870,7 +1871,9 @@ VRO_METHOD(void, nativeHostCloudAnchor)(VRO_ARGS
 VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
                                        VRO_REF(VROARSceneController) sceneController_j,
                                        VRO_STRING outputDir_j,
-                                       VRO_BOOL depth) {
+                                       VRO_BOOL depth,
+                                       VRO_DOUBLE maxExposureSeconds,
+                                       VRO_BOOL torch) {
     VRO_METHOD_PREAMBLE;
 
     std::weak_ptr<VROARScene> scene_w = std::dynamic_pointer_cast<VROARScene>(
@@ -1878,7 +1881,7 @@ VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
     std::string outputDir = VRO_STRING_STL(outputDir_j);
     VRO_WEAK obj_w = VRO_NEW_WEAK_GLOBAL_REF(obj);
 
-    VROPlatformDispatchAsyncRenderer([obj_w, outputDir, depth, scene_w] {
+    VROPlatformDispatchAsyncRenderer([obj_w, outputDir, depth, maxExposureSeconds, torch, scene_w] {
         VRO_ENV env = VROPlatformGetJNIEnv();
         VRO_OBJECT obj_j = VRO_NEW_LOCAL_REF(obj_w);
         if (VRO_IS_OBJECT_NULL(obj_j)) {
@@ -1905,6 +1908,8 @@ VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
         VROARRecordingConfig config;
         config.outputDir = outputDir;
         config.depth = depth;
+        config.maxExposureSeconds = maxExposureSeconds;
+        config.torch = torch;
         session->startRecording(config,
             [obj_w, session] {
                 VRO_ENV env = VROPlatformGetJNIEnv();
@@ -1969,6 +1974,26 @@ VRO_METHOD(VRO_INT, nativeGetRecordingStatus)(VRO_ARGS
         return (VRO_INT) VROARRecordingStatus::Unsupported;
     }
     return (VRO_INT) session->getRecordingStatus();
+}
+
+// [valid, exposure s, ISO, light, light in lumens, tracking normal, turning deg/s,
+// predicted blur px, dark]; see ARScene.CaptureConditions.
+VRO_METHOD(VRO_DOUBLE_ARRAY, nativeGetCaptureConditions)(VRO_ARGS
+                                                        VRO_REF(VROARSceneController) sceneController_j) {
+    VRO_METHOD_PREAMBLE;
+    VROARCaptureConditions c;
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSession> session = scene ? scene->getARSession() : nullptr;
+    if (session) {
+        c = session->getCaptureConditions();
+    }
+    double values[9] = { c.valid ? 1.0 : 0.0, c.exposureSeconds, c.iso, c.lightIntensity,
+                         c.lightInLumens ? 1.0 : 0.0, c.trackingNormal ? 1.0 : 0.0,
+                         c.angularSpeedDegPerSec, c.predictedBlurPx, c.dark ? 1.0 : 0.0 };
+    VRO_DOUBLE_ARRAY array = VRO_NEW_DOUBLE_ARRAY(9);
+    VRO_DOUBLE_ARRAY_SET(array, 0, 9, values);
+    return array;
 }
 
 VRO_METHOD(VRO_BOOL, nativeIsRecordingSupported)(VRO_ARGS
@@ -2560,6 +2585,116 @@ VRO_METHOD(jfloat, nativeGetSemanticLabelFraction)(VRO_ARGS
         }
     }
     return 0.0f;
+}
+
+// Whether this scene runs on a headset's OpenXR session (Quest), where recording
+// takes its frames from the passthrough camera instead of the AR session.
+VRO_METHOD(VRO_BOOL, nativeIsOpenXRSession)(VRO_ARGS
+                                            VRO_REF(VROARSceneController) sceneController_j) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    return scene && std::dynamic_pointer_cast<VROARSessionOpenXR>(scene->getARSession()) != nullptr;
+}
+
+// The head pose at a CLOCK_MONOTONIC time: [qx, qy, qz, qw, px, py, pz] in the
+// scene's world, or null when the headset cannot say.
+VRO_METHOD(jfloatArray, nativeLocateHeadAt)(VRO_ARGS
+                                            VRO_REF(VROARSceneController) sceneController_j,
+                                            jlong monotonicNs) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSessionOpenXR> session = scene ?
+        std::dynamic_pointer_cast<VROARSessionOpenXR>(scene->getARSession()) : nullptr;
+    float pose[7];
+    if (!session || !session->locateHeadAtMonotonicNs((int64_t) monotonicNs, pose)) {
+        return nullptr;
+    }
+    jfloatArray result = env->NewFloatArray(7);
+    if (result) {
+        env->SetFloatArrayRegion(result, 0, 7, pose);
+    }
+    return result;
+}
+
+// A passthrough camera frame for the headset's image targets (luma plane, the camera's
+// pose [qx, qy, qz, qw, px, py, pz] and its intrinsics). Runs the search on the calling
+// (camera) thread; anchors move on the renderer thread. Returns how many were found.
+VRO_METHOD(jint, nativeProcessCameraFrame)(VRO_ARGS
+                                           VRO_REF(VROARSceneController) sceneController_j,
+                                           jbyteArray y_j, jint width, jint height, jint stride,
+                                           jfloatArray pose_j, jfloat fx, jfloat fy, jfloat cx, jfloat cy) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSessionOpenXR> session = scene ?
+        std::dynamic_pointer_cast<VROARSessionOpenXR>(scene->getARSession()) : nullptr;
+    if (!session || !y_j || !pose_j || env->GetArrayLength(pose_j) < 7) {
+        return 0;
+    }
+    if ((jlong) env->GetArrayLength(y_j) < (jlong) stride * (height - 1) + width) {
+        return 0;
+    }
+    float pose[7];
+    env->GetFloatArrayRegion(pose_j, 0, 7, pose);
+    jbyte *y = env->GetByteArrayElements(y_j, nullptr);
+    int found = session->processCameraFrame((const uint8_t *) y, width, height, stride, pose, fx, fy, cx, cy);
+    env->ReleaseByteArrayElements(y_j, y, JNI_ABORT);
+    return found;
+}
+
+VRO_METHOD(VRO_BOOL, nativeHasImageTargets)(VRO_ARGS
+                                            VRO_REF(VROARSceneController) sceneController_j) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSessionOpenXR> session = scene ?
+        std::dynamic_pointer_cast<VROARSessionOpenXR>(scene->getARSession()) : nullptr;
+    return session && session->hasImageTargets();
+}
+
+/*
+ The frame's whole depth map, packed as one float array so the copy crosses JNI once:
+ [width, height, confidenceWidth, confidenceHeight, fx, fy, cx, cy, cameraToWorld[16],
+  depth[width * height], confidence[confidenceWidth * confidenceHeight]].
+ Null when the frame has no depth.
+ */
+VRO_METHOD(jfloatArray, nativeGetDepthMap)(VRO_ARGS
+                                           VRO_REF(VROARSceneController) sceneController_j) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    if (!scene) {
+        return nullptr;
+    }
+    std::shared_ptr<VROARSession> session = scene->getARSession();
+    if (!session) {
+        return nullptr;
+    }
+    std::unique_ptr<VROARFrame> &frame = session->getLastFrame();
+    VROARDepthMap map;
+    if (!frame || !frame->getDepthMap(&map) || map.depth.empty()) {
+        return nullptr;
+    }
+
+    const int header = 8 + 16;
+    std::vector<float> packed;
+    packed.reserve(header + map.depth.size() + map.confidence.size());
+    packed.push_back((float) map.width);
+    packed.push_back((float) map.height);
+    packed.push_back((float) map.confidenceWidth);
+    packed.push_back((float) map.confidenceHeight);
+    packed.push_back(map.fx);
+    packed.push_back(map.fy);
+    packed.push_back(map.cx);
+    packed.push_back(map.cy);
+    for (int i = 0; i < 16; i++) {
+        packed.push_back(map.cameraToWorld[i]);
+    }
+    packed.insert(packed.end(), map.depth.begin(), map.depth.end());
+    packed.insert(packed.end(), map.confidence.begin(), map.confidence.end());
+
+    jfloatArray result = env->NewFloatArray((jsize) packed.size());
+    if (result) {
+        env->SetFloatArrayRegion(result, 0, (jsize) packed.size(), packed.data());
+    }
+    return result;
 }
 
 }  // extern "C"

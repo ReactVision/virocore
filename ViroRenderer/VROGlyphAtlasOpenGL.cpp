@@ -79,6 +79,7 @@ bool VROGlyphAtlasOpenGL::glyphWillFit(FT_Bitmap &bitmap, VROAtlasLocation *outL
             
             _occupiedU = minU + texWidth;
             _occupiedTopV = minV;
+            _occupiedBottomV = minV + texHeight;
         }
     } else {
         // There is enough X room for the glyph, check Y room

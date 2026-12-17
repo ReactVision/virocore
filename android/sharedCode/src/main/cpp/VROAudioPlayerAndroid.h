@@ -31,6 +31,7 @@
 #include "VROAVPlayer.h"
 #include <memory>
 #include <string>
+#include <thread>
 #include <VROSoundData.h>
 
 class VROAudioPlayerAndroid : public VROAudioPlayer,
@@ -70,6 +71,8 @@ private:
     VROAVPlayer *_player;
     std::shared_ptr<VROSoundData> _data;
     std::string _fileName;
+    // The thread that created this player, which drives it (the application's).
+    std::thread::id _ownerThread;
 
 };
 

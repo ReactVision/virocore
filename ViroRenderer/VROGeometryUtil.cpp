@@ -37,7 +37,11 @@
 std::vector<std::shared_ptr<VRONode>> VROGeometryUtilSplitNodeByGeometryElements(std::shared_ptr<VRONode> node) {
     std::vector<std::shared_ptr<VRONode>> nodes;
     std::shared_ptr<VROGeometry> geometry = node->getGeometry();
-    
+    // Without a vertex source there is nothing to split or centre.
+    if (!geometry || geometry->getGeometrySourcesForSemantic(VROGeometrySourceSemantic::Vertex).empty()) {
+        return nodes;
+    }
+
     for (int i = 0; i < geometry->getGeometryElements().size(); i++) {
         std::shared_ptr<VROGeometryElement> element = geometry->getGeometryElements()[i];
         std::vector<std::shared_ptr<VROGeometryElement>> elements = { element };

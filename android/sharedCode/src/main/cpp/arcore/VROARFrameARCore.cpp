@@ -598,6 +598,91 @@ int VROARFrameARCore::getSemanticImageHeight() const {
     return _semanticHeight;
 }
 
+#pragma mark - Depth Map
+
+bool VROARFrameARCore::getDepthMap(VROARDepthMap *out) {
+    if (!out || !_frame) {
+        return false;
+    }
+    arcore::Image *depthImage = nullptr;
+    if (_frame->acquireDepthImage(&depthImage) != arcore::ImageRetrievalStatus::Success || depthImage == nullptr) {
+        return false;
+    }
+
+    int width = depthImage->getWidth();
+    int height = depthImage->getHeight();
+    const uint8_t *rawData = nullptr;
+    int dataLength = 0;
+    depthImage->getPlaneData(0, &rawData, &dataLength);
+    int rowStride = depthImage->getPlaneRowStride(0);
+    if (rowStride <= 0) rowStride = width * (int)sizeof(uint16_t);
+
+    if (rawData == nullptr || width <= 0 || height <= 0 ||
+        (size_t)rowStride * (height - 1) + (size_t)width * sizeof(uint16_t) > (size_t)dataLength) {
+        delete depthImage;
+        return false;
+    }
+
+    // 16-bit millimetres, rows padded to the stride.
+    out->depth.resize((size_t)width * height);
+    for (int y = 0; y < height; ++y) {
+        const uint16_t *row = reinterpret_cast<const uint16_t *>(rawData + (size_t)y * rowStride);
+        for (int x = 0; x < width; ++x) {
+            out->depth[(size_t)y * width + x] = row[x] / 1000.0f;
+        }
+    }
+    out->width = width;
+    out->height = height;
+    out->source = "arcore";
+    delete depthImage;
+
+    // Confidence is its own 8-bit image, with its own size and stride.
+    out->confidence.clear();
+    out->confidenceWidth = out->confidenceHeight = 0;
+    arcore::Image *confidenceImage = nullptr;
+    if (_frame->acquireDepthConfidenceImage(&confidenceImage) == arcore::ImageRetrievalStatus::Success &&
+        confidenceImage != nullptr) {
+        const uint8_t *conf = nullptr;
+        int confLength = 0;
+        confidenceImage->getPlaneData(0, &conf, &confLength);
+        int cw = confidenceImage->getWidth();
+        int ch = confidenceImage->getHeight();
+        int cstride = confidenceImage->getPlaneRowStride(0);
+        if (cstride <= 0) cstride = cw;
+        if (conf != nullptr && cw > 0 && ch > 0 &&
+            (size_t)cstride * (ch - 1) + (size_t)cw <= (size_t)confLength) {
+            out->confidence.resize((size_t)cw * ch);
+            for (int y = 0; y < ch; ++y) {
+                const uint8_t *row = conf + (size_t)y * cstride;
+                for (int x = 0; x < cw; ++x) {
+                    out->confidence[(size_t)y * cw + x] = row[x] / 255.0f;
+                }
+            }
+            out->confidenceWidth = cw;
+            out->confidenceHeight = ch;
+        }
+        delete confidenceImage;
+    }
+
+    // Intrinsics belong to the CPU camera image; the depth image covers the same view.
+    float fx = 0, fy = 0, cx = 0, cy = 0;
+    _frame->getImageIntrinsics(&fx, &fy, &cx, &cy);
+    int imageWidth = 0, imageHeight = 0;
+    if (fx > 0 && fy > 0 && getCameraImageDimensions(&imageWidth, &imageHeight)) {
+        float sx = (float)width / (float)imageWidth;
+        float sy = (float)height / (float)imageHeight;
+        out->fx = fx * sx; out->cx = cx * sx;
+        out->fy = fy * sy; out->cy = cy * sy;
+    } else {
+        out->fx = out->fy = out->cx = out->cy = 0;
+    }
+
+    float poseMtx[16];
+    _frame->getCameraPose(poseMtx);
+    out->cameraToWorld = VROMatrix4f(poseMtx);
+    return true;
+}
+
 #pragma mark - Depth Mesh Generation
 
 std::shared_ptr<VROARDepthMesh> VROARFrameARCore::generateDepthMesh(

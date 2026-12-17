@@ -19,6 +19,11 @@
 #include "VROMatrix4f.h"
 #include "VROQuaternion.h"
 #include "VROVector3f.h"
+#include "VROARImageAnchor.h"
+#include "VROARImageTargetAndroid.h"
+#include "VROImageAndroid.h"
+#include "VROImageTrackerORB.h"
+#include "VROPlatformUtil.h"
 
 #undef LOG_TAG
 #define LOG_TAG "VROARSessionOpenXR"
@@ -234,6 +239,75 @@ bool VROARSessionOpenXR::initSceneDetection(XrInstance instance, XrSession sessi
     return true;
 }
 
+// ──────────────────────────────────────────────────────────────────────────────
+// XR_FB_scene_capture — ask Horizon OS to run Space Setup
+//
+// As Meta's XrSceneModel sample does: an empty request (requestByteCount 0,
+// request nullptr) from inside the running session, answered through
+// xrPollEvent with XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB. The sample
+// reloads the room on a button afterwards; here the room query is re-armed as
+// soon as the event arrives.
+// ──────────────────────────────────────────────────────────────────────────────
+
+bool VROARSessionOpenXR::initSceneCapture() {
+    if (_instance == XR_NULL_HANDLE) return false;
+    XrResult r = xrGetInstanceProcAddr(_instance, "xrRequestSceneCaptureFB",
+                                       (PFN_xrVoidFunction *)&_pfnRequestSceneCapture);
+    if (XR_FAILED(r) || _pfnRequestSceneCapture == nullptr) {
+        ALOGW("xrGetInstanceProcAddr('xrRequestSceneCaptureFB') failed: %d — "
+              "requestSpaceSetup unavailable", (int)r);
+        _pfnRequestSceneCapture = nullptr;
+        return false;
+    }
+    ALOGV("XR_FB_scene_capture initialised (Space Setup on request)");
+    return true;
+}
+
+void VROARSessionOpenXR::requestSceneCapture(SceneCaptureCallback callback) {
+    if (!callback) return;
+    if (!supportsSceneCapture()) {
+        ALOGW("[space-setup] request: unsupported (XR_FB_scene_capture not enabled, or no session)");
+        callback(SceneCaptureStatus::Unsupported, 0);
+        return;
+    }
+    if (_sceneCapturePending) {
+        ALOGW("[space-setup] request: busy (request %llu still waiting)",
+              (unsigned long long)_sceneCaptureRequestId);
+        callback(SceneCaptureStatus::Busy, 0);
+        return;
+    }
+
+    XrSceneCaptureRequestInfoFB info = { XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB };
+    info.next             = nullptr;
+    info.requestByteCount = 0;
+    info.request          = nullptr;
+
+    XrAsyncRequestIdFB requestId = 0;
+    XrResult r = _pfnRequestSceneCapture(_session, &info, &requestId);
+    if (XR_FAILED(r)) {
+        ALOGW("[space-setup] xrRequestSceneCaptureFB failed: %d", (int)r);
+        callback(SceneCaptureStatus::Failed, (int)r);
+        return;
+    }
+    ALOGV("[space-setup] requested (request %llu)", (unsigned long long)requestId);
+    _sceneCaptureRequestId = requestId;
+    _sceneCaptureCallback  = std::move(callback);
+    _sceneCapturePending   = true;
+}
+
+void VROARSessionOpenXR::abandonSceneCapture(XrResult reason) {
+    if (!_sceneCapturePending) return;
+    ALOGW("[space-setup] request %llu abandoned: %d",
+          (unsigned long long)_sceneCaptureRequestId, (int)reason);
+    // Clear the state before answering, so the answer may ask again.
+    SceneCaptureCallback callback = std::move(_sceneCaptureCallback);
+    _sceneCaptureCallback  = nullptr;
+    _sceneCapturePending   = false;
+    _sceneCaptureRequestId = 0;
+    if (callback) callback(SceneCaptureStatus::Failed, (int)reason);
+}
+
+
 bool VROARSessionOpenXR::initTrackablePlanes(XrInstance instance, XrSession session,
                                              XrSpace baseSpace) {
     _instance  = instance;
@@ -275,6 +349,11 @@ bool VROARSessionOpenXR::initTrackablePlanes(XrInstance instance, XrSession sess
 }
 
 void VROARSessionOpenXR::destroyPlaneDetector() {
+    // The session is going: a Space Setup request still waiting will never hear
+    // back, so it is answered now rather than left hanging.
+    abandonSceneCapture(XR_ERROR_SESSION_LOST);
+    _pfnRequestSceneCapture = nullptr;
+
     if (_planeDetector != XR_NULL_HANDLE && _pfnDestroyPlaneDetector) {
         _pfnDestroyPlaneDetector(_planeDetector);
     }
@@ -951,6 +1030,35 @@ void VROARSessionOpenXR::onSpatialEvent(const XrEventDataBuffer &event) {
             locateAndReportSharedFrame();
             break;
         }
+
+        case XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB: {
+            auto *ev = reinterpret_cast<const XrEventDataSceneCaptureCompleteFB *>(&event);
+            if (!_sceneCapturePending || ev->requestId != _sceneCaptureRequestId) {
+                ALOGW("[space-setup] completion for unknown request %llu (result %d) ignored",
+                      (unsigned long long)ev->requestId, (int)ev->result);
+                break;
+            }
+            ALOGV("[space-setup] request %llu complete: %d",
+                  (unsigned long long)ev->requestId, (int)ev->result);
+
+            // Query the room on the next frame rather than at the next 5 s tick,
+            // so the planes Space Setup made reach onAnchorFound at once. A query
+            // in flight finishes first; the zeroed stamp then fires the next one.
+            // Re-armed on failure too: a cancelled Space Setup may still have
+            // changed the room, and one extra query costs nothing.
+            _lastSceneQuery = std::chrono::steady_clock::time_point{};
+
+            SceneCaptureCallback callback = std::move(_sceneCaptureCallback);
+            _sceneCaptureCallback  = nullptr;
+            _sceneCapturePending   = false;
+            _sceneCaptureRequestId = 0;
+            if (callback) {
+                callback(ev->result == XR_SUCCESS ? SceneCaptureStatus::Completed
+                                                  : SceneCaptureStatus::Failed,
+                         (int)ev->result);
+            }
+            break;
+        }
         default:
             break;
     }
@@ -1185,4 +1293,153 @@ std::shared_ptr<VROARPlaneAnchor> VROARSessionOpenXR::buildPlaneFromSpace(XrSpac
 
     ALOGV("scene plane: label='%s' %.2fx%.2f m", label.c_str(), w, h);
     return anchor;
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Image targets from the passthrough camera
+// ──────────────────────────────────────────────────────────────────────────────
+
+struct VROARSessionOpenXR::ImageTargetState {
+    std::shared_ptr<VROARImageTarget> target;
+    std::unique_ptr<VROImageTrackerORB> tracker;
+    std::shared_ptr<VROARImageAnchor> anchor;   // set on first detection
+    std::string id;
+};
+
+void VROARSessionOpenXR::addARImageTarget(std::shared_ptr<VROARImageTarget> target) {
+    std::shared_ptr<VROARImageTargetAndroid> androidTarget =
+        std::dynamic_pointer_cast<VROARImageTargetAndroid>(target);
+    std::shared_ptr<VROImageAndroid> image = androidTarget ?
+        std::dynamic_pointer_cast<VROImageAndroid>(androidTarget->getImage()) : nullptr;
+    if (!image) {
+        ALOGW("Image target without a bitmap; targets from an image database are not tracked on a headset");
+        return;
+    }
+    size_t length = 0, stride = 0;
+    unsigned char *gray = image->getGrayscaleData(&length, &stride);
+    if (!gray || length == 0) {
+        ALOGW("Image target: could not read its pixels");
+        return;
+    }
+    VROGrayImage gi;
+    gi.data = gray;
+    gi.width = image->getWidth();
+    gi.height = image->getHeight();
+    gi.stride = (int) stride;
+    auto state = std::make_shared<ImageTargetState>();
+    state->target = target;
+    state->tracker.reset(new VROImageTrackerORB(gi, target->getPhysicalWidth()));
+    state->id = androidTarget->getId().empty() ? std::to_string((unsigned long long) (uintptr_t) target.get())
+                                               : androidTarget->getId();
+    // gray belongs to the image (it keeps its grayscale copy); the tracker copied what it needs.
+    if (!state->tracker->isTrackable()) {
+        ALOGW("Image target %s has too little texture to be tracked", state->id.c_str());
+    }
+    target->initWithTrackingImpl(VROImageTrackingImpl::ARCore);
+    std::lock_guard<std::mutex> lock(_imageTargetsMutex);
+    _imageTargets.push_back(state);
+}
+
+void VROARSessionOpenXR::removeARImageTarget(std::shared_ptr<VROARImageTarget> target) {
+    std::shared_ptr<VROARImageAnchor> anchor;
+    {
+        std::lock_guard<std::mutex> lock(_imageTargetsMutex);
+        for (auto it = _imageTargets.begin(); it != _imageTargets.end(); ++it) {
+            if ((*it)->target == target) {
+                anchor = (*it)->anchor;
+                _imageTargets.erase(it);
+                break;
+            }
+        }
+    }
+    if (anchor) {
+        removeAnchor(anchor);
+    }
+}
+
+bool VROARSessionOpenXR::hasImageTargets() const {
+    std::lock_guard<std::mutex> lock(_imageTargetsMutex);
+    return !_imageTargets.empty();
+}
+
+int VROARSessionOpenXR::processCameraFrame(const uint8_t *y, int width, int height, int stride,
+                                           const float cameraPose[7], float fx, float fy, float cx, float cy) {
+    std::vector<std::shared_ptr<ImageTargetState>> targets;
+    {
+        std::lock_guard<std::mutex> lock(_imageTargetsMutex);
+        targets = _imageTargets;
+    }
+    if (targets.empty() || !y) return 0;
+
+    // Search a frame about 640 pixels wide: the camera's 1280 doubles the cost for no
+    // gain at the distances a marker is read from.
+    std::vector<uint8_t> half;
+    VROGrayImage frame;
+    if (width > 800) {
+        int hw = width / 2, hh = height / 2;
+        half.resize((size_t) hw * hh);
+        for (int r = 0; r < hh; ++r) {
+            const uint8_t *a = y + (size_t) (2 * r) * stride, *b = a + stride;
+            for (int c = 0; c < hw; ++c) {
+                half[(size_t) r * hw + c] = (uint8_t) ((a[2 * c] + a[2 * c + 1] + b[2 * c] + b[2 * c + 1] + 2) >> 2);
+            }
+        }
+        frame.data = half.data(); frame.width = hw; frame.height = hh; frame.stride = hw;
+        fx *= 0.5f; fy *= 0.5f; cx = (cx + 0.5f) * 0.5f - 0.5f; cy = (cy + 0.5f) * 0.5f - 0.5f;
+    } else {
+        frame.data = y; frame.width = width; frame.height = height; frame.stride = stride;
+    }
+
+    VROQuaternion q(cameraPose[0], cameraPose[1], cameraPose[2], cameraPose[3]);
+    VROMatrix4f cameraToWorld = q.getMatrix();
+    cameraToWorld[12] = cameraPose[4];
+    cameraToWorld[13] = cameraPose[5];
+    cameraToWorld[14] = cameraPose[6];
+
+    int found = 0;
+    for (const auto &state : targets) {
+        VROImageTrackerResult r = state->tracker->find(frame, fx, fy, cx, cy);
+        if (!r.found) continue;
+        ++found;
+        // Anchor axes in the camera's optical frame: X along the image's width, Y out of
+        // the image towards the viewer, Z down the image (ARCore's augmented-image
+        // convention, which the image markers expect). Then optical → GL camera axes
+        // (Y and Z negated), then into the world.
+        const auto &R = r.rotation;
+        float ax[3] = {R[0], R[3], R[6]};
+        float ay[3] = {-R[2], -R[5], -R[8]};
+        float az[3] = {R[1], R[4], R[7]};
+        VROMatrix4f local;
+        local[0] = ax[0];  local[1] = -ax[1]; local[2] = -ax[2];  local[3] = 0;
+        local[4] = ay[0];  local[5] = -ay[1]; local[6] = -ay[2];  local[7] = 0;
+        local[8] = az[0];  local[9] = -az[1]; local[10] = -az[2]; local[11] = 0;
+        local[12] = r.translation[0]; local[13] = -r.translation[1]; local[14] = -r.translation[2]; local[15] = 1;
+        VROMatrix4f world = cameraToWorld.multiply(local);
+
+        std::weak_ptr<VROARSessionOpenXR> self_w = shared_from_this();
+        std::shared_ptr<ImageTargetState> st = state;
+        VROPlatformDispatchAsyncRenderer([self_w, st, world] {
+            std::shared_ptr<VROARSessionOpenXR> self = self_w.lock();
+            if (!self) return;
+            {
+                std::lock_guard<std::mutex> lock(self->_imageTargetsMutex);
+                if (std::find(self->_imageTargets.begin(), self->_imageTargets.end(), st) == self->_imageTargets.end()) {
+                    return;   // removed meanwhile
+                }
+            }
+            bool isNew = !st->anchor;
+            if (isNew) {
+                st->anchor = std::make_shared<VROARImageAnchor>(st->target, VROARImageTrackingMethod::Tracking);
+                st->anchor->setId(st->id);
+                st->target->setAnchor(st->anchor);
+            }
+            st->anchor->setTransform(world);
+            if (isNew) {
+                self->addAnchor(st->anchor);
+            } else {
+                self->updateAnchor(st->anchor);
+            }
+        });
+    }
+    return found;
 }

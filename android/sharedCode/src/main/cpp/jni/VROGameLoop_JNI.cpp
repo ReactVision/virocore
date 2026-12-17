@@ -4,6 +4,7 @@
 #include "VROGameLoopListener.h"
 #include "PersistentRef.h"
 #include "VRODefines.h"
+#include "VROPlatformUtil.h"
 #include VRO_C_INCLUDE
 #include "ViroContextAndroid_JNI.h"
 
@@ -11,11 +12,16 @@
   JNIEXPORT return_type JNICALL              \
       Java_com_viromedia_bridge_component_VRTGameLoopView_##method_name
 
-static inline jlong toListenerRef(std::shared_ptr<VROGameLoopListener> l) {
-    return reinterpret_cast<jlong>(new PersistentRef<VROGameLoopListener>(l));
-}
-static inline std::shared_ptr<VROGameLoopListener> fromListenerRef(jlong ref) {
-    return reinterpret_cast<PersistentRef<VROGameLoopListener>*>(ref)->get();
+// The handle keeps the frame synchronizer weakly, so nativeDestroy never reads the ViroContext: when a
+// navigator unmounts, its context is disposed before the game loop view is torn down, and its native ref
+// then dangles (a SIGSEGV in dynamic_cast).
+struct GameLoopHandle {
+    std::shared_ptr<VROGameLoopListener> listener;
+    std::weak_ptr<VROFrameSynchronizer> synchronizer;
+};
+
+static inline GameLoopHandle *fromListenerRef(jlong ref) {
+    return reinterpret_cast<GameLoopHandle *>(ref);
 }
 
 // Holds the JavaVM + GlobalRef to the VRTGameLoopView for callbacks.
@@ -73,28 +79,41 @@ VRO_METHOD(jlong, nativeCreate)(VRO_ARGS jlong contextRef) {
         ctx->emit("notifyFixedUpdate", "(F)V", (jfloat)dt);
     });
 
-    frameSynchronizer->addFrameListener(listener);
-    return toListenerRef(listener);
+    // The render thread iterates the synchronizer's listener list without a lock, so the list is only
+    // changed on the render thread.
+    std::weak_ptr<VROFrameSynchronizer> synchronizer_w = frameSynchronizer;
+    VROPlatformDispatchAsyncRenderer([synchronizer_w, listener] {
+        if (auto sync = synchronizer_w.lock()) {
+            sync->addFrameListener(listener);
+        }
+    });
+    return reinterpret_cast<jlong>(new GameLoopHandle{listener, frameSynchronizer});
 }
 
 VRO_METHOD(void, nativeDestroy)(VRO_ARGS jlong listenerRef, jlong contextRef) {
     VRO_METHOD_PREAMBLE;
-    auto listener = fromListenerRef(listenerRef);
-    if (!listener) return;
-
-    auto context = VRO_REF_GET(ViroContext, contextRef);
-    auto ctxAndroid = std::dynamic_pointer_cast<ViroContextAndroid>(context);
-    if (ctxAndroid) {
-        auto sync = ctxAndroid->getFrameSynchronizer();
-        if (sync) sync->removeFrameListener(listener);
-    }
-    delete reinterpret_cast<PersistentRef<VROGameLoopListener>*>(listenerRef);
+    GameLoopHandle *handle = fromListenerRef(listenerRef);
+    if (!handle) return;
+    std::shared_ptr<VROGameLoopListener> listener = handle->listener;
+    std::weak_ptr<VROFrameSynchronizer> synchronizer_w = handle->synchronizer;
+    delete handle;
+    VROPlatformDispatchAsyncRenderer([synchronizer_w, listener] {
+        if (auto sync = synchronizer_w.lock()) {
+            sync->removeFrameListener(listener);
+        }
+    });
 }
 
 VRO_METHOD(void, nativeSetFixedHz)(VRO_ARGS jlong listenerRef, jfloat hz) {
     VRO_METHOD_PREAMBLE;
-    auto listener = fromListenerRef(listenerRef);
-    if (listener) listener->setFixedHz((float)hz);
+    GameLoopHandle *handle = fromListenerRef(listenerRef);
+    if (!handle) return;
+    // The accumulator is read and written on the render thread in onFrameWillRender.
+    std::shared_ptr<VROGameLoopListener> listener = handle->listener;
+    float fixedHz = (float)hz;
+    VROPlatformDispatchAsyncRenderer([listener, fixedHz] {
+        listener->setFixedHz(fixedHz);
+    });
 }
 
 } // extern "C"
