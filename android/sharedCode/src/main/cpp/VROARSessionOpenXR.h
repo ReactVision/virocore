@@ -102,8 +102,6 @@ public:
     /* Answer a waiting Space Setup request with Failed and `reason`, if there is one. */
     void abandonSceneCapture(XrResult reason);
 
-    /* True if either plane source initialised. */
-
     /*
      Load XR_ANDROID_trackables entry points and create a plane tracker. Returns false
      if the extension or tracker is unavailable. Android XR tracks planes continuously

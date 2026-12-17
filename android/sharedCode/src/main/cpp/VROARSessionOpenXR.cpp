@@ -92,6 +92,23 @@ static VROARPlaneClassification mapClassification(XrPlaneDetectorSemanticTypeEXT
     }
 }
 
+// True if a plane's pose changed by 1 cm or about 1 degree. A plane here has its centre at its own
+// origin, so VROARPlaneAnchor::hasSignificantChanges never sees it move: only the transform does.
+static bool hasMoved(const VROARPlaneAnchor &anchor, const VROMatrix4f &transform) {
+    const VROMatrix4f current = anchor.getTransform();
+    if (current.extractTranslation().distance(transform.extractTranslation()) > 0.01f) {
+        return true;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        const VROVector3f a(current[axis * 4], current[axis * 4 + 1], current[axis * 4 + 2]);
+        const VROVector3f b(transform[axis * 4], transform[axis * 4 + 1], transform[axis * 4 + 2]);
+        if (a.dot(b) < 0.99985f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static VROARPlaneAlignment mapAlignment(XrPlaneTypeANDROID type) {
     switch (type) {
         case XR_PLANE_TYPE_HORIZONTAL_UPWARD_FACING_ANDROID:
@@ -375,6 +392,7 @@ void VROARSessionOpenXR::destroyPlaneDetector() {
 std::unique_ptr<VROARFrame> &VROARSessionOpenXR::updateFrame() {
     if (_relocatePending && _displayTime >= _relocateAt) {
         _relocatePending = false;
+        _lastTrackableSweep = std::chrono::steady_clock::time_point{};  // read them in the moved space now
         for (const auto &entry : _scenePlanes) {
             _relocateKeys.insert(entry.first);
         }
@@ -540,8 +558,10 @@ void VROARSessionOpenXR::collectDetectedPlanes() {
             VROARPlaneAlignment newAlignment = mapAlignment(loc.orientation);
             std::vector<VROVector3f> newBoundary = queryPolygon(loc.planeId);
 
-            if (!anchor->shouldThrottleUpdate() &&
-                anchor->hasSignificantChanges(newCenter, newExtent, newAlignment, newBoundary)) {
+            const bool moved =
+                    hasMoved(*anchor, poseToMatrix(loc.pose).multiply(planeAxisCorrection()));
+            if (moved || (!anchor->shouldThrottleUpdate() &&
+                anchor->hasSignificantChanges(newCenter, newExtent, newAlignment, newBoundary))) {
                 populatePlaneAnchor(anchor, loc);
                 anchor->recordUpdate(true);
                 updateAnchor(anchor);  // fires anchorWillUpdate / anchorDidUpdate
@@ -619,6 +639,7 @@ void VROARSessionOpenXR::collectTrackablePlanes() {
 
         const VROVector3f extent(plane.extents.width, 0, plane.extents.height);
         const VROARPlaneAlignment alignment = mapAlignment(plane.planeType);
+        const VROMatrix4f transform = poseToMatrix(plane.centerPose);
 
         auto it = _trackablePlanes.find((uint64_t)trackable);
         const bool isNew = it == _trackablePlanes.end();
@@ -628,13 +649,14 @@ void VROARSessionOpenXR::collectTrackablePlanes() {
             anchor->setId(std::to_string((uint64_t)trackable));
         } else {
             anchor = it->second;
-            if (anchor->shouldThrottleUpdate() ||
-                !anchor->hasSignificantChanges(VROVector3f(0, 0, 0), extent, alignment, boundary)) {
+            if (!hasMoved(*anchor, transform) &&
+                (anchor->shouldThrottleUpdate() ||
+                 !anchor->hasSignificantChanges(VROVector3f(0, 0, 0), extent, alignment, boundary))) {
                 continue;
             }
         }
 
-        anchor->setTransform(poseToMatrix(plane.centerPose));
+        anchor->setTransform(transform);
         anchor->setCenter(VROVector3f(0, 0, 0));
         anchor->setExtent(extent);
         anchor->setAlignment(alignment);
@@ -1186,6 +1208,7 @@ void VROARSessionOpenXR::onBaseSpaceChangePending(XrTime changeTime) {
 
 void VROARSessionOpenXR::replaceBaseSpace(XrSpace baseSpace) {
     _baseSpace = baseSpace;
+    _lastTrackableSweep = std::chrono::steady_clock::time_point{};
     for (const auto &entry : _scenePlanes) {
         _relocateKeys.insert(entry.first);
     }
