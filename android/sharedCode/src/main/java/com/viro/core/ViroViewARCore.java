@@ -1147,6 +1147,50 @@ public class ViroViewARCore extends ViroView {
         return ARCoreAvailability.UNSUPPORTED;
     }
     /**
+     * The size of the camera image ARCore hands to the CPU, which cloud anchors, recordings and
+     * {@link CameraImageListener} read. The camera background is not affected. A larger image
+     * costs processing time and heat on every frame, whether or not anything reads it.
+     */
+    public enum CameraImageResolution {
+        /**
+         * 640x480 until something that needs more starts (ReactVision cloud anchors, VPS, a
+         * {@link CameraImageListener} or a recording), which pauses ARCore for a moment to raise it.
+         */
+        AUTO(0),
+        /**
+         * Up to 1920x1080 from the start. The default.
+         */
+        HIGH(1),
+        /**
+         * 640x480, also for cloud anchors, which find fewer features in it. A recording still gets
+         * the high resolution.
+         */
+        LOW(2);
+
+        private final int mNativeValue;
+
+        CameraImageResolution(int nativeValue) {
+            mNativeValue = nativeValue;
+        }
+
+        int getNativeValue() {
+            return mNativeValue;
+        }
+    }
+
+    /**
+     * Set the resolution of the camera image ARCore hands to the CPU. Best set before the session
+     * starts: a change while it runs pauses the camera for a moment.
+     *
+     * @param resolution The {@link CameraImageResolution} to use.
+     */
+    public void setCameraImageResolution(CameraImageResolution resolution) {
+        if (!mDestroyed) {
+            ((RendererARCore) mNativeRenderer).setCameraImageResolution(resolution);
+        }
+    }
+
+    /**
      * Enable auto focusing for the AR camera. Auto focus is disabled by default. This is because
      * ARCore, at the moment, recommends using <i>fixed focus</i> for <i>optimal AR tracking</i>,
      * and auto focus for <i>capturing pictures or videos</i>. If you enable auto focus, it is

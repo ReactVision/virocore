@@ -70,9 +70,12 @@ VROARCameraARCore::VROARCameraARCore(arcore::Frame *frame,
 }
 
 VROARCameraARCore::~VROARCameraARCore() {
-    if (_image != nullptr) {
-        delete (_image);
-    }
+    releaseImage();
+}
+
+void VROARCameraARCore::releaseImage() {
+    delete _image;
+    _image = nullptr;
 }
 
 VROARTrackingState VROARCameraARCore::getTrackingState() const {

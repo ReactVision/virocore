@@ -99,6 +99,10 @@ public class RendererARCore extends Renderer {
         nativeSetCameraAutoFocusEnabled(mNativeRef, enabled);
     }
 
+    public void setCameraImageResolution(ViroViewARCore.CameraImageResolution resolution) {
+        nativeSetCameraImageResolution(mNativeRef, resolution.getNativeValue());
+    }
+
     public boolean isCameraAutoFocusEnabled() {
         return nativeisCameraAutoFocusEnabled(mNativeRef);
     }
@@ -126,6 +130,7 @@ public class RendererARCore extends Renderer {
     private native void nativeEnableTracking(long nativeRenderer, boolean shouldTrack);
     private native void nativeSetCameraImageListener(long nativeRenderer, long contextRef, CameraImageListener listener);
     private native void nativeSetCameraAutoFocusEnabled(long nativeRenderer, boolean enabled);
+    private native void nativeSetCameraImageResolution(long nativeRenderer, int resolution);
     private native boolean nativeisCameraAutoFocusEnabled(long nativeRenderer);
     private native void nativeSetSemanticDebugEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetSemanticConfidenceThreshold(long nativeRenderer, float threshold);

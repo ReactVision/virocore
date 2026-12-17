@@ -277,7 +277,7 @@ namespace arcore {
         virtual Anchor *hostAndAcquireNewCloudAnchorWithTtl(const Anchor *anchor, int ttlDays, AnchorAcquireStatus *status);
         virtual Anchor *resolveAndAcquireNewCloudAnchor(const char *anchorId, AnchorAcquireStatus *status);
         virtual ArSession *getRawSession() { return _session; }
-        virtual void selectCameraConfig(bool frontFacing);
+        virtual void selectCameraConfig(bool frontFacing, bool highResolution);
 
     private:
         ArSession *_session;

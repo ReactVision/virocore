@@ -73,6 +73,11 @@ public:
      */
     bool isImageDataAvailable();
     void getImageData(uint8_t *outImageData);
+
+    /*
+     Close the ARCore image, if one was acquired. It is acquired again when next needed.
+     */
+    void releaseImage();
     VROVector3f getImageSize();
     bool getImageIntrinsics(float *outFx, float *outFy, float *outCx, float *outCy) override;
 

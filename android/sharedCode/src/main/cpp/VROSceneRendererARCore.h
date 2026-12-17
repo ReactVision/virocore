@@ -134,6 +134,12 @@ public:
     void setCameraAutoFocusEnabled(bool enabled);
 
     /*
+     The resolution of the camera image ARCore hands to the CPU, see VROCameraImageResolution.
+     */
+    void setCameraImageResolution(int resolution);
+    void requireHighResolutionImage();
+
+    /*
      * Return true if camera's ArFocusMode is set to AUTO_FOCUS;
      */
     bool isCameraAutoFocusEnabled();
@@ -181,6 +187,7 @@ private:
     VROViewport _lastViewport;
     VROOcclusionMode _lastOcclusionMode = VROOcclusionMode::Disabled;
     bool _lastFrontCameraEnabled = false;
+    int _lastCameraConfigGeneration = 0;
     // Last valid back camera texcoords, used as fallback for front camera (Augmented Faces
     // returns NaN from ArFrame_transformCoordinates2d, so we derive front texcoords from back).
     VROVector3f _lastBackBL, _lastBackBR, _lastBackTL, _lastBackTR;

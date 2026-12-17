@@ -2529,6 +2529,17 @@ VRO_METHOD(void, nativeCaptureVPSQueryFrame)(VRO_ARGS
         fire(false, {}, 0, 0, 0, 0, 0, 0, VROMatrix4f());
         return;
     }
+    // A query needs more detail than 640x480. Raised on the render thread ahead of the request, which
+    // is queued there too and waits for a tracked frame.
+    std::weak_ptr<VROARScene> scene_w = scene;
+    VROPlatformDispatchAsyncRenderer([scene_w] {
+        std::shared_ptr<VROARScene> scene = scene_w.lock();
+        std::shared_ptr<VROARSessionARCore> session = scene ?
+            std::dynamic_pointer_cast<VROARSessionARCore>(scene->getARSession()) : nullptr;
+        if (session) {
+            session->requireHighResolutionImage();
+        }
+    });
     scene->captureVPSQueryFrame((int)maxSide, fire);
 }
 

@@ -53,6 +53,17 @@ class VROCloudAnchorProviderARCore;
 class VROCloudAnchorProviderReactVision;
 namespace ReactVisionCCA { class RVCCAGeospatialProvider; }
 
+/*
+ The size of the camera image ARCore hands to the CPU. It does not change the camera background,
+ which draws the GPU texture. Auto is 640x480 until something that needs more starts: the
+ ReactVision cloud anchor provider, a VPS query, a camera image listener or a recording.
+ */
+enum class VROCameraImageResolution {
+    Auto = 0,
+    High = 1,
+    Low  = 2
+};
+
 class VROARSessionARCore : public VROARSession,
                            public std::enable_shared_from_this<VROARSessionARCore> {
 public:
@@ -124,6 +135,25 @@ public:
     int getGpsFixSeq() const { return _gpsFixSeq; }
     void setAutofocus(bool enabled);
     bool isCameraAutoFocusEnabled();
+
+    /*
+     Set the camera image resolution. A change while the session is running pauses and resumes
+     ARCore. Low holds even for cloud anchors, which then find fewer features; a recording
+     always gets the high resolution.
+     */
+    void setCameraImageResolution(VROCameraImageResolution resolution);
+
+    /*
+     Called when something that reads the camera image starts. Raises an Auto session to the high
+     resolution, where it stays: dropping back would pause ARCore again.
+     */
+    void requireHighResolutionImage();
+
+    /*
+     Goes up each time another camera config is selected. Its texture can have another aspect
+     ratio, so the camera background has to read its texture coordinates again.
+     */
+    int getCameraConfigGeneration() const { return _cameraConfigGeneration; }
 
     bool isDepthModeEnabled() const { return _depthMode != arcore::DepthMode::Disabled; }
     bool isSemanticModeEnabled() const { return _semanticMode != arcore::SemanticMode::Disabled; }
@@ -484,6 +514,19 @@ private:
     bool _paused = false;  // pause() was called and run() has not been since: a config change keeps it paused
     bool _cloudAnchorsDisabledForFaceMode = false; // once disabled for face mode, keep disabled
 
+    // High by default, as the session is created: ViroCore apps can create the anchor provider at
+    // the first host, too late to raise the resolution for it.
+    VROCameraImageResolution _imageResolution = VROCameraImageResolution::High;
+    bool _highResolutionImageNeeded = false;   // see requireHighResolutionImage()
+    bool _recordingNeedsHighResolution = false;
+    bool _highResolutionImageSelected = true;  // the camera config now in ARCore
+    int _cameraConfigGeneration = 0;
+
+    bool wantsHighResolutionImage() const;
+    // False with the front camera, whose config has one size; going back selects the right one.
+    bool needsCameraImageResolutionChange() const;
+    bool canChangeCameraImageResolution() const;
+    void applyCameraImageResolution();
     bool updateARCoreConfig();
     arcore::DepthMode computeNeededDepthMode() const;
 

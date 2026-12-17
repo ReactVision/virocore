@@ -1030,6 +1030,8 @@ namespace arcore {
 
 // The largest CPU image a camera config may have: 1920×1080. See SessionNative.
 static const int32_t kMaxCameraConfigArea = 1920 * 1080;
+// The smallest CPU image worth selecting. ARCore lists a 640×480 one on every device.
+static const int32_t kMinCameraConfigArea = 640 * 480;
 
 #pragma mark - Session
 
@@ -1086,7 +1088,7 @@ static const int32_t kMaxCameraConfigArea = 1920 * 1080;
         ArCameraConfigFilter_destroy(filter);
     }
 
-    void SessionNative::selectCameraConfig(bool frontFacing) {
+    void SessionNative::selectCameraConfig(bool frontFacing, bool highResolution) {
         ArCameraConfigFilter *filter = nullptr;
         ArCameraConfigFilter_create(_session, &filter);
 
@@ -1109,12 +1111,15 @@ static const int32_t kMaxCameraConfigArea = 1920 * 1080;
         ArCameraConfig_create(_session, &tmpConfig);
 
         // Front camera: pick first (usually only one config at 640x480).
-        // Back camera: highest resolution up to 1920×1080 (same logic as initial session
-        // setup). A config has to be set either way, or a switch back from the front camera
-        // would stay on it, so with none that small the smallest is taken.
+        // Back camera, high resolution: the largest up to 1920×1080 (same logic as initial
+        // session setup). Otherwise the smallest from 640×480 up, and of those the one with
+        // the largest GPU texture, which is what the camera background draws. A config has to
+        // be set either way, or a switch back from the front camera would stay on it, so with
+        // none in range the smallest is taken.
         int bestIdx = 0;
         if (!frontFacing) {
-            int32_t bestArea = 0;
+            int32_t bestArea = highResolution ? 0 : INT32_MAX;
+            int32_t bestTextureArea = 0;
             int smallestIdx = 0;
             int32_t smallestArea = INT32_MAX;
             bool found = false;
@@ -1122,7 +1127,16 @@ static const int32_t kMaxCameraConfigArea = 1920 * 1080;
                 ArCameraConfigList_getItem(_session, configList, i, tmpConfig);
                 int32_t w = 0, h = 0;
                 ArCameraConfig_getImageDimensions(_session, tmpConfig, &w, &h);
-                if (w * h <= kMaxCameraConfigArea && w * h > bestArea) { bestArea = w * h; bestIdx = i; found = true; }
+                int32_t area = w * h;
+                if (highResolution) {
+                    if (area <= kMaxCameraConfigArea && area > bestArea) { bestArea = area; bestIdx = i; found = true; }
+                } else if (area >= kMinCameraConfigArea && area <= bestArea) {
+                    int32_t tw = 0, th = 0;
+                    ArCameraConfig_getTextureDimensions(_session, tmpConfig, &tw, &th);
+                    if (area < bestArea || tw * th > bestTextureArea) {
+                        bestArea = area; bestTextureArea = tw * th; bestIdx = i; found = true;
+                    }
+                }
                 if (w * h < smallestArea) { smallestArea = w * h; smallestIdx = i; }
             }
             if (!found) { bestIdx = smallestIdx; }
@@ -1176,7 +1190,10 @@ static const int32_t kMaxCameraConfigArea = 1920 * 1080;
     }
 
     void SessionNative::resume() {
-        ArSession_resume(_session);
+        ArStatus status = ArSession_resume(_session);
+        if (status != AR_SUCCESS) {
+            __android_log_print(ANDROID_LOG_WARN, "ViroARCore", "ArSession_resume failed: %d", (int)status);
+        }
     }
 
     void SessionNative::update(Frame *frame) {
