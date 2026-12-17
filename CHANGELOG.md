@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`rvGetScanDiagnosticsJson` covers anchor-placed hosts and adds `storedFeatures`, `minStoredFeatures` and `recommendedStoredFeatures`,** from ReactVisionCCA's `ScanDiagnostics`. Needs the matching ReactVisionCCA build, since the struct changed.
+
 ### Changed
 
 - **Android and Quest: moving many nodes in a frame updates the scene's bounds once (`Node.updateAllUmbrellaBounds`, `CoalescedUpdater`).** Every `setPosition`, `setRotation` and `setScale` walked the whole scene on the main thread, with a JNI call for each node and descendant, so a game that moved eleven nodes a frame paid for eleven walks. Calls made in one main-thread task now cost one walk per scene. `getBoundingBox()` and `getBoundingBoxLocal()` run a pending update first, so on the main thread they never return bounds older than the last change. World transforms are still updated at once.
