@@ -134,6 +134,12 @@ public:
     void setCameraAutoFocusEnabled(bool enabled);
 
     /*
+     The resolution of the camera image ARCore hands to the CPU, see VROCameraImageResolution.
+     */
+    void setCameraImageResolution(int resolution);
+    void requireHighResolutionImage();
+
+    /*
      * Return true if camera's ArFocusMode is set to AUTO_FOCUS;
      */
     bool isCameraAutoFocusEnabled();

@@ -220,7 +220,10 @@ VROARSessionARCore::~VROARSessionARCore() {
 
 void VROARSessionARCore::run() {
   _paused = false;
-  if (_session != nullptr) {
+  if (_session != nullptr && needsCameraImageResolutionChange()) {
+    // Selected while ARCore is still paused, so the camera opens once. Also resumes it.
+    updateARCoreConfig();
+  } else if (_session != nullptr) {
     // ARCore requires setCameraTextureName to be called after every pause/resume cycle.
     // Re-register here so the camera stream is always wired to our OES texture before
     // ArSession_resume() opens the camera hardware.
@@ -341,6 +344,9 @@ void VROARSessionARCore::setCloudAnchorProvider(
       if (_synchronizer) {
         _synchronizer->addFrameListener(_cloudAnchorProviderRV);
       }
+      // 640x480 has too few SIFT features to match. Nothing happens when the app had its
+      // credentials at startup, since the session is then already at the high resolution.
+      requireHighResolutionImage();
     }
     return;
   }
@@ -374,6 +380,44 @@ void VROARSessionARCore::setAutofocus(bool enabled) {
 
   _focusMode = newMode;
   updateARCoreConfig();
+}
+
+bool VROARSessionARCore::wantsHighResolutionImage() const {
+  if (_recordingNeedsHighResolution) {
+    return true;
+  }
+  switch (_imageResolution) {
+    case VROCameraImageResolution::High:
+      return true;
+    case VROCameraImageResolution::Low:
+      return false;
+    case VROCameraImageResolution::Auto:
+    default:
+      return _highResolutionImageNeeded;
+  }
+}
+
+bool VROARSessionARCore::needsCameraImageResolutionChange() const {
+  return !_frontCameraEnabled && wantsHighResolutionImage() != _highResolutionImageSelected;
+}
+
+void VROARSessionARCore::applyCameraImageResolution() {
+  // Before the camera texture exists the session has not run: run() selects the config, since
+  // updateARCoreConfig() would resume ARCore with no texture to draw into.
+  if (_session == nullptr || _cameraTextureId == 0 || !needsCameraImageResolutionChange()) {
+    return;
+  }
+  updateARCoreConfig();
+}
+
+void VROARSessionARCore::setCameraImageResolution(VROCameraImageResolution resolution) {
+  _imageResolution = resolution;
+  applyCameraImageResolution();
+}
+
+void VROARSessionARCore::requireHighResolutionImage() {
+  _highResolutionImageNeeded = true;
+  applyCameraImageResolution();
 }
 
 bool VROARSessionARCore::isCameraAutoFocusEnabled() {
@@ -494,11 +538,13 @@ bool VROARSessionARCore::updateARCoreConfig() {
   // Always call selectCameraConfig when the facing direction changes — both
   // front→back and back→front require an explicit hardware switch.
   if (_frontCameraEnabled) {
-      _session->selectCameraConfig(true);
-  } else if (_cloudAnchorsDisabledForFaceMode) {
+      _session->selectCameraConfig(true, true);
+  } else if (_cloudAnchorsDisabledForFaceMode || needsCameraImageResolutionChange()) {
       // Switching back to back camera after face mode — must explicitly
-      // reselect back camera hardware config (front was selected for face mode).
-      _session->selectCameraConfig(false);
+      // reselect back camera hardware config (front was selected for face mode) —
+      // or changing the resolution of the CPU image.
+      _highResolutionImageSelected = wantsHighResolutionImage();
+      _session->selectCameraConfig(false, _highResolutionImageSelected);
   }
 
   arcore::ConfigStatus status = _session->configure(config);
@@ -514,7 +560,8 @@ bool VROARSessionARCore::updateARCoreConfig() {
     _frontCameraEnabled = false;
 
     // Reselect back camera hardware config while still paused.
-    _session->selectCameraConfig(false);
+    _highResolutionImageSelected = wantsHighResolutionImage();
+    _session->selectCameraConfig(false, _highResolutionImageSelected);
 
     // Reconfigure with back-camera settings. After Augmented Faces, ARCore
     // cannot restore ENVIRONMENTAL_HDR or cloud anchors without recreating the
@@ -3196,8 +3243,12 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
     // here, before the first recorded frame. ARCore has no exposure control, so
     // config.maxExposureSeconds is not honoured on Android.
     _recordingTorch = config.torch && !_frontCameraEnabled && _session != nullptr;
-    if (_recordingTorch && !_torchEnabled) {
-        _torchEnabled = true;
+    // A recording is reconstructed from its images, so it gets the high resolution. It needs the
+    // same reconfigure, so both are done in one.
+    _recordingNeedsHighResolution = true;
+    bool raiseResolution = _session != nullptr && needsCameraImageResolutionChange();
+    if ((_recordingTorch && !_torchEnabled) || raiseResolution) {
+        _torchEnabled = _torchEnabled || _recordingTorch;
         updateARCoreConfig();
     }
     if (config.maxExposureSeconds > 0) {

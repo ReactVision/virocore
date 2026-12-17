@@ -341,6 +341,7 @@ VRO_METHOD(void, nativeSetCameraImageListener)(VRO_ARGS
             std::shared_ptr<VROCameraImageFrameListener> imageListener =
                     std::make_shared<VROCameraImageFrameListener>(listener_g, renderer_arc, env);
             context_a->setCameraImageFrameListener(imageListener);
+            renderer_arc->requireHighResolutionImage();
             VRO_DELETE_GLOBAL_REF(listener_g);
         });
     }
@@ -356,6 +357,20 @@ VRO_METHOD(void, nativeSetCameraAutoFocusEnabled) (VRO_ARGS
         std::shared_ptr<VROSceneRendererARCore> arRenderer = arRenderer_w.lock();
         if (arRenderer) {
             arRenderer->setCameraAutoFocusEnabled(enabled);
+        }
+    });
+}
+
+VRO_METHOD(void, nativeSetCameraImageResolution) (VRO_ARGS
+                                                  jlong nativeRenderer,
+                                                  jint resolution) {
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(nativeRenderer);
+    std::weak_ptr<VROSceneRendererARCore> arRenderer_w = std::dynamic_pointer_cast<VROSceneRendererARCore>(renderer);
+
+    VROPlatformDispatchAsyncRenderer([arRenderer_w, resolution]{
+        std::shared_ptr<VROSceneRendererARCore> arRenderer = arRenderer_w.lock();
+        if (arRenderer) {
+            arRenderer->setCameraImageResolution(resolution);
         }
     });
 }

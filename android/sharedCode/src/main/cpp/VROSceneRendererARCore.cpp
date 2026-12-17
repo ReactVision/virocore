@@ -709,6 +709,14 @@ void VROSceneRendererARCore::setCameraAutoFocusEnabled(bool enabled) {
     _session->setAutofocus(enabled);
 }
 
+void VROSceneRendererARCore::setCameraImageResolution(int resolution) {
+    _session->setCameraImageResolution((VROCameraImageResolution) resolution);
+}
+
+void VROSceneRendererARCore::requireHighResolutionImage() {
+    _session->requireHighResolutionImage();
+}
+
 bool VROSceneRendererARCore::isCameraAutoFocusEnabled() {
     return _session->isCameraAutoFocusEnabled();
 }

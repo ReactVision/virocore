@@ -480,7 +480,9 @@ namespace arcore {
         virtual ArSession *getRawSession() = 0;
         // Select best camera config for given facing direction. Must be called
         // before configure() when switching between front and back camera.
-        virtual void selectCameraConfig(bool frontFacing) = 0;
+        // highResolution only applies to the back camera: the largest CPU image up to
+        // 1920x1080, or else the 640x480 one. The session must be paused.
+        virtual void selectCameraConfig(bool frontFacing, bool highResolution) = 0;
     };
 }
 
