@@ -350,7 +350,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     } else if(recognizer.state == UIGestureRecognizerStateChanged) {
         // Note: we need to "negate" the rotation because the value returned is "opposite" of our platform.
         _inputController->onRotate(-recognizer.rotation); // already in radians
-    } else if(recognizer.state == UIGestureRecognizerStateEnded) {
+    } else if(recognizer.state == UIGestureRecognizerStateEnded ||
+              recognizer.state == UIGestureRecognizerStateCancelled) {
+        // A cancelled gesture (an incoming call, a system gesture) ends like a lifted finger.
         _inputController->onRotateEnd();
     }
 }
@@ -367,7 +369,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
         _inputController->onPinchStart(viewportTouchPos);
     } else if(recognizer.state == UIGestureRecognizerStateChanged) {
         _inputController->onPinchScale(recognizer.scale);
-    } else if(recognizer.state == UIGestureRecognizerStateEnded) {
+    } else if(recognizer.state == UIGestureRecognizerStateEnded ||
+              recognizer.state == UIGestureRecognizerStateCancelled) {
+        // A cancelled gesture (an incoming call, a system gesture) ends like a lifted finger.
         _inputController->onPinchEnd();
     }
 }
@@ -385,7 +389,10 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
         _inputController->onScreenTouchDown(viewportTouchPos);
     } else if (recognizer.state == UIGestureRecognizerStateEnded) {
         _inputController->onScreenTouchUp(viewportTouchPos);
-    } else {
+    } else if (recognizer.state == UIGestureRecognizerStateCancelled) {
+        // Cancelled is not a move: end the touch without a click so a drag does not stay live.
+        _inputController->onScreenTouchCancel(viewportTouchPos);
+    } else if (recognizer.state == UIGestureRecognizerStateChanged) {
         _inputController->onScreenTouchMove(viewportTouchPos);
     }
 }

@@ -154,6 +154,15 @@ public class ViroTouchGestureListener extends GestureDetector.SimpleOnGestureLis
                     handleTap(event.getX(), event.getY());
                 }
                 break;
+            case MotionEvent.ACTION_CANCEL:
+                // A parent took the gesture (a scroll view, a system gesture): end the touch without a
+                // click, or the node being dragged keeps its drag and the next touch starts mid-drag.
+                if (mIsTouching) {
+                    mIsTouching = false;
+                    mNativeRenderer.onTouchEvent(EVENT_CANCEL, event.getX(), event.getY());
+                }
+                mFingerDownTime = INVALID_FINGER_DOWN_TIME;
+                break;
         }
 
         if (!mIsTouching) {
