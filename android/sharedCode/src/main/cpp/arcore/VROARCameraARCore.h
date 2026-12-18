@@ -31,6 +31,7 @@
 #include "VROVector3f.h"
 #include "VROMatrix4f.h"
 #include "VROARSessionARCore.h"
+#include <functional>
 #include <memory>
 
 class VROARSessionARCore;
@@ -91,6 +92,16 @@ public:
      the full rotated image onto the view with this (the Android analog of iOS displayTransform).
      */
     void getViewportCropRectangle(int *outLeft, int *outTop, int *outWidth, int *outHeight);
+    // The same, for a camera image of the given (unrotated) size, without loading the image.
+    void getViewportCropRectangle(int imageWidth, int imageHeight,
+                                  int *outLeft, int *outTop, int *outWidth, int *outHeight);
+
+    /*
+     Calls fn with this frame's camera image: the one this camera already holds, or one
+     acquired for the call and released when it returns, so no image is kept past the call.
+     False, without calling fn, when ARCore has no image for this frame.
+     */
+    bool withCameraImage(const std::function<void(arcore::Image *)> &fn);
 
 private:
 
@@ -113,6 +124,7 @@ private:
     rectangle.
     */
     void getImageCropRectangle(VROARDisplayRotation rotation, int width, int height,
+                               int imageWidth, int imageHeight,
                                int *outLeft, int *outRight, int *outBottom, int *outTop);
 
     /*

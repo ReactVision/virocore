@@ -185,6 +185,9 @@ VROARSessionARCore::~VROARSessionARCore() {
   if (_frame) {
     delete (_frame);
   }
+  // A session destroyed mid-recording (its view torn down before the stop ran) would
+  // otherwise keep the Java ARScene alive through this global ref.
+  setRecordingJavaCallback(nullptr);
 
   // Remove all anchors
   pinfo("Removing all anchors (%d) from session", (int)_anchors.size());
@@ -3195,6 +3198,8 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
                       isDepthModeEnabled() &&
                       _session->isDepthModeSupported(arcore::DepthMode::Automatic);
     _lastRecordedDepthTimestampNs = -1;
+    _lastRecordedFrameTimestampNs = -1;
+    _recordingRepeatedFrames = 0;
     // The torch needs a reconfigure (a pause and resume of ARCore), so it is set once,
     // here, before the first recorded frame. ARCore has no exposure control, so
     // config.maxExposureSeconds is not honoured on Android.
@@ -3212,6 +3217,14 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
     }
 }
 
+void VROARSessionARCore::getRecordingImageSize(int *outWidth, int *outHeight) const {
+    *outWidth = 0;
+    *outHeight = 0;
+    if (_frame && _frame->getTimestampNs() > 0) {
+        _frame->getImageDimensions(outWidth, outHeight);
+    }
+}
+
 bool VROARSessionARCore::isRecordingDepthSupported() const {
     return _session != nullptr && _session->isDepthModeSupported(arcore::DepthMode::Automatic);
 }
@@ -3220,6 +3233,10 @@ void VROARSessionARCore::stopRecording(std::function<void(const VROARRecordingRe
     VROARRecordingStatus status = _recordingStatus;
     _recordingStatus = VROARRecordingStatus::None;
     _recordingDepth = false;
+    if (status != VROARRecordingStatus::None) {
+        pinfo("VROARSessionARCore: recording stopped, %d repeated ARCore frames not recorded",
+              _recordingRepeatedFrames);
+    }
     setRecordingJavaCallback(nullptr);
     if (_recordingTorch) {
         _recordingTorch = false;
@@ -3283,7 +3300,23 @@ void VROARSessionARCore::setRecordingJavaCallback(jobject javaARScene) {
         env->DeleteGlobalRef(_recordingJavaCallback);
         _recordingJavaCallback = nullptr;
     }
+    _recordingObtainBufferMethod = nullptr;
+    _recordingFrameMethod = nullptr;
     if (javaARScene) {
+        jclass cls = env->GetObjectClass(javaARScene);
+        // Checked one at a time: GetMethodID must not run with the first one's exception pending.
+        _recordingObtainBufferMethod = env->GetMethodID(cls, "obtainRecordingFrameBuffer", "(I)Ljava/nio/ByteBuffer;");
+        if (_recordingObtainBufferMethod) {
+            _recordingFrameMethod = env->GetMethodID(cls, "onRecordingFrame", "(Ljava/nio/ByteBuffer;[B[B)V");
+        }
+        env->DeleteLocalRef(cls);
+        if (!_recordingObtainBufferMethod || !_recordingFrameMethod) {
+            env->ExceptionClear();
+            perr("VROARSessionARCore: ARScene has no recording frame methods; not recording frames");
+            _recordingObtainBufferMethod = nullptr;
+            _recordingFrameMethod = nullptr;
+            return;
+        }
         _recordingJavaCallback = env->NewGlobalRef(javaARScene);
     }
 }
@@ -3293,32 +3326,96 @@ void VROARSessionARCore::reportRecordingError(std::string error) {
     pwarn("VROARSessionARCore recording error: %s", error.c_str());
 }
 
-// Pulls a YUV camera image + pose + intrinsics out of the current ARCore
-// frame and hands them to Java's ARSessionRecorder (see VROARSessionARCore.h
-// for why this lives in Java rather than as an NDK media pipeline here).
-// Packs strides into one int[] and pose+intrinsics into one float[] to keep
-// the JNI call signature manageable rather than passing a dozen primitives.
+// The frame's camera image goes into a buffer Java pools for its recorder thread,
+// which repacks and encodes it there (com.viro.core.internal.ARSessionRecorder).
+// This thread only copies the planes, so the camera never waits on the encoder.
+// Layout of that buffer: a metadata block, then the Y plane, then the chroma
+// planes, each copied with its own strides. The metadata offsets are mirrored in
+// ARSessionRecorder (META_*); keep the two in step.
+static const int kRecordingMetaBytes = 256;
+static const int kRecordingMetaInts = 0;          // int32[16], see below
+static const int kRecordingMetaTimestamp = 64;    // int64 frame timestamp, ns
+static const int kRecordingMetaDepthTimestamp = 72; // int64 depth timestamp, ns
+static const int kRecordingMetaPose = 80;         // float[11]: qx,qy,qz,qw, px,py,pz, fx,fy,cx,cy
+static const int kRecordingMetaGeo = 128;         // double[7]: hasGps, lat, lon, alt, hAccuracy, heading, headingAccuracy
+static const int kRecordingMetaConditions = 184;  // double[5]: exposure s, ISO, pixel intensity, tracking state, reason
+
 void VROARSessionARCore::recordFrameForRecording(VROARFrameARCore *arFrame) {
+    if (!_recordingJavaCallback || !_recordingObtainBufferMethod || !_recordingFrameMethod) {
+        return;
+    }
+    int64_t frameTimestampNs = _frame->getTimestampNs();
+    if (frameTimestampNs <= _lastRecordedFrameTimestampNs) {
+        _recordingRepeatedFrames++;
+        return;
+    }
     arcore::Image *img = nullptr;
     arcore::ImageRetrievalStatus status = _frame->acquireCameraImage(&img);
     if (status != arcore::ImageRetrievalStatus::Success || !img) {
         return; // no image this frame; skip rather than write a video-less line
     }
+    std::unique_ptr<arcore::Image> image(img);
 
-    int width = img->getWidth();
-    int height = img->getHeight();
-    int yStride = img->getPlaneRowStride(0);
-    int uStride = img->getPlaneRowStride(1);
-    int uPixelStride = img->getPlanePixelStride(1);
-    int vStride = img->getPlaneRowStride(2);
-    int vPixelStride = img->getPlanePixelStride(2);
+    int width = image->getWidth();
+    int height = image->getHeight();
+    int yStride = image->getPlaneRowStride(0);
+    int uStride = image->getPlaneRowStride(1);
+    int uPixelStride = image->getPlanePixelStride(1);
+    int vStride = image->getPlaneRowStride(2);
+    int vPixelStride = image->getPlanePixelStride(2);
 
     const uint8_t *yData = nullptr; int yLen = 0;
     const uint8_t *uData = nullptr; int uLen = 0;
     const uint8_t *vData = nullptr; int vLen = 0;
-    img->getPlaneData(0, &yData, &yLen);
-    img->getPlaneData(1, &uData, &uLen);
-    img->getPlaneData(2, &vData, &vLen);
+    image->getPlaneData(0, &yData, &yLen);
+    image->getPlaneData(1, &uData, &uLen);
+    image->getPlaneData(2, &vData, &vLen);
+    if (!yData || !uData || !vData || yLen <= 0 || uLen <= 0 || vLen <= 0) {
+        return;
+    }
+
+    // Interleaved chroma (NV12 or NV21) is one block of memory that both planes
+    // point into, one byte apart: copy it once.
+    const uint8_t *chroma = nullptr;
+    int chromaLen = 0, uOffset = 0, vOffset = 0;
+    int yOffset = kRecordingMetaBytes;
+    if (uPixelStride == 2 && vPixelStride == 2 && (vData == uData + 1 || uData == vData + 1)) {
+        chroma = std::min(uData, vData);
+        chromaLen = (int) (std::max(uData + uLen, vData + vLen) - chroma);
+        uOffset = yOffset + yLen + (int) (uData - chroma);
+        vOffset = yOffset + yLen + (int) (vData - chroma);
+    } else {
+        uOffset = yOffset + yLen;
+        vOffset = uOffset + uLen;
+    }
+    int imageBytes = yLen + (chroma ? chromaLen : uLen + vLen);
+
+    // A null buffer means the recorder thread is still busy with earlier frames:
+    // this frame is dropped whole, before the GPS fix or depth below are taken, so
+    // the next recorded frame still carries them.
+    JNIEnv *env = VROPlatformGetJNIEnv();
+    jobject buffer = env->CallObjectMethod(_recordingJavaCallback, _recordingObtainBufferMethod, (jint) imageBytes);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return;
+    }
+    if (!buffer) {
+        return;
+    }
+    uint8_t *dst = (uint8_t *) env->GetDirectBufferAddress(buffer);
+    if (!dst || env->GetDirectBufferCapacity(buffer) < (jlong) kRecordingMetaBytes + imageBytes) {
+        env->DeleteLocalRef(buffer);
+        return;
+    }
+    memcpy(dst + yOffset, yData, (size_t) yLen);
+    if (chroma) {
+        memcpy(dst + yOffset + yLen, chroma, (size_t) chromaLen);
+    } else {
+        memcpy(dst + uOffset, uData, (size_t) uLen);
+        memcpy(dst + vOffset, vData, (size_t) vLen);
+    }
+    image.reset();
 
     std::shared_ptr<VROARCamera> camera = arFrame->getCamera();
     VROMatrix4f rotation = camera->getRotation();
@@ -3331,29 +3428,14 @@ void VROARSessionARCore::recordFrameForRecording(VROARFrameARCore *arFrame) {
         cameraARCore->getImageIntrinsics(&fx, &fy, &cx, &cy);
     }
 
-    int64_t timestampNs = _frame->getTimestampNs();
+    int64_t timestampNs = frameTimestampNs;
+    _lastRecordedFrameTimestampNs = frameTimestampNs;
 
     std::vector<uint8_t> depthData, confidenceData;
     int depthWidth = 0, depthHeight = 0;
     int64_t depthTimestampNs = 0;
     bool hasDepth = _recordingDepth &&
         copyDepthForRecording(depthData, confidenceData, &depthWidth, &depthHeight, &depthTimestampNs);
-
-    JNIEnv *env = VROPlatformGetJNIEnv();
-    jbyteArray yArr = env->NewByteArray(yLen);
-    env->SetByteArrayRegion(yArr, 0, yLen, (const jbyte *) yData);
-    jbyteArray uArr = env->NewByteArray(uLen);
-    env->SetByteArrayRegion(uArr, 0, uLen, (const jbyte *) uData);
-    jbyteArray vArr = env->NewByteArray(vLen);
-    env->SetByteArrayRegion(vArr, 0, vLen, (const jbyte *) vData);
-
-    jint dims[7] = { width, height, yStride, uStride, uPixelStride, vStride, vPixelStride };
-    jintArray dimsArr = env->NewIntArray(7);
-    env->SetIntArrayRegion(dimsArr, 0, 7, dims);
-
-    jfloat pose[11] = { q.X, q.Y, q.Z, q.W, position.x, position.y, position.z, fx, fy, cx, cy };
-    jfloatArray poseArr = env->NewFloatArray(11);
-    env->SetFloatArrayRegion(poseArr, 0, 11, pose);
 
     // geo = [hasGps(0/1), lat, lon, alt, hAccuracy, heading,
     // headingAccuracy], as doubles: float32 would quantise lat/lon to about
@@ -3375,7 +3457,13 @@ void VROARSessionARCore::recordFrameForRecording(VROARFrameARCore *arFrame) {
             _lastRecordingGpsFixSeq = _gpsFixSeq;
         }
     }
-    jdouble geo[7] = {
+
+    // ints = [width, height, yOffset, yRowStride, uOffset, uRowStride, uPixelStride,
+    // vOffset, vRowStride, vPixelStride, depthWidth, depthHeight, hasConditions].
+    int32_t ints[16] = { width, height, yOffset, yStride, uOffset, uStride, uPixelStride,
+                         vOffset, vStride, vPixelStride, depthWidth, depthHeight, 1 };
+    float pose[11] = { q.X, q.Y, q.Z, q.W, position.x, position.y, position.z, fx, fy, cx, cy };
+    double geo[7] = {
         hasFreshGps ? 1.0 : 0.0,
         gps.latitude,
         gps.longitude,
@@ -3384,51 +3472,39 @@ void VROARSessionARCore::recordFrameForRecording(VROARFrameARCore *arFrame) {
         cameraHeading,
         cameraHeadingAccuracy
     };
-    jdoubleArray geoArr = env->NewDoubleArray(7);
-    env->SetDoubleArrayRegion(geoArr, 0, 7, geo);
+    // conditions = [exposure seconds, ISO, pixel intensity, tracking state (0 normal,
+    // 1 limited, 2 not available), arcore::TrackingFailureReason]; -1 where unknown.
+    // Set by updateCaptureConditions() for this same frame.
+    double conditions[5] = { _frameExposureSeconds, _frameIso, _frameLight,
+                             (double) _frameTrackingState, (double) _frameTrackingReason };
+    int64_t depthTimestamp = hasDepth ? depthTimestampNs : 0;
+    memcpy(dst + kRecordingMetaInts, ints, sizeof(ints));
+    memcpy(dst + kRecordingMetaTimestamp, &timestampNs, sizeof(timestampNs));
+    memcpy(dst + kRecordingMetaDepthTimestamp, &depthTimestamp, sizeof(depthTimestamp));
+    memcpy(dst + kRecordingMetaPose, pose, sizeof(pose));
+    memcpy(dst + kRecordingMetaGeo, geo, sizeof(geo));
+    memcpy(dst + kRecordingMetaConditions, conditions, sizeof(conditions));
 
-    // depth = [width, height] of the depth map; the depth and confidence arrays
-    // and the depth timestamp are null/0 when this frame carries no new depth.
+    // Depth is tightly packed: 16-bit millimetres, and 8-bit confidence, both of
+    // the depth map's size. Null when this frame carries no new depth.
     jbyteArray depthArr = nullptr, confidenceArr = nullptr;
-    jintArray depthDimsArr = nullptr;
     if (hasDepth) {
         depthArr = env->NewByteArray((jsize) depthData.size());
         env->SetByteArrayRegion(depthArr, 0, (jsize) depthData.size(), (const jbyte *) depthData.data());
         confidenceArr = env->NewByteArray((jsize) confidenceData.size());
         env->SetByteArrayRegion(confidenceArr, 0, (jsize) confidenceData.size(), (const jbyte *) confidenceData.data());
-        jint depthDims[2] = { depthWidth, depthHeight };
-        depthDimsArr = env->NewIntArray(2);
-        env->SetIntArrayRegion(depthDimsArr, 0, 2, depthDims);
     }
 
-    // conditions = [exposure seconds, ISO, pixel intensity, tracking state (0 normal,
-    // 1 limited, 2 not available), arcore::TrackingFailureReason]; -1 where unknown.
-    // Set by updateCaptureConditions() for this same frame.
-    jdouble conditions[5] = { _frameExposureSeconds, _frameIso, _frameLight,
-                              (double) _frameTrackingState, (double) _frameTrackingReason };
-    jdoubleArray conditionsArr = env->NewDoubleArray(5);
-    env->SetDoubleArrayRegion(conditionsArr, 0, 5, conditions);
-
-    VROPlatformCallHostFunction(_recordingJavaCallback, "onRecordingFrame",
-                                "([B[B[B[IJ[F[D[B[B[IJ[D)V",
-                                yArr, uArr, vArr, dimsArr, (jlong) timestampNs, poseArr, geoArr,
-                                depthArr, confidenceArr, depthDimsArr, (jlong) depthTimestampNs,
-                                conditionsArr);
-    env->DeleteLocalRef(conditionsArr);
-
+    env->CallVoidMethod(_recordingJavaCallback, _recordingFrameMethod, buffer, depthArr, confidenceArr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
     if (depthArr) {
         env->DeleteLocalRef(depthArr);
         env->DeleteLocalRef(confidenceArr);
-        env->DeleteLocalRef(depthDimsArr);
     }
-    env->DeleteLocalRef(yArr);
-    env->DeleteLocalRef(uArr);
-    env->DeleteLocalRef(vArr);
-    env->DeleteLocalRef(dimsArr);
-    env->DeleteLocalRef(poseArr);
-    env->DeleteLocalRef(geoArr);
-
-    delete img;
+    env->DeleteLocalRef(buffer);
 }
 
 // Depth frames go out at most every 100 ms by their own timestamp; a depth image

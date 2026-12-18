@@ -8,11 +8,13 @@
 //  ViroWorkspace/plans/viro-ar-recording-playback-plan.md §2 for the format.
 //
 //  Owned by ARScene, which creates one per recording and forwards native's
-//  per-frame onRecordingFrame(...) call here (see ARScene.startRecording()).
-//  All of MediaCodec/MediaMuxer/SensorManager/file I/O live here rather than
-//  in native — there is no NDK media pipeline for this feature; the C++ side
-//  (VROARSessionARCore::recordFrameForRecording) only pulls a YUV image +
-//  pose + intrinsics out of the ARCore frame and hands them across JNI.
+//  per-frame obtainFrameBuffer()/onRecordingFrame() calls here (see
+//  ARScene.startRecording()). All of MediaCodec/MediaMuxer/SensorManager/file
+//  I/O live here rather than in native — there is no NDK media pipeline for
+//  this feature; the C++ side (VROARSessionARCore::recordFrameForRecording)
+//  only copies a YUV image + pose + intrinsics out of the ARCore frame into a
+//  buffer from this class's pool. Encoding runs on this class's recorder
+//  thread, so the render thread never waits for it.
 //
 //  Copyright © 2026 ReactVision. All rights reserved.
 //  MIT License — see LICENSE file.
@@ -42,7 +44,9 @@ import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -61,6 +65,22 @@ public class ARSessionRecorder {
     private static final long DEPTH_DRAIN_TIMEOUT_S = 30;
     // Video bitrate when start() is given 0.
     private static final int DEFAULT_BITRATE = 11_000_000;
+    // Frame buffers in flight between the camera thread and the recorder thread. When all
+    // are taken the camera's next frame is dropped, never waited for.
+    private static final int FRAME_POOL_SIZE = 3;
+    // How long the recorder thread waits for an encoder input buffer before dropping a frame.
+    private static final long INPUT_BUFFER_WAIT_US = 30_000;
+    // How long stop() waits for the recorder thread to encode what is queued and finish video.mp4.
+    private static final long RECORDER_STOP_TIMEOUT_MS = 10_000;
+
+    // Frame buffer layout; described field by field in VROARSessionARCore::recordFrameForRecording.
+    private static final int META_BYTES = 256;
+    private static final int META_INTS = 0;
+    private static final int META_TIMESTAMP = 64;
+    private static final int META_DEPTH_TIMESTAMP = 72;
+    private static final int META_POSE = 80;
+    private static final int META_GEO = 128;
+    private static final int META_CONDITIONS = 184;
     // arcore::TrackingFailureReason, as session.jsonl spells it (index = native value).
     private static final String[] TRACKING_REASONS = {
         null, "bad_state", "insufficient_light", "excessive_motion", "insufficient_features"
@@ -112,9 +132,45 @@ public class ARSessionRecorder {
     private int mVideoTrackIndex = -1;
     private boolean mMuxerStarted;
     private int mWidth, mHeight;
-    // Only used by the packed fallback in fillInputBuffer().
-    private byte[] mI420Buffer;
     private boolean mWarnedNoInputImage = false;
+    // Set when the encoder fails. A phone's session stops sending frames at the first
+    // reportError(); a headset's keeps going, and its frames get pose lines without video.
+    private boolean mVideoDisabled;
+    private final MediaCodec.BufferInfo mBufferInfo = new MediaCodec.BufferInfo();
+    private static boolean sNativeCopy = true;
+
+    // Frames go from the camera thread (obtainFrameBuffer(), onRecordingFrame()) to
+    // mRecorderThread, which owns the encoder, the muxer and every pose line.
+    private static final class Frame {
+        ByteBuffer buffer;
+        byte[] depth;
+        byte[] depthConfidence;
+    }
+    private static final Frame END_OF_FRAMES = new Frame();
+    private static final Frame PREPARE_ENCODER = new Frame();
+    private final ArrayBlockingQueue<Frame> mFreeFrames = new ArrayBlockingQueue<>(FRAME_POOL_SIZE);
+    private final ArrayBlockingQueue<Frame> mQueuedFrames = new ArrayBlockingQueue<>(FRAME_POOL_SIZE + 2);
+    // The image size prepareEncoder() was given, read by the recorder thread.
+    private volatile int mPreparedWidth, mPreparedHeight;
+    // False from prepareEncoder() until the encoder is built: frames are not taken meanwhile.
+    private volatile boolean mEncoderReady = true;
+    private boolean mCodecDecided;
+    private int mFramesCreated;
+    private Frame mObtainedFrame;
+    private volatile boolean mAccepting;
+    private Thread mRecorderThread;
+    private final AtomicInteger mFramesDroppedBusy = new AtomicInteger();
+    private int mFramesDroppedEncoder;
+    private int mFramesEncoded;
+    private long mRecorderNanos;
+    private int mFramesProcessed;
+    // Recorder-thread copies of a frame's metadata.
+    private final float[] mPose = new float[11];
+    private final double[] mGeo = new double[7];
+    private final double[] mConditions = new double[5];
+    // A GPS fix whose frame never reached the encoder, carried to the next pose line.
+    private final double[] mCarriedGeo = new double[7];
+    private boolean mHaveCarriedGeo;
     // Capture settings for this recording, written into the header. mHevc is decided
     // from the first frame's size: HEVC asked for and an encoder that takes that size.
     private boolean mHevcRequested;
@@ -122,11 +178,11 @@ public class ARSessionRecorder {
     private int mBitrate = DEFAULT_BITRATE;
     private boolean mTorch;
 
-    // Depth: PNG encoding and file writes happen on mDepthExecutor, since
-    // onRecordingFrame() runs on the GL thread. mDepthActive is set once from native
-    // before the first frame; the rest is touched by onRecordingFrame() and the executor.
-    private boolean mDepthActive = false;
-    private ExecutorService mDepthExecutor;
+    // Depth: PNG encoding and file writes happen on mDepthExecutor. mDepthActive is set
+    // once from native before the first frame; the rest is touched by the recorder
+    // thread and the executor.
+    private volatile boolean mDepthActive = false;
+    private volatile ExecutorService mDepthExecutor;
     private final AtomicInteger mPendingDepthFrames = new AtomicInteger();
     private int mNextDepthIndex = 0;
     // Depth frames whose PNGs were written and line buffered, and the PNGs' size.
@@ -217,10 +273,24 @@ public class ARSessionRecorder {
             mSensorManager.registerListener(mSensorListener, gravity, SensorManager.SENSOR_DELAY_UI, handler);
         }
 
-        // video.mp4 itself (MediaCodec/MediaMuxer) is created lazily on the
-        // first onRecordingFrame() call, once we know the real image size.
+        // video.mp4 itself (MediaCodec/MediaMuxer) is created lazily by the recorder
+        // thread on the first frame, once we know the real image size.
         mMuxerStarted = false;
         mVideoTrackIndex = -1;
+        mCodecDecided = false;
+        mEncoderReady = true;
+        mVideoDisabled = false;
+        mHaveCarriedGeo = false;
+        mFramesDroppedBusy.set(0);
+        mFramesDroppedEncoder = 0;
+        mFramesEncoded = 0;
+        mRecorderNanos = 0;
+        mFramesProcessed = 0;
+        mObtainedFrame = null;
+        mQueuedFrames.clear();
+        mRecorderThread = new Thread(this::runRecorder, "ViroSessionRecorder");
+        mRecorderThread.start();
+        mAccepting = true;
     }
 
     /**
@@ -247,6 +317,7 @@ public class ARSessionRecorder {
      * complete, then returns what was written.
      */
     public synchronized ARScene.RecordingResult stop() {
+        mAccepting = false;
         mStopping = true;
         if (mSensorManager != null && mSensorListener != null) {
             mSensorManager.unregisterListener(mSensorListener);
@@ -254,17 +325,40 @@ public class ARSessionRecorder {
         mSensorManager = null;
         mSensorListener = null;
 
-        // Unlike iOS's AVAssetWriter (async finishWriting + completion handler,
-        // racing against a concurrent appendPixelBuffer if not carefully
-        // sequenced — see VROARSessionRecorderIOS.stop()), MediaCodec.stop()/
-        // MediaMuxer.stop() are synchronous, blocking calls, and this whole
-        // method is `synchronized` on the same monitor as onRecordingFrame(),
-        // so there is no equivalent race here: either onRecordingFrame() is
-        // still running and this blocks until it finishes, or it can't start
-        // once this method holds the lock. What IS missing without the
-        // reportError() calls below is failure *visibility* — a thrown
-        // exception here was only Log.w'd, so getRecordingStatus() could
-        // still report success on an encoder/muxer that failed to finalize.
+        // The recorder thread encodes what is queued, then finishes video.mp4 (finishVideo()).
+        Thread recorder = mRecorderThread;
+        mRecorderThread = null;
+        if (recorder != null) {
+            mQueuedFrames.offer(END_OF_FRAMES);
+            try {
+                recorder.join(RECORDER_STOP_TIMEOUT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (recorder.isAlive()) {
+                recorder.interrupt();
+                reportError("the recorder did not finish within " + RECORDER_STOP_TIMEOUT_MS
+                        + " ms; video.mp4 may be incomplete");
+            }
+        }
+        Log.i(TAG, String.format(Locale.US,
+                "ARSessionRecorder: %d poses, %d frames dropped (recorder busy), %d (encoder busy), %.1f ms a frame on the recorder thread",
+                mPoseCount, mFramesDroppedBusy.get(), mFramesDroppedEncoder,
+                mFramesProcessed > 0 ? mRecorderNanos / 1e6 / mFramesProcessed : 0.0));
+        drainDepthWrites();
+        flushBufferedLinesSorted();
+        mFreeFrames.clear();
+        mFramesCreated = 0;
+        return buildResult();
+    }
+
+    // Recorder thread, after the last frame. The reportError() calls matter: a failure
+    // here would otherwise leave getRecordingStatus() reporting success on a broken mp4.
+    private void finishVideo() {
+        if (mEncoder != null && mFramesEncoded == 0) {
+            releaseVideo(true); // no frame ever reached the encoder: leave no empty video.mp4
+            return;
+        }
         if (mEncoder != null) {
             try {
                 drainEncoder(true); // flush any buffered frames before finalizing the mp4
@@ -289,10 +383,28 @@ public class ARSessionRecorder {
             mMuxer = null;
         }
         mMuxerStarted = false;
-        drainDepthWrites();
-        flushBufferedLinesSorted();
-        closeSidecarQuietly();
-        return buildResult();
+    }
+
+    // Releases an encoder and muxer that have written nothing, and with deleteFile their video.mp4.
+    private void releaseVideo(boolean deleteFile) {
+        if (mEncoder != null) {
+            try {
+                mEncoder.stop();
+            } catch (Exception e) {
+                // Released below either way.
+            }
+            mEncoder.release();
+            mEncoder = null;
+        }
+        if (mMuxer != null) {
+            mMuxer.release();
+            mMuxer = null;
+        }
+        mMuxerStarted = false;
+        mVideoTrackIndex = -1;
+        if (deleteFile && mOutputDir != null) {
+            new File(mOutputDir, "video.mp4").delete();
+        }
     }
 
     private ARScene.RecordingResult buildResult() {
@@ -355,51 +467,250 @@ public class ARSessionRecorder {
     }
 
     /**
-     * Called from native (VROARSessionARCore::recordFrameForRecording, via
-     * JNI) once per frame. dims = [width, height, yRowStride, uRowStride,
-     * uPixelStride, vRowStride, vPixelStride]; pose = [qx,qy,qz,qw, px,py,pz,
-     * fx,fy,cx,cy] (11 floats) — orientation as a quaternion rather than a
-     * full matrix, same convention as the iOS recorder's session.jsonl
-     * format. geo = [hasGps(0/1), lat, lon, alt, hAccuracy, heading,
-     * headingAccuracy], doubles so lat/lon keep centimetre precision; only
-     * attached to this one pose line when hasGps is 1. A negative or
-     * non-finite heading accuracy means there is no valid heading, and the
-     * heading is written as null.
-     * <p>
-     * depth, depthConfidence, depthDims = [width, height] and depthTimestampNs are null/0
-     * unless this frame carries a new depth image: depth is tightly packed little-endian
-     * 16-bit millimetres, depthConfidence tightly packed 8-bit, both of the depth map's
-     * size. The depth image can be older than this frame, hence its own timestamp.
+     * Builds the encoder for width x height on the recorder thread now, and takes no frame
+     * until it is built. Building it takes about 150 ms the first time in a process (measured
+     * on a Pixel 6 Pro), five camera frames: built on the first frame, the frames behind it
+     * found every buffer taken and were dropped, leaving a gap near the start of the video.
+     * Now the recording starts that much later instead. Ignored when either size is 0; the
+     * first frame then builds it.
      */
-    public synchronized void onRecordingFrame(byte[] y, byte[] u, byte[] v, int[] dims,
-                                               long timestampNs, float[] pose, double[] geo,
-                                               byte[] depth, byte[] depthConfidence, int[] depthDims,
-                                               long depthTimestampNs, double[] conditions) {
-        if (mSidecar == null) {
-            return; // stop() already ran
+    public void prepareEncoder(int width, int height) {
+        if (!mAccepting || width <= 0 || height <= 0) {
+            return;
         }
-        int width = dims[0], height = dims[1];
-        int yStride = dims[2], uStride = dims[3], uPixelStride = dims[4];
-        int vStride = dims[5], vPixelStride = dims[6];
+        mPreparedWidth = width;
+        mPreparedHeight = height;
+        mEncoderReady = false;
+        if (!mQueuedFrames.offer(PREPARE_ENCODER)) {
+            mEncoderReady = true;
+        }
+    }
 
+    /**
+     * Called on the camera thread (native's VROARSessionARCore::recordFrameForRecording,
+     * via ARScene, or {@link #recordImage}) for each frame: a direct buffer with room for
+     * the metadata block and imageBytes of planes, or null while the recorder thread still
+     * holds every buffer, in which case the caller drops the frame. Never blocks. The
+     * caller fills it (see META_*) and hands it back to {@link #onRecordingFrame}.
+     */
+    public ByteBuffer obtainFrameBuffer(int imageBytes) {
+        if (!mAccepting || !mEncoderReady || imageBytes <= 0) {
+            return null;
+        }
+        Frame frame = mFreeFrames.poll();
+        if (frame == null) {
+            if (mFramesCreated >= FRAME_POOL_SIZE) {
+                mFramesDroppedBusy.incrementAndGet();
+                return null;
+            }
+            frame = new Frame();
+            mFramesCreated++;
+        }
+        int capacity = META_BYTES + imageBytes;
+        if (frame.buffer == null || frame.buffer.capacity() < capacity) {
+            frame.buffer = ByteBuffer.allocateDirect(capacity).order(ByteOrder.nativeOrder());
+        }
+        if (mObtainedFrame != null) {
+            mFreeFrames.offer(mObtainedFrame); // obtained and never handed back
+        }
+        mObtainedFrame = frame;
+        return frame.buffer;
+    }
+
+    /**
+     * Queues the buffer from {@link #obtainFrameBuffer} for the recorder thread. depth and
+     * depthConfidence are null unless this frame carries a new depth image: depth is
+     * tightly packed little-endian 16-bit millimetres, depthConfidence tightly packed 8-bit,
+     * both of the depth map's size (the metadata's depthWidth x depthHeight). The depth
+     * image can be older than this frame, hence its own timestamp.
+     */
+    public void onRecordingFrame(ByteBuffer buffer, byte[] depth, byte[] depthConfidence) {
+        Frame frame = mObtainedFrame;
+        if (frame == null || frame.buffer != buffer) {
+            return;
+        }
+        mObtainedFrame = null;
+        if (!mAccepting) {
+            mFreeFrames.offer(frame);
+            return;
+        }
+        frame.depth = depth;
+        frame.depthConfidence = depthConfidence;
+        mQueuedFrames.offer(frame);
+    }
+
+    /**
+     * Records a camera image taken outside ARCore (a headset's passthrough camera) at
+     * timestampNs. pose = [qx,qy,qz,qw, px,py,pz, fx,fy,cx,cy]. Copies the planes, so
+     * the image can be closed when this returns.
+     */
+    public void recordImage(Image image, long timestampNs, float[] pose) {
+        Image.Plane[] planes = image.getPlanes();
+        ByteBuffer y = planes[0].getBuffer(), u = planes[1].getBuffer(), v = planes[2].getBuffer();
+        ByteBuffer buffer = obtainFrameBuffer(y.remaining() + u.remaining() + v.remaining());
+        if (buffer == null) {
+            return;
+        }
+        int yOffset = META_BYTES;
+        int uOffset = yOffset + y.remaining();
+        int vOffset = uOffset + u.remaining();
+        ByteBuffer dst = buffer.duplicate();
+        dst.position(yOffset);
+        dst.put(y.duplicate());
+        dst.put(u.duplicate());
+        dst.put(v.duplicate());
+        int[] ints = {image.getWidth(), image.getHeight(), yOffset, planes[0].getRowStride(),
+                uOffset, planes[1].getRowStride(), planes[1].getPixelStride(),
+                vOffset, planes[2].getRowStride(), planes[2].getPixelStride(), 0, 0, 0};
+        for (int i = 0; i < ints.length; i++) {
+            buffer.putInt(META_INTS + i * 4, ints[i]);
+        }
+        buffer.putLong(META_TIMESTAMP, timestampNs);
+        buffer.putLong(META_DEPTH_TIMESTAMP, 0);
+        for (int i = 0; i < 11; i++) {
+            buffer.putFloat(META_POSE + i * 4, pose[i]);
+        }
+        buffer.putDouble(META_GEO, 0); // no GPS fix
+        onRecordingFrame(buffer, null, null);
+    }
+
+    private void prepareEncoderNow(int width, int height) {
+        try {
+            if (mEncoder == null && !mVideoDisabled) {
+                decideCodec(width, height);
+                initEncoder(width, height);
+            }
+        } catch (Exception e) {
+            // The first frame tries again, and reports the failure if it fails too.
+            Log.w(TAG, "ARSessionRecorder: could not prepare the encoder", e);
+        } finally {
+            mEncoderReady = true;
+        }
+    }
+
+    private void runRecorder() {
+        try {
+            while (true) {
+                Frame frame = mQueuedFrames.take();
+                if (frame == END_OF_FRAMES) {
+                    break;
+                }
+                if (frame == PREPARE_ENCODER) {
+                    prepareEncoderNow(mPreparedWidth, mPreparedHeight);
+                    continue;
+                }
+                long start = System.nanoTime();
+                try {
+                    processFrame(frame);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "ARSessionRecorder: frame not recorded", e);
+                    reportError("frame not recorded: " + e.getMessage());
+                } finally {
+                    frame.depth = null;
+                    frame.depthConfidence = null;
+                    mFreeFrames.offer(frame);
+                }
+                mRecorderNanos += System.nanoTime() - start;
+                mFramesProcessed++;
+            }
+        } catch (InterruptedException e) {
+            // stop() gave up waiting and no longer expects video.mp4 to be finished; still free
+            // the encoder, since a device runs only a few at once.
+            releaseVideo(false);
+            return;
+        }
+        finishVideo();
+    }
+
+    private void disableVideo(Exception e) {
+        mVideoDisabled = true;
+        Log.w(TAG, "ARSessionRecorder: video encode failed", e);
+        reportError("video encode failed: " + e.getMessage());
+    }
+
+    private void ensureEncoder(int width, int height) throws IOException {
+        if (mEncoder != null && (width != mWidth || height != mHeight)) {
+            if (mFramesEncoded > 0) {
+                throw new IOException("camera image size changed from " + mWidth + "x" + mHeight
+                        + " to " + width + "x" + height);
+            }
+            // Prepared for another size and nothing encoded yet: start again at this one.
+            releaseVideo(true);
+        }
+        if (mEncoder == null) {
+            decideCodec(width, height);
+            initEncoder(width, height);
+        }
+    }
+
+    // Recorder thread. A pose line is written only for a frame the encoder took (or once
+    // video has failed), since readers pair poses with video frames by position, as on
+    // iOS; the video's pts is the pose's t minus the first encoded frame's t.
+    private void processFrame(Frame frame) {
+        ByteBuffer b = frame.buffer;
+        int width = b.getInt(META_INTS), height = b.getInt(META_INTS + 4);
+        int yOffset = b.getInt(META_INTS + 8), yStride = b.getInt(META_INTS + 12);
+        int uOffset = b.getInt(META_INTS + 16), uStride = b.getInt(META_INTS + 20);
+        int uPixelStride = b.getInt(META_INTS + 24);
+        int vOffset = b.getInt(META_INTS + 28), vStride = b.getInt(META_INTS + 32);
+        int vPixelStride = b.getInt(META_INTS + 36);
+        int depthWidth = b.getInt(META_INTS + 40), depthHeight = b.getInt(META_INTS + 44);
+        boolean hasConditions = b.getInt(META_INTS + 48) != 0;
+        long timestampNs = b.getLong(META_TIMESTAMP);
+        long depthTimestampNs = b.getLong(META_DEPTH_TIMESTAMP);
+        for (int i = 0; i < mPose.length; i++) {
+            mPose[i] = b.getFloat(META_POSE + i * 4);
+        }
+        for (int i = 0; i < mGeo.length; i++) {
+            mGeo[i] = b.getDouble(META_GEO + i * 8);
+        }
+        for (int i = 0; i < mConditions.length; i++) {
+            mConditions[i] = b.getDouble(META_CONDITIONS + i * 8);
+        }
+
+        // The encoder is built before the header is written, so the header names the codec
+        // the video really has (HEVC falls back to H.264 when its encoder will not start).
+        if (!mVideoDisabled) {
+            try {
+                ensureEncoder(width, height);
+            } catch (Exception e) {
+                disableVideo(e);
+            }
+        }
+        writeHeaderIfNeeded(width, height, mPose[7], mPose[8], mPose[9], mPose[10]);
+        if (mDepthActive && frame.depth != null && frame.depthConfidence != null) {
+            enqueueDepthFrame(frame.depth, frame.depthConfidence, depthWidth, depthHeight, depthTimestampNs,
+                              width, height, mPose[7], mPose[8], mPose[9], mPose[10]);
+        }
+
+        boolean encoded = false;
+        if (!mVideoDisabled) {
+            long ptsNs = mFirstTimestampNs < 0 ? 0 : timestampNs - mFirstTimestampNs;
+            try {
+                encoded = encodeFrame(b, width, height, yOffset, yStride, uOffset, uStride, uPixelStride,
+                                      vOffset, vStride, vPixelStride, ptsNs);
+            } catch (Exception e) {
+                disableVideo(e);
+            }
+        }
+
+        if (!encoded && !mVideoDisabled) {
+            mFramesDroppedEncoder++;
+            if (mGeo[0] != 0) {
+                System.arraycopy(mGeo, 0, mCarriedGeo, 0, mGeo.length);
+                mHaveCarriedGeo = true;
+            }
+            return;
+        }
+        if (mGeo[0] == 0 && mHaveCarriedGeo) {
+            System.arraycopy(mCarriedGeo, 0, mGeo, 0, mGeo.length);
+        }
+        mHaveCarriedGeo = false;
         if (mFirstTimestampNs < 0) {
             mFirstTimestampNs = timestampNs;
         }
         mLastTimestampNs = timestampNs;
-
-        writeHeaderIfNeeded(width, height, pose[7], pose[8], pose[9], pose[10]);
-        writePoseLine(timestampNs, pose, geo, conditions);
-        if (mDepthActive && depth != null && depthConfidence != null && depthDims != null) {
-            enqueueDepthFrame(depth, depthConfidence, depthDims[0], depthDims[1], depthTimestampNs,
-                              width, height, pose[7], pose[8], pose[9], pose[10]);
-        }
-
-        try {
-            encodeFrame(y, u, v, width, height, yStride, uStride, uPixelStride, vStride, vPixelStride,
-                        timestampNs - mFirstTimestampNs);
-        } catch (Exception e) {
-            reportError("video encode failed: " + e.getMessage());
-        }
+        writePoseLine(timestampNs, mPose, mGeo, hasConditions ? mConditions : null);
     }
 
     private volatile String mHeaderExtra = "";
@@ -418,10 +729,7 @@ public class ARSessionRecorder {
             return;
         }
         mWroteHeader = true;
-        mHevc = mHevcRequested && hasHevcEncoder(width, height);
-        if (mHevcRequested && !mHevc) {
-            Log.i(TAG, "ARSessionRecorder: no HEVC encoder for " + width + "x" + height + ", recording H.264");
-        }
+        decideCodec(width, height);
         // Extrinsics default to identity — a safe fallback;
         // ARCore does not expose a per-device IMU/camera calibration to do
         // better here (matches the iOS recorder's same default). ARCore has no
@@ -435,9 +743,9 @@ public class ARSessionRecorder {
             mHeaderExtra.isEmpty() ? "" : "," + mHeaderExtra);
         // Written immediately, not buffered — the header must be the sidecar's
         // first line, which it always is as long as it's flushed before any
-        // buffered imu/pose line (guaranteed: header is only ever written from
-        // onRecordingFrame() on the first call, before that call's own
-        // writePoseLine(), and before flushBufferedLinesSorted() ever runs).
+        // buffered imu/pose line (guaranteed: header is only ever written by
+        // the recorder thread's first frame, before its writePoseLine(), and
+        // before flushBufferedLinesSorted() ever runs).
         synchronized (mSidecarLock) {
             if (mSidecar == null) {
                 return;
@@ -449,6 +757,17 @@ public class ARSessionRecorder {
             } catch (IOException e) {
                 reportError("session.jsonl write failed: " + e.getMessage());
             }
+        }
+    }
+
+    private void decideCodec(int width, int height) {
+        if (mCodecDecided) {
+            return;
+        }
+        mCodecDecided = true;
+        mHevc = mHevcRequested && hasHevcEncoder(width, height);
+        if (mHevcRequested && !mHevc) {
+            Log.i(TAG, "ARSessionRecorder: no HEVC encoder for " + width + "x" + height + ", recording H.264");
         }
     }
 
@@ -471,6 +790,7 @@ public class ARSessionRecorder {
             mLastGravity[0], mLastGravity[1], mLastGravity[2]));
         // geo[0] (hasGps) gates the whole field. A position without a valid
         // heading is still written, with the heading fields null.
+        boolean hasGps = false;
         if (geo != null && geo.length >= 7 && geo[0] != 0
                 && isFinite(geo[1]) && isFinite(geo[2]) && isFinite(geo[3])) {
             String hAcc = isFinite(geo[4]) && geo[4] >= 0 ? String.format(Locale.US, "%.3f", geo[4]) : "null";
@@ -482,7 +802,7 @@ public class ARSessionRecorder {
                 ",\"gps\":{\"lat\":%.8f,\"lon\":%.8f,\"alt\":%.3f," +
                 "\"h_accuracy\":%s,\"heading\":%s,\"heading_accuracy\":%s}",
                 geo[1], geo[2], geo[3], hAcc, heading, headingAcc));
-            mGpsFixCount++;
+            hasGps = true;
         }
         // conditions = [exposure s, ISO, pixel intensity, tracking (0 normal, 1 limited,
         // 2 not available), arcore::TrackingFailureReason]; what ViroScan needs to judge
@@ -507,8 +827,12 @@ public class ARSessionRecorder {
               .append(reasonName != null ? "\"" + reasonName + "\"" : "null");
         }
         sb.append("}");
-        bufferLine(timestampNs, sb.toString());
-        mPoseCount++;
+        if (bufferLine(timestampNs, sb.toString())) {
+            mPoseCount++;
+            if (hasGps) {
+                mGpsFixCount++;
+            }
+        }
     }
 
     // Intrinsics are the camera image's; the depth map is a different size, so each axis is
@@ -559,9 +883,10 @@ public class ARSessionRecorder {
                     "\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,\"source\":\"arcore\"}",
                     depthTimestampNs, depthName, confidenceName, depthWidth, depthHeight,
                     dfx, dfy, dcx, dcy);
-                bufferLine(depthTimestampNs, line);
-                mDepthFramesWritten.incrementAndGet();
-                mDepthBytesWritten.addAndGet(pngBytes);
+                if (bufferLine(depthTimestampNs, line)) {
+                    mDepthFramesWritten.incrementAndGet();
+                    mDepthBytesWritten.addAndGet(pngBytes);
+                }
             }
         });
     }
@@ -588,22 +913,22 @@ public class ARSessionRecorder {
     // mSidecar, then sorted by timestamp and flushed at stop() — see
     // flushBufferedLinesSorted(). Without this, the format's documented
     // "monotonic timestamp_ns order" guarantee breaks: imu arrives on the
-    // SensorManager listener (main Looper thread) while pose is written from
-    // onRecordingFrame() (the native/GL callback thread, doing much more work
-    // per call — image packing + MediaCodec encode), so pose lines can land
+    // SensorManager listener (main Looper thread) while pose is written by
+    // the recorder thread once its frame is encoded, so pose lines can land
     // in the file later than their own timestamp would place them relative to
     // imu, even though each stream is individually monotonic. Matches the
     // same fix applied to VROARSessionRecorderIOS.
     private final java.util.List<long[]> mBufferedTimestamps = new java.util.ArrayList<>();
     private final java.util.List<String> mBufferedLines = new java.util.ArrayList<>();
 
-    private void bufferLine(long timestampNs, String line) {
+    private boolean bufferLine(long timestampNs, String line) {
         synchronized (mSidecarLock) {
             if (mSidecar == null) {
-                return;
+                return false;
             }
             mBufferedTimestamps.add(new long[]{timestampNs, mBufferedLines.size()});
             mBufferedLines.add(line);
+            return true;
         }
     }
 
@@ -630,63 +955,46 @@ public class ARSessionRecorder {
             }
             mBufferedTimestamps.clear();
             mBufferedLines.clear();
+            // Closed in the same lock, so a late depth line is refused (bufferLine returns
+            // false) instead of stored after the flush and never written.
+            try {
+                mSidecar.close();
+            } catch (IOException e) {
+                Log.w(TAG, "ARSessionRecorder: failed to close session.jsonl", e);
+            }
+            mSidecar = null;
         }
     }
 
-    // Fallback only — see fillInputBuffer(). Tightly-packed planar I420, which is
-    // right only for genuinely planar encoders; NV12 ones get scrambled chroma.
-    private void packI420(byte[] y, byte[] u, byte[] v, int width, int height,
-                          int yStride, int uStride, int uPixelStride, int vStride, int vPixelStride) {
-        int frameSize = width * height;
-        int chromaWidth = width / 2, chromaHeight = height / 2;
-        if (mI420Buffer == null || mI420Buffer.length != frameSize + 2 * chromaWidth * chromaHeight) {
-            mI420Buffer = new byte[frameSize + 2 * chromaWidth * chromaHeight];
+    // Recorder thread. False when no encoder input buffer came free in time: the frame is dropped.
+    private boolean encodeFrame(ByteBuffer frame, int width, int height,
+                                int yOffset, int yStride, int uOffset, int uStride, int uPixelStride,
+                                int vOffset, int vStride, int vPixelStride, long presentationTimeNs)
+            throws IOException {
+        int inputIndex = mEncoder.dequeueInputBuffer(0);
+        if (inputIndex < 0) {
+            drainEncoder(false);
+            inputIndex = mEncoder.dequeueInputBuffer(INPUT_BUFFER_WAIT_US);
         }
-        int dst = 0;
-        for (int row = 0; row < height; row++) {
-            System.arraycopy(y, row * yStride, mI420Buffer, dst, width);
-            dst += width;
+        if (inputIndex < 0) {
+            return false;
         }
-        for (int row = 0; row < chromaHeight; row++) {
-            int rowBase = row * uStride;
-            for (int col = 0; col < chromaWidth; col++) {
-                mI420Buffer[dst++] = u[rowBase + col * uPixelStride];
-            }
-        }
-        for (int row = 0; row < chromaHeight; row++) {
-            int rowBase = row * vStride;
-            for (int col = 0; col < chromaWidth; col++) {
-                mI420Buffer[dst++] = v[rowBase + col * vPixelStride];
-            }
-        }
-    }
-
-    private void encodeFrame(byte[] y, byte[] u, byte[] v, int width, int height,
-                             int yStride, int uStride, int uPixelStride, int vStride, int vPixelStride,
-                             long presentationTimeNs) throws IOException {
-        if (mEncoder == null) {
-            initEncoder(width, height);
-        }
-
-        int inputIndex = mEncoder.dequeueInputBuffer(10_000);
-        if (inputIndex >= 0) {
-            fillInputBuffer(inputIndex, y, u, v, width, height,
-                            yStride, uStride, uPixelStride, vStride, vPixelStride);
-            long presentationTimeUs = presentationTimeNs / 1000;
-            // Nominal 4:2:0 size — a size declaration, not a layout claim.
-            int frameBytes = width * height * 3 / 2;
-            mEncoder.queueInputBuffer(inputIndex, 0, frameBytes, presentationTimeUs, 0);
-        }
+        fillInputBuffer(inputIndex, frame, width, height, yOffset, yStride, uOffset, uStride, uPixelStride,
+                        vOffset, vStride, vPixelStride);
+        // Nominal 4:2:0 size — a size declaration, not a layout claim.
+        int frameBytes = width * height * 3 / 2;
+        mEncoder.queueInputBuffer(inputIndex, 0, frameBytes, presentationTimeNs / 1000, 0);
+        mFramesEncoded++;
         drainEncoder(false);
+        return true;
     }
 
     // COLOR_FormatYUV420Flexible promises 8-bit 4:2:0, not a byte layout — the real
     // one is device-specific (commonly NV12 semi-planar, padded row stride). So go
     // through getInputImage(), which exposes the encoder's actual planes and strides.
-    private void fillInputBuffer(int inputIndex, byte[] y, byte[] u, byte[] v,
-                                 int width, int height,
-                                 int yStride, int uStride, int uPixelStride,
-                                 int vStride, int vPixelStride) {
+    private void fillInputBuffer(int inputIndex, ByteBuffer frame, int width, int height,
+                                 int yOffset, int yStride, int uOffset, int uStride, int uPixelStride,
+                                 int vOffset, int vStride, int vPixelStride) {
         Image image = null;
         try {
             image = mEncoder.getInputImage(inputIndex);
@@ -695,11 +1003,12 @@ public class ARSessionRecorder {
             Log.w(TAG, "ARSessionRecorder: getInputImage failed, using packed fallback", e);
         }
 
+        int cw = width / 2, ch = height / 2;
         if (image != null) {
             Image.Plane[] planes = image.getPlanes();
-            copyPlane(y, yStride, 1, planes[0], width, height);
-            copyPlane(u, uStride, uPixelStride, planes[1], width / 2, height / 2);
-            copyPlane(v, vStride, vPixelStride, planes[2], width / 2, height / 2);
+            copyPlane(frame, yOffset, yStride, 1, planes[0], width, height);
+            copyPlane(frame, uOffset, uStride, uPixelStride, planes[1], cw, ch);
+            copyPlane(frame, vOffset, vStride, vPixelStride, planes[2], cw, ch);
             return;
         }
 
@@ -708,42 +1017,46 @@ public class ARSessionRecorder {
             Log.w(TAG, "ARSessionRecorder: encoder has no input Image; falling back to packed "
                     + "I420, chroma may be incorrect on semi-planar encoders");
         }
-        packI420(y, u, v, width, height, yStride, uStride, uPixelStride, vStride, vPixelStride);
-        ByteBuffer inputBuffer = mEncoder.getInputBuffer(inputIndex);
-        inputBuffer.clear();
-        inputBuffer.put(mI420Buffer);
+        // Tightly-packed planar I420, which is right only for genuinely planar encoders.
+        ByteBuffer input = mEncoder.getInputBuffer(inputIndex);
+        input.clear();
+        copyPlane(frame, yOffset, yStride, 1, input, 0, width, 1, width, height);
+        copyPlane(frame, uOffset, uStride, uPixelStride, input, width * height, cw, 1, cw, ch);
+        copyPlane(frame, vOffset, vStride, vPixelStride, input, width * height + cw * ch, cw, 1, cw, ch);
     }
 
-    // Both sides carry their own row/pixel stride; neither is assumed packed.
-    private static void copyPlane(byte[] src, int srcRowStride, int srcPixelStride,
+    private static void copyPlane(ByteBuffer src, int srcOffset, int srcRowStride, int srcPixelStride,
                                   Image.Plane dst, int w, int h) {
-        copyPlane(src, srcRowStride, srcPixelStride,
-                  dst.getBuffer(), dst.getRowStride(), dst.getPixelStride(), w, h);
+        copyPlane(src, srcOffset, srcRowStride, srcPixelStride,
+                  dst.getBuffer(), 0, dst.getRowStride(), dst.getPixelStride(), w, h);
     }
 
-    // Split out so the stride arithmetic is testable off-device (Image.Plane cannot
-    // be constructed in a host-side test; a ByteBuffer plus its strides can).
-    static void copyPlane(byte[] src, int srcRowStride, int srcPixelStride,
-                          ByteBuffer buf, int dstRowStride, int dstPixelStride, int w, int h) {
-        if (srcPixelStride == 1 && dstPixelStride == 1) {
-            // Both sides packed within the row: bulk-copy row by row.
-            for (int row = 0; row < h; row++) {
-                buf.position(row * dstRowStride);
-                buf.put(src, row * srcRowStride, w);
+    // Both sides carry their own row/pixel stride; neither is assumed packed. Native when it
+    // can be: a per-byte loop through ByteBuffer is too slow for 30 fps in a debuggable app.
+    static void copyPlane(ByteBuffer src, int srcOffset, int srcRowStride, int srcPixelStride,
+                          ByteBuffer dst, int dstOffset, int dstRowStride, int dstPixelStride, int w, int h) {
+        if (sNativeCopy) {
+            try {
+                if (nativeCopyPlane(src, srcOffset, srcRowStride, srcPixelStride,
+                                    dst, dstOffset, dstRowStride, dstPixelStride, w, h)) {
+                    return;
+                }
+            } catch (UnsatisfiedLinkError e) {
+                sNativeCopy = false;
             }
-            return;
         }
-
-        // At least one side interleaves (NV12/NV21): copy pixel by pixel.
         for (int row = 0; row < h; row++) {
-            int srcBase = row * srcRowStride;
-            int dstBase = row * dstRowStride;
+            int s = srcOffset + row * srcRowStride;
+            int d = dstOffset + row * dstRowStride;
             for (int col = 0; col < w; col++) {
-                buf.position(dstBase + col * dstPixelStride);
-                buf.put(src[srcBase + col * srcPixelStride]);
+                dst.put(d + col * dstPixelStride, src.get(s + col * srcPixelStride));
             }
         }
     }
+
+    private static native boolean nativeCopyPlane(ByteBuffer src, int srcOffset, int srcRowStride,
+                                                  int srcPixelStride, ByteBuffer dst, int dstOffset,
+                                                  int dstRowStride, int dstPixelStride, int w, int h);
 
     private void initEncoder(int width, int height) throws IOException {
         mWidth = width;
@@ -755,17 +1068,22 @@ public class ARSessionRecorder {
             if (!mHevc) {
                 throw e;
             }
-            // The header already says hevc; the video decides, so say why it is not
             Log.w(TAG, "ARSessionRecorder: HEVC encoder failed (" + e.getMessage() + "), recording H.264");
             mHevc = false;
             mEncoder = createEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         }
 
-        mMuxer = new MediaMuxer(mOutputDir + "/video.mp4", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-        // Container-level only: players show it upright while the frames stay
-        // sensor-native, so they still match session.jsonl's intrinsics. Consumers
-        // decoding for tracking must pass ffmpeg -noautorotate.
-        mMuxer.setOrientationHint(getSensorOrientationDegrees());
+        try {
+            mMuxer = new MediaMuxer(mOutputDir + "/video.mp4", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            // Container-level only: players show it upright while the frames stay
+            // sensor-native, so they still match session.jsonl's intrinsics. Consumers
+            // decoding for tracking must pass ffmpeg -noautorotate.
+            mMuxer.setOrientationHint(getSensorOrientationDegrees());
+        } catch (IOException | RuntimeException e) {
+            // No half-built pair: the next frame builds both again.
+            releaseVideo(true);
+            throw e;
+        }
         mMuxerStarted = false;
         mVideoTrackIndex = -1;
     }
@@ -813,9 +1131,10 @@ public class ARSessionRecorder {
     private void drainEncoder(boolean endOfStream) {
         boolean waitForEnd = endOfStream && queueEndOfStream();
         long deadline = System.nanoTime() + END_OF_STREAM_TIMEOUT_NS;
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        MediaCodec.BufferInfo info = mBufferInfo;
         while (true) {
-            int outputIndex = mEncoder.dequeueOutputBuffer(info, 10_000);
+            // Between frames only what is ready is taken; the end of the stream is waited for.
+            int outputIndex = mEncoder.dequeueOutputBuffer(info, waitForEnd ? 10_000 : 0);
             if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 mVideoTrackIndex = mMuxer.addTrack(mEncoder.getOutputFormat());
                 mMuxer.start();
