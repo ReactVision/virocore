@@ -185,6 +185,9 @@ VROARSessionARCore::~VROARSessionARCore() {
   if (_frame) {
     delete (_frame);
   }
+  // A session destroyed mid-recording (its view torn down before the stop ran) would
+  // otherwise keep the Java ARScene alive through this global ref.
+  setRecordingJavaCallback(nullptr);
 
   // Remove all anchors
   pinfo("Removing all anchors (%d) from session", (int)_anchors.size());

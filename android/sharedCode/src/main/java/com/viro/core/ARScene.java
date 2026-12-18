@@ -600,6 +600,8 @@ public class ARScene extends Scene {
     // Start and stop run on their own threads; taking or setting mSessionRecorder under this lock makes
     // each stop own one recorder, so a second stop answers "Not recording" as on iOS.
     private final Object mRecorderLock = new Object();
+    // The stop dispose() started for a recording nobody had stopped, until stopRecording() reads it.
+    private java.util.concurrent.FutureTask<RecordingResult> mDisposeStop;
     private RecordingStartListener mRecordingStartListener;
 
     // Geospatial API state
@@ -667,11 +669,30 @@ public class ARScene extends Scene {
     public void dispose() {
         stopHeadsetImageTracking();
         stopPassthroughSource();
+        stopRecordingOnDispose();
         super.dispose();
         if (mNativeARDelegateRef != 0) {
             nativeDestroyARSceneDelegate(mNativeARDelegateRef);
             mNativeARDelegateRef = 0;
         }
+    }
+
+    // A scene torn down mid-recording: its recorder thread would otherwise wait for frames
+    // forever. Finished off this thread, since stop() blocks; a stopRecording() already on its
+    // way gets the result from mDisposeStop. The native recording is left alone, as before:
+    // the session is shared, and may be recording for another scene by now.
+    private void stopRecordingOnDispose() {
+        java.util.concurrent.FutureTask<RecordingResult> stop;
+        synchronized (mRecorderLock) {
+            com.viro.core.internal.ARSessionRecorder recorder = mSessionRecorder;
+            if (recorder == null) {
+                return;
+            }
+            mSessionRecorder = null;
+            stop = new java.util.concurrent.FutureTask<>(recorder::stop);
+            mDisposeStop = stop;
+        }
+        new Thread(stop, "ViroRecorderStop").start();
     }
 
     /**
@@ -1373,14 +1394,27 @@ public class ARScene extends Scene {
         stopPassthroughSource();
         if (mNativeRef != 0) nativeStopRecording(mNativeRef);
         com.viro.core.internal.ARSessionRecorder recorder;
+        java.util.concurrent.FutureTask<RecordingResult> disposeStop;
         synchronized (mRecorderLock) {
             recorder = mSessionRecorder;
             mSessionRecorder = null;
+            disposeStop = mDisposeStop;
+            mDisposeStop = null;
         }
-        if (recorder == null) {
-            return new RecordingResult(false, "Not recording", 0, 0, 0, 0, -1);
+        if (recorder != null) {
+            return recorder.stop();
         }
-        return recorder.stop();
+        if (disposeStop != null) {
+            try {
+                return disposeStop.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return new RecordingResult(false, "Interrupted while the recording stopped", 0, 0, 0, 0, -1);
+            } catch (java.util.concurrent.ExecutionException e) {
+                return new RecordingResult(false, "Recording failed to stop: " + e.getCause(), 0, 0, 0, 0, -1);
+            }
+        }
+        return new RecordingResult(false, "Not recording", 0, 0, 0, 0, -1);
     }
 
     /**
