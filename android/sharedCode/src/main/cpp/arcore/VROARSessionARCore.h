@@ -403,6 +403,10 @@ private:
     jobject _recordingJavaCallback = nullptr;
     jmethodID _recordingObtainBufferMethod = nullptr;
     jmethodID _recordingFrameMethod = nullptr;
+    // ARCore returns its previous frame again when no new camera image has arrived; that
+    // frame is not recorded twice. Reset by startRecording().
+    int64_t _lastRecordedFrameTimestampNs = -1;
+    int _recordingRepeatedFrames = 0;
     VROARRecordingStatus _recordingStatus = VROARRecordingStatus::None;
     void recordFrameForRecording(VROARFrameARCore *arFrame);
 

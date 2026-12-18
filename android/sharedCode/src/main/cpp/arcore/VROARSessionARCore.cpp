@@ -3195,6 +3195,8 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
                       isDepthModeEnabled() &&
                       _session->isDepthModeSupported(arcore::DepthMode::Automatic);
     _lastRecordedDepthTimestampNs = -1;
+    _lastRecordedFrameTimestampNs = -1;
+    _recordingRepeatedFrames = 0;
     // The torch needs a reconfigure (a pause and resume of ARCore), so it is set once,
     // here, before the first recorded frame. ARCore has no exposure control, so
     // config.maxExposureSeconds is not honoured on Android.
@@ -3220,6 +3222,10 @@ void VROARSessionARCore::stopRecording(std::function<void(const VROARRecordingRe
     VROARRecordingStatus status = _recordingStatus;
     _recordingStatus = VROARRecordingStatus::None;
     _recordingDepth = false;
+    if (status != VROARRecordingStatus::None) {
+        pinfo("VROARSessionARCore: recording stopped, %d repeated ARCore frames not recorded",
+              _recordingRepeatedFrames);
+    }
     setRecordingJavaCallback(nullptr);
     if (_recordingTorch) {
         _recordingTorch = false;
@@ -3324,6 +3330,11 @@ void VROARSessionARCore::recordFrameForRecording(VROARFrameARCore *arFrame) {
     if (!_recordingJavaCallback || !_recordingObtainBufferMethod || !_recordingFrameMethod) {
         return;
     }
+    int64_t frameTimestampNs = _frame->getTimestampNs();
+    if (frameTimestampNs <= _lastRecordedFrameTimestampNs) {
+        _recordingRepeatedFrames++;
+        return;
+    }
     arcore::Image *img = nullptr;
     arcore::ImageRetrievalStatus status = _frame->acquireCameraImage(&img);
     if (status != arcore::ImageRetrievalStatus::Success || !img) {
@@ -3403,7 +3414,8 @@ void VROARSessionARCore::recordFrameForRecording(VROARFrameARCore *arFrame) {
         cameraARCore->getImageIntrinsics(&fx, &fy, &cx, &cy);
     }
 
-    int64_t timestampNs = _frame->getTimestampNs();
+    int64_t timestampNs = frameTimestampNs;
+    _lastRecordedFrameTimestampNs = frameTimestampNs;
 
     std::vector<uint8_t> depthData, confidenceData;
     int depthWidth = 0, depthHeight = 0;
