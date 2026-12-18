@@ -1268,7 +1268,7 @@ public class ARScene extends Scene {
                             @Override public void onStarted() {
                                 mStarted = true;
                                 mPassthroughRecording = true;
-                                onRecordingStartSuccess(false);
+                                onRecordingStartSuccess(false, 0, 0);
                             }
                             @Override public void onError(String message) {
                                 if (mStarted) {
@@ -1417,9 +1417,12 @@ public class ARScene extends Scene {
 
     // Called by native (ARSceneController_JNI.cpp::nativeStartRecording) once
     // the session has actually started recording.
-    void onRecordingStartSuccess(boolean depthActive) {
-        if (mSessionRecorder != null) {
-            mSessionRecorder.setDepthActive(depthActive);
+    // imageWidth x imageHeight is the camera image's size when native knows it (0 x 0 otherwise).
+    void onRecordingStartSuccess(boolean depthActive, int imageWidth, int imageHeight) {
+        com.viro.core.internal.ARSessionRecorder recorder = mSessionRecorder;
+        if (recorder != null) {
+            recorder.setDepthActive(depthActive);
+            recorder.prepareEncoder(imageWidth, imageHeight);
         }
         if (mRecordingStartListener != null) {
             mRecordingStartListener.onSuccess();

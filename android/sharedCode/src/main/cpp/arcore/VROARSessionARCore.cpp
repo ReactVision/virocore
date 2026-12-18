@@ -3214,6 +3214,14 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
     }
 }
 
+void VROARSessionARCore::getRecordingImageSize(int *outWidth, int *outHeight) const {
+    *outWidth = 0;
+    *outHeight = 0;
+    if (_frame && _frame->getTimestampNs() > 0) {
+        _frame->getImageDimensions(outWidth, outHeight);
+    }
+}
+
 bool VROARSessionARCore::isRecordingDepthSupported() const {
     return _session != nullptr && _session->isDepthModeSupported(arcore::DepthMode::Automatic);
 }

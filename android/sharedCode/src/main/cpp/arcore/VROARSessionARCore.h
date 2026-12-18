@@ -322,6 +322,12 @@ public:
      session was measuring depth. Valid from the startRecording() success callback.
      */
     bool isRecordingDepth() const { return _recordingDepth; }
+
+    /*
+     Size of the CPU camera image the recording copies each frame, or 0 x 0 before the
+     first frame. Lets the recorder build its encoder before that frame arrives.
+     */
+    void getRecordingImageSize(int *outWidth, int *outHeight) const;
     VROARCaptureConditions getCaptureConditions() const override;
 
     /*

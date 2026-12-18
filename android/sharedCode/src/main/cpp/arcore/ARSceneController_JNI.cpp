@@ -1915,8 +1915,11 @@ VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
                 VRO_ENV env = VROPlatformGetJNIEnv();
                 VRO_OBJECT obj_j2 = VRO_NEW_LOCAL_REF(obj_w);
                 if (!VRO_IS_OBJECT_NULL(obj_j2)) {
-                    VROPlatformCallHostFunction(obj_j2, "onRecordingStartSuccess", "(Z)V",
-                                                (jboolean) session->isRecordingDepth());
+                    int width = 0, height = 0;
+                    session->getRecordingImageSize(&width, &height);
+                    VROPlatformCallHostFunction(obj_j2, "onRecordingStartSuccess", "(ZII)V",
+                                                (jboolean) session->isRecordingDepth(),
+                                                (jint) width, (jint) height);
                     VRO_DELETE_LOCAL_REF(obj_j2);
                 }
                 VRO_DELETE_WEAK_GLOBAL_REF(obj_w);

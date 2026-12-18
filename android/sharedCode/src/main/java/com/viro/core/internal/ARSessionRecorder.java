@@ -147,8 +147,14 @@ public class ARSessionRecorder {
         byte[] depthConfidence;
     }
     private static final Frame END_OF_FRAMES = new Frame();
+    private static final Frame PREPARE_ENCODER = new Frame();
     private final ArrayBlockingQueue<Frame> mFreeFrames = new ArrayBlockingQueue<>(FRAME_POOL_SIZE);
-    private final ArrayBlockingQueue<Frame> mQueuedFrames = new ArrayBlockingQueue<>(FRAME_POOL_SIZE + 1);
+    private final ArrayBlockingQueue<Frame> mQueuedFrames = new ArrayBlockingQueue<>(FRAME_POOL_SIZE + 2);
+    // The image size prepareEncoder() was given, read by the recorder thread.
+    private volatile int mPreparedWidth, mPreparedHeight;
+    // False from prepareEncoder() until the encoder is built: frames are not taken meanwhile.
+    private volatile boolean mEncoderReady = true;
+    private boolean mCodecDecided;
     private int mFramesCreated;
     private Frame mObtainedFrame;
     private volatile boolean mAccepting;
@@ -270,6 +276,8 @@ public class ARSessionRecorder {
         // thread on the first frame, once we know the real image size.
         mMuxerStarted = false;
         mVideoTrackIndex = -1;
+        mCodecDecided = false;
+        mEncoderReady = true;
         mVideoDisabled = false;
         mHaveCarriedGeo = false;
         mFramesDroppedBusy.set(0);
@@ -346,6 +354,10 @@ public class ARSessionRecorder {
     // Recorder thread, after the last frame. The reportError() calls matter: a failure
     // here would otherwise leave getRecordingStatus() reporting success on a broken mp4.
     private void finishVideo() {
+        if (mEncoder != null && mFirstTimestampNs < 0) {
+            releaseVideo(true); // no frame ever reached the encoder: leave no empty video.mp4
+            return;
+        }
         if (mEncoder != null) {
             try {
                 drainEncoder(true); // flush any buffered frames before finalizing the mp4
@@ -370,6 +382,28 @@ public class ARSessionRecorder {
             mMuxer = null;
         }
         mMuxerStarted = false;
+    }
+
+    // Releases an encoder and muxer that have written nothing, and with deleteFile their video.mp4.
+    private void releaseVideo(boolean deleteFile) {
+        if (mEncoder != null) {
+            try {
+                mEncoder.stop();
+            } catch (Exception e) {
+                // Released below either way.
+            }
+            mEncoder.release();
+            mEncoder = null;
+        }
+        if (mMuxer != null) {
+            mMuxer.release();
+            mMuxer = null;
+        }
+        mMuxerStarted = false;
+        mVideoTrackIndex = -1;
+        if (deleteFile && mOutputDir != null) {
+            new File(mOutputDir, "video.mp4").delete();
+        }
     }
 
     private ARScene.RecordingResult buildResult() {
@@ -432,6 +466,26 @@ public class ARSessionRecorder {
     }
 
     /**
+     * Builds the encoder for width x height on the recorder thread now, and takes no frame
+     * until it is built. Building it takes about 150 ms the first time in a process (measured
+     * on a Pixel 6 Pro), five camera frames: built on the first frame, the frames behind it
+     * found every buffer taken and were dropped, leaving a gap near the start of the video.
+     * Now the recording starts that much later instead. Ignored when either size is 0; the
+     * first frame then builds it.
+     */
+    public void prepareEncoder(int width, int height) {
+        if (!mAccepting || width <= 0 || height <= 0) {
+            return;
+        }
+        mPreparedWidth = width;
+        mPreparedHeight = height;
+        mEncoderReady = false;
+        if (!mQueuedFrames.offer(PREPARE_ENCODER)) {
+            mEncoderReady = true;
+        }
+    }
+
+    /**
      * Called on the camera thread (native's VROARSessionARCore::recordFrameForRecording,
      * via ARScene, or {@link #recordImage}) for each frame: a direct buffer with room for
      * the metadata block and imageBytes of planes, or null while the recorder thread still
@@ -439,7 +493,7 @@ public class ARSessionRecorder {
      * caller fills it (see META_*) and hands it back to {@link #onRecordingFrame}.
      */
     public ByteBuffer obtainFrameBuffer(int imageBytes) {
-        if (!mAccepting || imageBytes <= 0) {
+        if (!mAccepting || !mEncoderReady || imageBytes <= 0) {
             return null;
         }
         Frame frame = mFreeFrames.poll();
@@ -519,12 +573,30 @@ public class ARSessionRecorder {
         onRecordingFrame(buffer, null, null);
     }
 
+    private void prepareEncoderNow(int width, int height) {
+        try {
+            if (mEncoder == null && !mVideoDisabled) {
+                decideCodec(width, height);
+                initEncoder(width, height);
+            }
+        } catch (Exception e) {
+            // The first frame tries again, and reports the failure if it fails too.
+            Log.w(TAG, "ARSessionRecorder: could not prepare the encoder", e);
+        } finally {
+            mEncoderReady = true;
+        }
+    }
+
     private void runRecorder() {
         try {
             while (true) {
                 Frame frame = mQueuedFrames.take();
                 if (frame == END_OF_FRAMES) {
                     break;
+                }
+                if (frame == PREPARE_ENCODER) {
+                    prepareEncoderNow(mPreparedWidth, mPreparedHeight);
+                    continue;
                 }
                 long start = System.nanoTime();
                 try {
@@ -626,10 +698,7 @@ public class ARSessionRecorder {
             return;
         }
         mWroteHeader = true;
-        mHevc = mHevcRequested && hasHevcEncoder(width, height);
-        if (mHevcRequested && !mHevc) {
-            Log.i(TAG, "ARSessionRecorder: no HEVC encoder for " + width + "x" + height + ", recording H.264");
-        }
+        decideCodec(width, height);
         // Extrinsics default to identity — a safe fallback;
         // ARCore does not expose a per-device IMU/camera calibration to do
         // better here (matches the iOS recorder's same default). ARCore has no
@@ -657,6 +726,17 @@ public class ARSessionRecorder {
             } catch (IOException e) {
                 reportError("session.jsonl write failed: " + e.getMessage());
             }
+        }
+    }
+
+    private void decideCodec(int width, int height) {
+        if (mCodecDecided) {
+            return;
+        }
+        mCodecDecided = true;
+        mHevc = mHevcRequested && hasHevcEncoder(width, height);
+        if (mHevcRequested && !mHevc) {
+            Log.i(TAG, "ARSessionRecorder: no HEVC encoder for " + width + "x" + height + ", recording H.264");
         }
     }
 
@@ -845,6 +925,14 @@ public class ARSessionRecorder {
                                 int yOffset, int yStride, int uOffset, int uStride, int uPixelStride,
                                 int vOffset, int vStride, int vPixelStride, long presentationTimeNs)
             throws IOException {
+        if (mEncoder != null && (width != mWidth || height != mHeight)) {
+            if (mFirstTimestampNs >= 0) {
+                throw new IOException("camera image size changed from " + mWidth + "x" + mHeight
+                        + " to " + width + "x" + height);
+            }
+            // Prepared for another size and nothing encoded yet: start again at this one.
+            releaseVideo(true);
+        }
         if (mEncoder == null) {
             initEncoder(width, height);
         }
