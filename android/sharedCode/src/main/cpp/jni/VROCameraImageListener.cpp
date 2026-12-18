@@ -34,11 +34,36 @@
 // the previous frame has reached the Java listener; the conversion to rotated RGBA runs
 // on a background thread and the listener is still called on the application thread.
 
-static const int kCameraImageLogInterval = 100;
+static const double kCameraImageLogIntervalMs = 10000;
 
 VROCameraImageDelivery::VROCameraImageDelivery(VRO_OBJECT listener_j) {
     VRO_ENV env = VROPlatformGetJNIEnv();
     listener_w = VRO_NEW_WEAK_GLOBAL_REF(listener_j);
+    jclass cls = env->GetObjectClass(listener_j);
+    readyMethod = env->GetMethodID(cls, "isReadyForCameraImage", "()Z");
+    if (!readyMethod) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(cls);
+}
+
+static bool isListenerReady(VROCameraImageDelivery &d) {
+    if (!d.readyMethod) {
+        return true;
+    }
+    VRO_ENV env = VROPlatformGetJNIEnv();
+    VRO_OBJECT listener = VRO_NEW_LOCAL_REF(d.listener_w);
+    if (VRO_IS_OBJECT_NULL(listener)) {
+        return false;
+    }
+    bool ready = env->CallBooleanMethod(listener, d.readyMethod);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        ready = true;
+    }
+    VRO_DELETE_LOCAL_REF(listener);
+    return ready;
 }
 
 VROCameraImageDelivery::~VROCameraImageDelivery() {
@@ -101,9 +126,14 @@ static void convertAndDeliver(std::shared_ptr<VROCameraImageDelivery> d) {
         VRO_DELETE_LOCAL_REF(listener);
 
         d->framesDelivered++;
-        if (d->framesDelivered % kCameraImageLogInterval == 0) {
-            pinfo("Camera image listener: %d frames delivered, %d skipped while one was in flight, %.1f ms a conversion",
-                  d->framesDelivered, d->framesSkipped, d->convertMs / d->framesDelivered);
+        double now = VROTimeCurrentMillis();
+        if (d->lastLogMs < 0) {
+            d->lastLogMs = now;
+        } else if (now - d->lastLogMs >= kCameraImageLogIntervalMs) {
+            d->lastLogMs = now;
+            pinfo("Camera image listener: %d frames delivered, %d skipped while one was in flight, "
+                  "%d while the listener was not ready, %.1f ms a conversion",
+                  d->framesDelivered, d->framesSkipped, d->framesNotReady, d->convertMs / d->framesDelivered);
         }
         d->inFlight = false;
     });
@@ -142,6 +172,14 @@ void VROCameraImageFrameListener::onFrameWillRender(const VRORenderContext &cont
     std::shared_ptr<VROCameraImageDelivery> d = _delivery;
     if (d->inFlight) {
         d->framesSkipped++;
+        return;
+    }
+    double timestamp = frame->getTimestamp();
+    if (timestamp == d->lastTimestamp) {
+        return;
+    }
+    if (!isListenerReady(*d)) {
+        d->framesNotReady++;
         return;
     }
 
@@ -196,6 +234,7 @@ void VROCameraImageFrameListener::onFrameWillRender(const VRORenderContext &cont
         d->rotation = (int) rotation;
         camera->getViewportCropRectangle(imageWidth, imageHeight,
                                          &d->cropLeft, &d->cropTop, &d->cropWidth, &d->cropHeight);
+        d->lastTimestamp = timestamp;
         d->inFlight = true;
     });
     if (!copied || !d->inFlight) {

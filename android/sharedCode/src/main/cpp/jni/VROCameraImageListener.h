@@ -46,6 +46,10 @@ struct VROCameraImageDelivery {
     ~VROCameraImageDelivery();
 
     VRO_OBJECT listener_w;
+    // CameraImageListener.isReadyForCameraImage(), asked before each copy.
+    jmethodID readyMethod = nullptr;
+    // The ARCore timestamp of the last frame copied: a repeated frame is not converted again.
+    double lastTimestamp = -1;
     // Set from the render thread's copy until the Java callback returns; while set,
     // new camera frames are not copied.
     std::atomic<bool> inFlight{false};
@@ -61,8 +65,10 @@ struct VROCameraImageDelivery {
     int rgbaCapacity = 0;
     jobject rgbaBuffer = nullptr;
 
-    // Logged now and then, to see how many frames the listener actually gets.
+    // Totals logged every 10 s, to see how many frames the listener actually gets.
+    double lastLogMs = -1;
     int framesSkipped = 0;
+    int framesNotReady = 0;
     int framesDelivered = 0;
     double convertMs = 0;
 };

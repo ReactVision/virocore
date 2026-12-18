@@ -1068,8 +1068,9 @@ public class ViroViewARCore extends ViroView {
     }
 
     /**
-     * Install a {@link CameraImageListener} which will be invoked each frame as the AR camera
-     * image is updated. This can be used to perform additional processing on the real-world
+     * Install a {@link CameraImageListener} which will be invoked with the AR camera image as it
+     * is updated (see the listener for which frames it receives), on the application thread.
+     * This can be used to perform additional processing on the real-world
      * images before they are rendered to the device.
      *
      * @param context The {@link ViroContext} is required to set an image listener.

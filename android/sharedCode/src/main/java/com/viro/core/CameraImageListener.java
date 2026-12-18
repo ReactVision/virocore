@@ -26,7 +26,9 @@ package com.viro.core;
 import java.nio.ByteBuffer;
 
 /**
- * CameraImageListener receives a callback each time the AR camera image is updated. This can be
+ * CameraImageListener receives the AR camera image as it is updated: one image at a time, skipping
+ * frames while an earlier image is still being converted or delivered, or while
+ * {@link #isReadyForCameraImage()} returns false. This can be
  * used to process camera imagery, for your own purposes, as it is rendered to the device. This
  * listener is installed via {@link ViroViewARCore#setCameraImageListener(ViroContext, CameraImageListener)}.
  */
@@ -61,5 +63,17 @@ public interface CameraImageListener {
      */
     public void onCameraImageUpdated(ByteBuffer buffer, int width, int height, CameraIntrinsics intrinsics,
                                      int cropLeft, int cropTop, int cropWidth, int cropHeight);
+
+    /**
+     * Whether this listener will use the next camera image. Asked on the render thread before
+     * each frame is copied and converted for {@link #onCameraImageUpdated}, so it must return at
+     * once. A listener that is still busy with an earlier image, or wants images less often than
+     * the camera makes them, returns false and the frame is skipped without that work.
+     *
+     * @return True (the default) to receive the next image.
+     */
+    default boolean isReadyForCameraImage() {
+        return true;
+    }
 
 }
