@@ -1,29 +1,24 @@
 # Release Notes
 
-## v3.5.0
+## v3.5.1
 
-**Quest draws the wearer's hands as an outline and can ask for Space Setup, a drag can report without moving, Android plays video as an emission map, the web build takes camera planes and caps its frame rate, and a round of renderer and input fixes.**
+**Android and Quest move many nodes a frame for the cost of one bounds pass, cloud anchor hosts report how many features they stored, cancelled touches end on Android and iOS, and a bad shader no longer takes a web page down.**
 
-### Quest (OpenXR)
+### Performance
 
-- **Hand outline:** `ViroViewOpenXR.setHandOutlineEnabled`, drawn over virtual content from the hand-occlusion geometry.
-- **Space Setup:** `ViroViewOpenXR.requestSpaceSetup(SpaceSetupListener)` through `XR_FB_scene_capture`, answered once on the UI thread; the room is queried again on the next frame when it completes.
-- **The laser ends at the grab point while dragging,** and no longer sticks during a drag that leaves its node in place.
+- **Android and Quest: one bounds pass per scene per main-thread task** (`Node.updateAllUmbrellaBounds`, `CoalescedUpdater`). Every `setPosition`, `setRotation` and `setScale` walked the whole scene with a JNI call per node; `getBoundingBox()` and `getBoundingBoxLocal()` still return current bounds.
+
+### Cloud anchors
+
+- **`rvGetScanDiagnosticsJson` covers anchor-placed hosts** and adds `storedFeatures`, `minStoredFeatures` and `recommendedStoredFeatures`, from Spatial 1.5.1, which refuses a host that stores fewer than 100 features.
 
 ### Input
 
-- **`VRODragType::ReportOnly`:** the node stays put and the drag is reported.
-- **Taps reach the scene on Android** (`ViroTouchGestureListener`), go to what is under the finger on phones and the web, and a handler-less node under a rotated parent no longer takes them.
+- **Android: a touch taken by a parent view ends** (`ViroTouchGestureListener` handles `ACTION_CANCEL`): the drag ends and no click fires.
+- **iOS: a cancelled pan cancels the touch** instead of moving it, and a cancelled pinch or rotation ends like a lifted finger.
 
-### Rendering
+### Fixes
 
-- **Android: video as an emission map** (`VROShaderFactory::createEmissiveEGLImageModifier`).
-- **`vec2` and texture shader uniforms survive a material copy;** Android can set `vec2` (`Material.setShaderUniform(String, float, float)`).
-- **Rough metal under HDR lighting is smooth,** PBR with a custom surface modifier keeps its colour, text atlas rows no longer overlap (OpenGL and Metal), particle explosions draw, and a glTF mesh sharing a buffer view no longer overruns its descriptor.
-- **Android: leaving a scene with a `ViroGameLoop` no longer crashes.**
-
-### Web
-
-- **`viroUpdateTextureFromYuv` and `viroSetSourceTextureRotation`:** camera planes converted and turned on the GPU.
-- **`viroSetMaxFrameRate`** and **`viroSetShaderOverrides`** (overrides that can be cleared and re-applied).
-- **A portal's sky shows through its doorway from outside.**
+- **Android: the game loop no longer races the render thread** when a `ViroGameLoop` mounts, unmounts or changes its fixed rate mid-frame.
+- **Web: a shader that fails to compile is skipped and logged** instead of aborting the page.
+- **Web: shader overrides reach only as far as native.** **Binding change:** `viroSetShaderOverrides(node, materials, recursive)` and `viroApplyShaderOverride(node, material, recursive)` take a third argument.

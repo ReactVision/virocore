@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## Unreleased
+## v3.5.1 — 17 December 2026
 
 ### Added
 
