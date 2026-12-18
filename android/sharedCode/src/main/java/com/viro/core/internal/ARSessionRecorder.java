@@ -161,6 +161,7 @@ public class ARSessionRecorder {
     private Thread mRecorderThread;
     private final AtomicInteger mFramesDroppedBusy = new AtomicInteger();
     private int mFramesDroppedEncoder;
+    private int mFramesEncoded;
     private long mRecorderNanos;
     private int mFramesProcessed;
     // Recorder-thread copies of a frame's metadata.
@@ -282,6 +283,7 @@ public class ARSessionRecorder {
         mHaveCarriedGeo = false;
         mFramesDroppedBusy.set(0);
         mFramesDroppedEncoder = 0;
+        mFramesEncoded = 0;
         mRecorderNanos = 0;
         mFramesProcessed = 0;
         mObtainedFrame = null;
@@ -345,7 +347,6 @@ public class ARSessionRecorder {
                 mFramesProcessed > 0 ? mRecorderNanos / 1e6 / mFramesProcessed : 0.0));
         drainDepthWrites();
         flushBufferedLinesSorted();
-        closeSidecarQuietly();
         mFreeFrames.clear();
         mFramesCreated = 0;
         return buildResult();
@@ -354,7 +355,7 @@ public class ARSessionRecorder {
     // Recorder thread, after the last frame. The reportError() calls matter: a failure
     // here would otherwise leave getRecordingStatus() reporting success on a broken mp4.
     private void finishVideo() {
-        if (mEncoder != null && mFirstTimestampNs < 0) {
+        if (mEncoder != null && mFramesEncoded == 0) {
             releaseVideo(true); // no frame ever reached the encoder: leave no empty video.mp4
             return;
         }
@@ -613,10 +614,33 @@ public class ARSessionRecorder {
                 mFramesProcessed++;
             }
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return; // stop() gave up waiting; it no longer expects video.mp4 to be finished
+            // stop() gave up waiting and no longer expects video.mp4 to be finished; still free
+            // the encoder, since a device runs only a few at once.
+            releaseVideo(false);
+            return;
         }
         finishVideo();
+    }
+
+    private void disableVideo(Exception e) {
+        mVideoDisabled = true;
+        Log.w(TAG, "ARSessionRecorder: video encode failed", e);
+        reportError("video encode failed: " + e.getMessage());
+    }
+
+    private void ensureEncoder(int width, int height) throws IOException {
+        if (mEncoder != null && (width != mWidth || height != mHeight)) {
+            if (mFramesEncoded > 0) {
+                throw new IOException("camera image size changed from " + mWidth + "x" + mHeight
+                        + " to " + width + "x" + height);
+            }
+            // Prepared for another size and nothing encoded yet: start again at this one.
+            releaseVideo(true);
+        }
+        if (mEncoder == null) {
+            decideCodec(width, height);
+            initEncoder(width, height);
+        }
     }
 
     // Recorder thread. A pose line is written only for a frame the encoder took (or once
@@ -644,6 +668,15 @@ public class ARSessionRecorder {
             mConditions[i] = b.getDouble(META_CONDITIONS + i * 8);
         }
 
+        // The encoder is built before the header is written, so the header names the codec
+        // the video really has (HEVC falls back to H.264 when its encoder will not start).
+        if (!mVideoDisabled) {
+            try {
+                ensureEncoder(width, height);
+            } catch (Exception e) {
+                disableVideo(e);
+            }
+        }
         writeHeaderIfNeeded(width, height, mPose[7], mPose[8], mPose[9], mPose[10]);
         if (mDepthActive && frame.depth != null && frame.depthConfidence != null) {
             enqueueDepthFrame(frame.depth, frame.depthConfidence, depthWidth, depthHeight, depthTimestampNs,
@@ -657,9 +690,7 @@ public class ARSessionRecorder {
                 encoded = encodeFrame(b, width, height, yOffset, yStride, uOffset, uStride, uPixelStride,
                                       vOffset, vStride, vPixelStride, ptsNs);
             } catch (Exception e) {
-                mVideoDisabled = true;
-                Log.w(TAG, "ARSessionRecorder: video encode failed", e);
-                reportError("video encode failed: " + e.getMessage());
+                disableVideo(e);
             }
         }
 
@@ -759,6 +790,7 @@ public class ARSessionRecorder {
             mLastGravity[0], mLastGravity[1], mLastGravity[2]));
         // geo[0] (hasGps) gates the whole field. A position without a valid
         // heading is still written, with the heading fields null.
+        boolean hasGps = false;
         if (geo != null && geo.length >= 7 && geo[0] != 0
                 && isFinite(geo[1]) && isFinite(geo[2]) && isFinite(geo[3])) {
             String hAcc = isFinite(geo[4]) && geo[4] >= 0 ? String.format(Locale.US, "%.3f", geo[4]) : "null";
@@ -770,7 +802,7 @@ public class ARSessionRecorder {
                 ",\"gps\":{\"lat\":%.8f,\"lon\":%.8f,\"alt\":%.3f," +
                 "\"h_accuracy\":%s,\"heading\":%s,\"heading_accuracy\":%s}",
                 geo[1], geo[2], geo[3], hAcc, heading, headingAcc));
-            mGpsFixCount++;
+            hasGps = true;
         }
         // conditions = [exposure s, ISO, pixel intensity, tracking (0 normal, 1 limited,
         // 2 not available), arcore::TrackingFailureReason]; what ViroScan needs to judge
@@ -795,8 +827,12 @@ public class ARSessionRecorder {
               .append(reasonName != null ? "\"" + reasonName + "\"" : "null");
         }
         sb.append("}");
-        bufferLine(timestampNs, sb.toString());
-        mPoseCount++;
+        if (bufferLine(timestampNs, sb.toString())) {
+            mPoseCount++;
+            if (hasGps) {
+                mGpsFixCount++;
+            }
+        }
     }
 
     // Intrinsics are the camera image's; the depth map is a different size, so each axis is
@@ -847,9 +883,10 @@ public class ARSessionRecorder {
                     "\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,\"source\":\"arcore\"}",
                     depthTimestampNs, depthName, confidenceName, depthWidth, depthHeight,
                     dfx, dfy, dcx, dcy);
-                bufferLine(depthTimestampNs, line);
-                mDepthFramesWritten.incrementAndGet();
-                mDepthBytesWritten.addAndGet(pngBytes);
+                if (bufferLine(depthTimestampNs, line)) {
+                    mDepthFramesWritten.incrementAndGet();
+                    mDepthBytesWritten.addAndGet(pngBytes);
+                }
             }
         });
     }
@@ -884,13 +921,14 @@ public class ARSessionRecorder {
     private final java.util.List<long[]> mBufferedTimestamps = new java.util.ArrayList<>();
     private final java.util.List<String> mBufferedLines = new java.util.ArrayList<>();
 
-    private void bufferLine(long timestampNs, String line) {
+    private boolean bufferLine(long timestampNs, String line) {
         synchronized (mSidecarLock) {
             if (mSidecar == null) {
-                return;
+                return false;
             }
             mBufferedTimestamps.add(new long[]{timestampNs, mBufferedLines.size()});
             mBufferedLines.add(line);
+            return true;
         }
     }
 
@@ -917,6 +955,14 @@ public class ARSessionRecorder {
             }
             mBufferedTimestamps.clear();
             mBufferedLines.clear();
+            // Closed in the same lock, so a late depth line is refused (bufferLine returns
+            // false) instead of stored after the flush and never written.
+            try {
+                mSidecar.close();
+            } catch (IOException e) {
+                Log.w(TAG, "ARSessionRecorder: failed to close session.jsonl", e);
+            }
+            mSidecar = null;
         }
     }
 
@@ -925,18 +971,6 @@ public class ARSessionRecorder {
                                 int yOffset, int yStride, int uOffset, int uStride, int uPixelStride,
                                 int vOffset, int vStride, int vPixelStride, long presentationTimeNs)
             throws IOException {
-        if (mEncoder != null && (width != mWidth || height != mHeight)) {
-            if (mFirstTimestampNs >= 0) {
-                throw new IOException("camera image size changed from " + mWidth + "x" + mHeight
-                        + " to " + width + "x" + height);
-            }
-            // Prepared for another size and nothing encoded yet: start again at this one.
-            releaseVideo(true);
-        }
-        if (mEncoder == null) {
-            initEncoder(width, height);
-        }
-
         int inputIndex = mEncoder.dequeueInputBuffer(0);
         if (inputIndex < 0) {
             drainEncoder(false);
@@ -950,6 +984,7 @@ public class ARSessionRecorder {
         // Nominal 4:2:0 size — a size declaration, not a layout claim.
         int frameBytes = width * height * 3 / 2;
         mEncoder.queueInputBuffer(inputIndex, 0, frameBytes, presentationTimeNs / 1000, 0);
+        mFramesEncoded++;
         drainEncoder(false);
         return true;
     }
@@ -1033,17 +1068,22 @@ public class ARSessionRecorder {
             if (!mHevc) {
                 throw e;
             }
-            // The header already says hevc; the video decides, so say why it is not
             Log.w(TAG, "ARSessionRecorder: HEVC encoder failed (" + e.getMessage() + "), recording H.264");
             mHevc = false;
             mEncoder = createEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         }
 
-        mMuxer = new MediaMuxer(mOutputDir + "/video.mp4", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-        // Container-level only: players show it upright while the frames stay
-        // sensor-native, so they still match session.jsonl's intrinsics. Consumers
-        // decoding for tracking must pass ffmpeg -noautorotate.
-        mMuxer.setOrientationHint(getSensorOrientationDegrees());
+        try {
+            mMuxer = new MediaMuxer(mOutputDir + "/video.mp4", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            // Container-level only: players show it upright while the frames stay
+            // sensor-native, so they still match session.jsonl's intrinsics. Consumers
+            // decoding for tracking must pass ffmpeg -noautorotate.
+            mMuxer.setOrientationHint(getSensorOrientationDegrees());
+        } catch (IOException | RuntimeException e) {
+            // No half-built pair: the next frame builds both again.
+            releaseVideo(true);
+            throw e;
+        }
         mMuxerStarted = false;
         mVideoTrackIndex = -1;
     }
