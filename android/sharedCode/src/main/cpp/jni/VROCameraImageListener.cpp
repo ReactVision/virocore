@@ -83,9 +83,18 @@ static void convertAndDeliver(std::shared_ptr<VROCameraImageDelivery> d) {
             VRO_DELETE_GLOBAL_REF(d->rgbaBuffer);
         }
         free(d->rgba);
+        d->rgbaBuffer = nullptr;
+        d->rgbaCapacity = 0;
         d->rgba = (uint8_t *) malloc(length);
+        jobject buffer = d->rgba ? env->NewDirectByteBuffer(d->rgba, length) : nullptr;
+        if (!buffer) {
+            env->ExceptionClear();
+            free(d->rgba);
+            d->rgba = nullptr;
+            d->inFlight = false;
+            return;
+        }
         d->rgbaCapacity = length;
-        jobject buffer = env->NewDirectByteBuffer(d->rgba, length);
         d->rgbaBuffer = VRO_NEW_GLOBAL_REF(buffer);
         VRO_DELETE_LOCAL_REF(buffer);
     }

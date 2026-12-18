@@ -3301,8 +3301,11 @@ void VROARSessionARCore::setRecordingJavaCallback(jobject javaARScene) {
     _recordingFrameMethod = nullptr;
     if (javaARScene) {
         jclass cls = env->GetObjectClass(javaARScene);
+        // Checked one at a time: GetMethodID must not run with the first one's exception pending.
         _recordingObtainBufferMethod = env->GetMethodID(cls, "obtainRecordingFrameBuffer", "(I)Ljava/nio/ByteBuffer;");
-        _recordingFrameMethod = env->GetMethodID(cls, "onRecordingFrame", "(Ljava/nio/ByteBuffer;[B[B)V");
+        if (_recordingObtainBufferMethod) {
+            _recordingFrameMethod = env->GetMethodID(cls, "onRecordingFrame", "(Ljava/nio/ByteBuffer;[B[B)V");
+        }
         env->DeleteLocalRef(cls);
         if (!_recordingObtainBufferMethod || !_recordingFrameMethod) {
             env->ExceptionClear();
