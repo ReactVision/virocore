@@ -29,8 +29,27 @@
 #include <stdint.h>
 #include "ARCore_API.h"
 
+// A YUV_420_888 image's planes and crop rectangle, as ARCore hands them out; the
+// planes may be a copy that outlives the arcore::Image.
+struct VROYuvPlanes {
+    const uint8_t *y = nullptr;
+    const uint8_t *plane1 = nullptr;
+    const uint8_t *plane2 = nullptr;
+    int32_t yStride = 0;
+    int32_t uvStride = 0;
+    int32_t uvPixelStride = 0;
+    int left = 0, right = 0, bottom = 0, top = 0;
+};
+
 class VROYuvImageConverter {
 public:
+
+    // Reads the image's planes, strides and crop rectangle; false unless it has 3 planes.
+    static bool getPlanes(arcore::Image *image, VROYuvPlanes *planes);
+    static void convertImage(const VROYuvPlanes &planes, uint8_t *data);
+    static void convertImage90(const VROYuvPlanes &planes, uint8_t *data);
+    static void convertImage180(const VROYuvPlanes &planes, uint8_t *data);
+    static void convertImage270(const VROYuvPlanes &planes, uint8_t *data);
 
     // Converts the given arcore::Image from YCbCr to RGBA.
     // Conversion rotation amounts are counterclockwise

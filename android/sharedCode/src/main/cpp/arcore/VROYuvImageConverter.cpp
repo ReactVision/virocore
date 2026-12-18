@@ -61,30 +61,58 @@ static inline uint32_t YUV2RGB(int nY, int nU, int nV) {
     return 0xff000000 | (nR << 16) | (nG << 8) | nB;
 }
 
-void VROYuvImageConverter::convertImage(arcore::Image *image, uint8_t *data) {
-    int left, right, bottom, top;
-    image->getCropRect(&left, &right, &bottom, &top);
-
+// plane1 and plane2 are the image's planes 1 and 2 as ARCore numbers them. The loops
+// below read plane 1 as "V" and plane 2 as "U" and write the result as BGRA bytes;
+// the two swaps cancel, so do not correct one without the other.
+bool VROYuvImageConverter::getPlanes(arcore::Image *image, VROYuvPlanes *planes) {
     int numPlanes = image->getNumberOfPlanes();
     if (numPlanes != 3) {
         if (kDebugYuvConvert) pwarn("Cannot convert YCbCr image data to RGBA: detected %d planes instead of 3", numPlanes);
-        return;
+        return false;
     }
-    int32_t yStride  = image->getPlaneRowStride(0);
-    int32_t uvStride = image->getPlaneRowStride(1);
-    int32_t uvPixelStride = image->getPlanePixelStride(1);
+    image->getCropRect(&planes->left, &planes->right, &planes->bottom, &planes->top);
+    planes->yStride = image->getPlaneRowStride(0);
+    planes->uvStride = image->getPlaneRowStride(1);
+    planes->uvPixelStride = image->getPlanePixelStride(1);
+    int32_t len;
+    image->getPlaneData(0, &planes->y, &len);
+    image->getPlaneData(1, &planes->plane1, &len);
+    image->getPlaneData(2, &planes->plane2, &len);
+    return true;
+}
 
-    const uint8_t *yPixel = nullptr;
-    int32_t yLen;
-    image->getPlaneData(0, &yPixel, &yLen);
+void VROYuvImageConverter::convertImage(arcore::Image *image, uint8_t *data) {
+    VROYuvPlanes planes;
+    if (getPlanes(image, &planes)) {
+        convertImage(planes, data);
+    }
+}
 
-    const uint8_t *vPixel = nullptr;
-    int32_t vLen;
-    image->getPlaneData(1, &vPixel, &vLen);
+void VROYuvImageConverter::convertImage90(arcore::Image *image, uint8_t *data) {
+    VROYuvPlanes planes;
+    if (getPlanes(image, &planes)) {
+        convertImage90(planes, data);
+    }
+}
 
-    const uint8_t *uPixel = nullptr;
-    int32_t uLen;
-    image->getPlaneData(2, &uPixel, &uLen);
+void VROYuvImageConverter::convertImage180(arcore::Image *image, uint8_t *data) {
+    VROYuvPlanes planes;
+    if (getPlanes(image, &planes)) {
+        convertImage180(planes, data);
+    }
+}
+
+void VROYuvImageConverter::convertImage270(arcore::Image *image, uint8_t *data) {
+    VROYuvPlanes planes;
+    if (getPlanes(image, &planes)) {
+        convertImage270(planes, data);
+    }
+}
+
+void VROYuvImageConverter::convertImage(const VROYuvPlanes &planes, uint8_t *data) {
+    int left = planes.left, right = planes.right, bottom = planes.bottom, top = planes.top;
+    int32_t yStride = planes.yStride, uvStride = planes.uvStride, uvPixelStride = planes.uvPixelStride;
+    const uint8_t *yPixel = planes.y, *vPixel = planes.plane1, *uPixel = planes.plane2;
 
     int32_t height = bottom - top;
     int32_t width = right - left;
@@ -105,30 +133,10 @@ void VROYuvImageConverter::convertImage(arcore::Image *image, uint8_t *data) {
     }
 }
 
-void VROYuvImageConverter::convertImage90(arcore::Image *image, uint8_t *data) {
-    int left, right, bottom, top;
-    image->getCropRect(&left, &right, &bottom, &top);
-
-    int numPlanes = image->getNumberOfPlanes();
-    if (numPlanes != 3) {
-        if (kDebugYuvConvert) pwarn("Cannot convert YCbCr image data to RGBA: detected %d planes instead of 3", numPlanes);
-        return;
-    }
-    int32_t yStride  = image->getPlaneRowStride(0);
-    int32_t uvStride = image->getPlaneRowStride(1);
-    int32_t uvPixelStride = image->getPlanePixelStride(1);
-
-    const uint8_t *yPixel = nullptr;
-    int32_t yLen;
-    image->getPlaneData(0, &yPixel, &yLen);
-
-    const uint8_t *vPixel = nullptr;
-    int32_t vLen;
-    image->getPlaneData(1, &vPixel, &vLen);
-
-    const uint8_t *uPixel = nullptr;
-    int32_t uLen;
-    image->getPlaneData(2, &uPixel, &uLen);
+void VROYuvImageConverter::convertImage90(const VROYuvPlanes &planes, uint8_t *data) {
+    int left = planes.left, right = planes.right, bottom = planes.bottom, top = planes.top;
+    int32_t yStride = planes.yStride, uvStride = planes.uvStride, uvPixelStride = planes.uvPixelStride;
+    const uint8_t *yPixel = planes.y, *vPixel = planes.plane1, *uPixel = planes.plane2;
 
     int32_t height = bottom - top;
     int32_t width = right - left;
@@ -145,39 +153,16 @@ void VROYuvImageConverter::convertImage90(arcore::Image *image, uint8_t *data) {
         for (int32_t x = 0; x < width; x++) {
             const int32_t uv_offset = (x >> 1) * uvPixelStride;
             // [x, y]--> [-y, x]
-            int testb = pU[uv_offset];
-            int testc = pV[uv_offset];
-            int testA = pY[x];
-            out[x * height] = YUV2RGB(testA, testb, testc);
+            out[x * height] = YUV2RGB(pY[x], pU[uv_offset], pV[uv_offset]);
         }
         out -= 1;  // move to the next column
     }
 }
 
-void VROYuvImageConverter::convertImage180(arcore::Image *image, uint8_t *data) {
-    int left, right, bottom, top;
-    image->getCropRect(&left, &right, &bottom, &top);
-
-    int numPlanes = image->getNumberOfPlanes();
-    if (numPlanes != 3) {
-        if (kDebugYuvConvert) pwarn("Cannot convert YCbCr image data to RGBA: detected %d planes instead of 3", numPlanes);
-        return;
-    }
-    int32_t yStride  = image->getPlaneRowStride(0);
-    int32_t uvStride = image->getPlaneRowStride(1);
-    int32_t uvPixelStride = image->getPlanePixelStride(1);
-
-    const uint8_t *yPixel = nullptr;
-    int32_t yLen;
-    image->getPlaneData(0, &yPixel, &yLen);
-
-    const uint8_t *vPixel = nullptr;
-    int32_t vLen;
-    image->getPlaneData(1, &vPixel, &vLen);
-
-    const uint8_t *uPixel = nullptr;
-    int32_t uLen;
-    image->getPlaneData(2, &uPixel, &uLen);
+void VROYuvImageConverter::convertImage180(const VROYuvPlanes &planes, uint8_t *data) {
+    int left = planes.left, right = planes.right, bottom = planes.bottom, top = planes.top;
+    int32_t yStride = planes.yStride, uvStride = planes.uvStride, uvPixelStride = planes.uvPixelStride;
+    const uint8_t *yPixel = planes.y, *vPixel = planes.plane1, *uPixel = planes.plane2;
 
     int32_t height = bottom - top;
     int32_t width = right - left;
@@ -195,36 +180,15 @@ void VROYuvImageConverter::convertImage180(arcore::Image *image, uint8_t *data) 
             const int32_t uv_offset = (x >> 1) * uvPixelStride;
             // mirror image since we are using front camera
             out[width - 1 - x] = YUV2RGB(pY[x], pU[uv_offset], pV[uv_offset]);
-            // out[x] = YUV2RGB(pY[x], pU[uv_offset], pV[uv_offset]);
         }
         out -= width;
     }
 }
 
-void VROYuvImageConverter::convertImage270(arcore::Image *image, uint8_t *data) {
-    int left, right, bottom, top;
-    image->getCropRect(&left, &right, &bottom, &top);
-
-    int numPlanes = image->getNumberOfPlanes();
-    if (numPlanes != 3) {
-        if (kDebugYuvConvert) pwarn("Cannot convert YCbCr image data to RGBA: detected %d planes instead of 3", numPlanes);
-        return;
-    }
-    int32_t yStride  = image->getPlaneRowStride(0);
-    int32_t uvStride = image->getPlaneRowStride(1);
-    int32_t uvPixelStride = image->getPlanePixelStride(1);
-
-    const uint8_t *yPixel = nullptr;
-    int32_t yLen;
-    image->getPlaneData(0, &yPixel, &yLen);
-
-    const uint8_t *vPixel = nullptr;
-    int32_t vLen;
-    image->getPlaneData(1, &vPixel, &vLen);
-
-    const uint8_t *uPixel = nullptr;
-    int32_t uLen;
-    image->getPlaneData(2, &uPixel, &uLen);
+void VROYuvImageConverter::convertImage270(const VROYuvPlanes &planes, uint8_t *data) {
+    int left = planes.left, right = planes.right, bottom = planes.bottom, top = planes.top;
+    int32_t yStride = planes.yStride, uvStride = planes.uvStride, uvPixelStride = planes.uvPixelStride;
+    const uint8_t *yPixel = planes.y, *vPixel = planes.plane1, *uPixel = planes.plane2;
 
     int32_t height = bottom - top;
     int32_t width = right - left;
@@ -239,10 +203,7 @@ void VROYuvImageConverter::convertImage270(arcore::Image *image, uint8_t *data) 
 
         for (int32_t x = 0; x < width; x++) {
             const int32_t uv_offset = (x >> 1) * uvPixelStride;
-            int testb = pU[uv_offset];
-            int testc = pV[uv_offset];
-            int testA = pY[x];
-            out[(width - 1 - x) * height] = YUV2RGB(testA, testb, testc);
+            out[(width - 1 - x) * height] = YUV2RGB(pY[x], pU[uv_offset], pV[uv_offset]);
         }
         out += 1;  // move to the next column
     }
