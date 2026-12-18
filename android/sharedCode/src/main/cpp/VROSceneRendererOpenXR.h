@@ -230,6 +230,9 @@ private:
     VROMatrix4f     _roomMove;
     bool            _sessionRunning        = false;
     bool            _passthroughEnabled    = false;
+    // The blend mode that shows the room on a runtime with no XR_FB_passthrough layer
+    // (Android XR). OPAQUE means none is offered, so passthrough is unavailable.
+    XrEnvironmentBlendMode _passthroughBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     bool            _handTrackingAvailable = false;  // XR_EXT_hand_tracking present
     bool            _handAimExtAvailable   = false;  // XR_FB_hand_tracking_aim present
     bool            _planeDetectionAvailable = false;  // XR_EXT_plane_detection present
@@ -241,6 +244,7 @@ private:
     float           _ipd = 0.063f;
     bool            _eyeCacheValid = false;
     bool            _fbSceneAvailable         = false;  // XR_FB_scene present
+    bool            _androidTrackablesAvailable = false;  // XR_ANDROID_trackables present
     bool            _fbSpatialEntityAvailable = false;  // XR_FB_spatial_entity present
     bool            _fbSpatialQueryAvailable  = false;  // XR_FB_spatial_entity_query present
     bool            _fbSceneCaptureAvailable  = false;  // XR_FB_scene_capture present
@@ -324,6 +328,7 @@ private:
     bool createReferenceSpace();
     bool createSwapchains();
     bool initPassthrough();
+    void queryPassthroughBlendMode();
     void initBoundaryVisibility();
     bool initHandTracking();     // XR_EXT_hand_tracking — no-op if extension unavailable
     void destroySwapchains();

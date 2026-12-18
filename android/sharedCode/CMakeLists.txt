@@ -24,7 +24,7 @@ include_directories(${VIRO_RENDERER_SRC}
                     ${VIRO_ANDROID_INCLUDES}/arcore/include)
 
 # ── OpenXR loader (via Prefab from openxr_loader_for_android AAR) ─────────────
-# AAR is sourced from Khronos GitHub releases (openxr_sdk/maven local repo).
+# AAR is sourced from Maven Central (openxr_sdk/maven local repo).
 # Prefab package name: OpenXR  |  module: openxr_loader
 # Requires buildFeatures { prefab true } in viroreact/build.gradle
 # Keep src/main/cpp/include off the include path: prefab contributes its headers

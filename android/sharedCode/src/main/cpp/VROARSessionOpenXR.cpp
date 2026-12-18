@@ -92,6 +92,48 @@ static VROARPlaneClassification mapClassification(XrPlaneDetectorSemanticTypeEXT
     }
 }
 
+// True if a plane's pose changed by 1 cm or about 1 degree. A plane here has its centre at its own
+// origin, so VROARPlaneAnchor::hasSignificantChanges never sees it move: only the transform does.
+static bool hasMoved(const VROARPlaneAnchor &anchor, const VROMatrix4f &transform) {
+    const VROMatrix4f current = anchor.getTransform();
+    if (current.extractTranslation().distance(transform.extractTranslation()) > 0.01f) {
+        return true;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        const VROVector3f a(current[axis * 4], current[axis * 4 + 1], current[axis * 4 + 2]);
+        const VROVector3f b(transform[axis * 4], transform[axis * 4 + 1], transform[axis * 4 + 2]);
+        if (a.dot(b) < 0.99985f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static VROARPlaneAlignment mapAlignment(XrPlaneTypeANDROID type) {
+    switch (type) {
+        case XR_PLANE_TYPE_HORIZONTAL_UPWARD_FACING_ANDROID:
+            return VROARPlaneAlignment::HorizontalUpward;
+        case XR_PLANE_TYPE_HORIZONTAL_DOWNWARD_FACING_ANDROID:
+            return VROARPlaneAlignment::HorizontalDownward;
+        case XR_PLANE_TYPE_VERTICAL_ANDROID:
+            return VROARPlaneAlignment::Vertical;
+        case XR_PLANE_TYPE_ARBITRARY_ANDROID:
+        default:
+            return VROARPlaneAlignment::Horizontal;
+    }
+}
+
+static VROARPlaneClassification mapClassification(XrPlaneLabelANDROID label) {
+    switch (label) {
+        case XR_PLANE_LABEL_WALL_ANDROID:    return VROARPlaneClassification::Wall;
+        case XR_PLANE_LABEL_FLOOR_ANDROID:   return VROARPlaneClassification::Floor;
+        case XR_PLANE_LABEL_CEILING_ANDROID: return VROARPlaneClassification::Ceiling;
+        case XR_PLANE_LABEL_TABLE_ANDROID:   return VROARPlaneClassification::Table;
+        case XR_PLANE_LABEL_UNKNOWN_ANDROID:
+        default:                             return VROARPlaneClassification::Unknown;
+    }
+}
+
 // Map a Meta scene semantic label (XR_FB_scene) to a Viro plane classification.
 // Labels are strings like "FLOOR", "CEILING", "WALL_FACE", "TABLE", "COUCH", etc.
 // A table is labelled "DESK" unless the app opts into Meta's DESK-to-TABLE
@@ -282,6 +324,47 @@ void VROARSessionOpenXR::abandonSceneCapture(XrResult reason) {
     if (callback) callback(SceneCaptureStatus::Failed, (int)reason);
 }
 
+
+bool VROARSessionOpenXR::initTrackablePlanes(XrInstance instance, XrSession session,
+                                             XrSpace baseSpace) {
+    _instance  = instance;
+    _session   = session;
+    _baseSpace = baseSpace;
+
+    auto loadFn = [&](const char *name, void **fn) -> bool {
+        XrResult r = xrGetInstanceProcAddr(_instance, name, (PFN_xrVoidFunction *)fn);
+        if (XR_FAILED(r) || *fn == nullptr) {
+            ALOGW("xrGetInstanceProcAddr('%s') failed: %d", name, (int)r);
+            return false;
+        }
+        return true;
+    };
+
+    bool ok = true;
+    ok &= loadFn("xrCreateTrackableTrackerANDROID",  (void **)&_pfnCreateTrackableTracker);
+    ok &= loadFn("xrDestroyTrackableTrackerANDROID", (void **)&_pfnDestroyTrackableTracker);
+    ok &= loadFn("xrGetAllTrackablesANDROID",        (void **)&_pfnGetAllTrackables);
+    ok &= loadFn("xrGetTrackablePlaneANDROID",       (void **)&_pfnGetTrackablePlane);
+    if (!ok) {
+        ALOGW("XR_ANDROID_trackables functions unavailable — trackable planes disabled");
+        return false;
+    }
+
+    XrTrackableTrackerCreateInfoANDROID createInfo = { XR_TYPE_TRACKABLE_TRACKER_CREATE_INFO_ANDROID };
+    createInfo.trackableType = XR_TRACKABLE_TYPE_PLANE_ANDROID;
+    XrResult r = _pfnCreateTrackableTracker(_session, &createInfo, &_trackablePlaneTracker);
+    if (XR_FAILED(r)) {
+        // XR_ERROR_PERMISSION_INSUFFICIENT until android.permission.SCENE_UNDERSTANDING_COARSE
+        // is granted at runtime.
+        ALOGE("xrCreateTrackableTrackerANDROID failed: %d", (int)r);
+        _trackablePlaneTracker = XR_NULL_HANDLE;
+        return false;
+    }
+
+    ALOGV("XR_ANDROID_trackables initialised (plane tracker)");
+    return true;
+}
+
 void VROARSessionOpenXR::destroyPlaneDetector() {
     // The session is going: a Space Setup request still waiting will never hear
     // back, so it is answered now rather than left hanging.
@@ -291,10 +374,15 @@ void VROARSessionOpenXR::destroyPlaneDetector() {
     if (_planeDetector != XR_NULL_HANDLE && _pfnDestroyPlaneDetector) {
         _pfnDestroyPlaneDetector(_planeDetector);
     }
+    if (_trackablePlaneTracker != XR_NULL_HANDLE && _pfnDestroyTrackableTracker) {
+        _pfnDestroyTrackableTracker(_trackablePlaneTracker);
+    }
     _planeDetector = XR_NULL_HANDLE;
+    _trackablePlaneTracker = XR_NULL_HANDLE;
     _sceneAvailable = false;
     _planes.clear();
     _scenePlanes.clear();
+    _trackablePlanes.clear();
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -304,6 +392,7 @@ void VROARSessionOpenXR::destroyPlaneDetector() {
 std::unique_ptr<VROARFrame> &VROARSessionOpenXR::updateFrame() {
     if (_relocatePending && _displayTime >= _relocateAt) {
         _relocatePending = false;
+        _lastTrackableSweep = std::chrono::steady_clock::time_point{};  // read them in the moved space now
         for (const auto &entry : _scenePlanes) {
             _relocateKeys.insert(entry.first);
         }
@@ -321,6 +410,17 @@ std::unique_ptr<VROARFrame> &VROARSessionOpenXR::updateFrame() {
                 now - _lastSceneQuery).count();
         if (_lastSceneQuery.time_since_epoch().count() == 0 || since >= 5000) {
             beginSceneQuery();
+        }
+    }
+
+    // ── XR_ANDROID_trackables path: planes the runtime tracks continuously ────
+    if (_trackablePlaneTracker != XR_NULL_HANDLE) {
+        auto now = std::chrono::steady_clock::now();
+        int64_t since = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - _lastTrackableSweep).count();
+        if (_lastTrackableSweep.time_since_epoch().count() == 0 || since >= kSweepThrottleMs) {
+            _lastTrackableSweep = now;
+            collectTrackablePlanes();
         }
     }
 
@@ -458,8 +558,10 @@ void VROARSessionOpenXR::collectDetectedPlanes() {
             VROARPlaneAlignment newAlignment = mapAlignment(loc.orientation);
             std::vector<VROVector3f> newBoundary = queryPolygon(loc.planeId);
 
-            if (!anchor->shouldThrottleUpdate() &&
-                anchor->hasSignificantChanges(newCenter, newExtent, newAlignment, newBoundary)) {
+            const bool moved =
+                    hasMoved(*anchor, poseToMatrix(loc.pose).multiply(planeAxisCorrection()));
+            if (moved || (!anchor->shouldThrottleUpdate() &&
+                anchor->hasSignificantChanges(newCenter, newExtent, newAlignment, newBoundary))) {
                 populatePlaneAnchor(anchor, loc);
                 anchor->recordUpdate(true);
                 updateAnchor(anchor);  // fires anchorWillUpdate / anchorDidUpdate
@@ -473,6 +575,108 @@ void VROARSessionOpenXR::collectDetectedPlanes() {
             std::shared_ptr<VROARPlaneAnchor> gone = it->second;
             it = _planes.erase(it);
             removeAnchor(gone);  // fires anchorWasRemoved
+        } else {
+            ++it;
+        }
+    }
+}
+
+// Android XR reports a plane synchronously and per handle. An identity orientation
+// already has +Y along the plane normal, so unlike the EXT path no axis correction
+// is applied: width runs along X and height along Z.
+void VROARSessionOpenXR::collectTrackablePlanes() {
+    uint32_t count = 0;
+    XrResult r = _pfnGetAllTrackables(_trackablePlaneTracker, 0, &count, nullptr);
+    if (XR_FAILED(r)) {
+        ALOGW("xrGetAllTrackablesANDROID (probe) failed: %d", (int)r);
+        return;
+    }
+    std::vector<XrTrackableANDROID> trackables(count);
+    r = _pfnGetAllTrackables(_trackablePlaneTracker, count, &count, trackables.data());
+    if (XR_FAILED(r)) {
+        ALOGW("xrGetAllTrackablesANDROID (fill) failed: %d", (int)r);
+        return;
+    }
+    trackables.resize(std::min(count, kMaxPlanes));
+
+    std::set<uint64_t> present;
+    for (XrTrackableANDROID trackable : trackables) {
+        XrTrackableGetInfoANDROID info = { XR_TYPE_TRACKABLE_GET_INFO_ANDROID };
+        info.trackable = trackable;
+        info.baseSpace = _baseSpace;
+        info.time      = _displayTime;
+
+        // Two-call idiom for the outline; vertexCountOutput is a pointer here.
+        uint32_t vertexCount = 0;
+        XrTrackablePlaneANDROID plane = { XR_TYPE_TRACKABLE_PLANE_ANDROID };
+        plane.vertexCapacityInput = 0;
+        plane.vertexCountOutput   = &vertexCount;
+        r = _pfnGetTrackablePlane(_trackablePlaneTracker, &info, &plane);
+        if (XR_FAILED(r)) {
+            continue;
+        }
+        std::vector<XrVector2f> vertices(vertexCount);
+        plane.vertexCapacityInput = vertexCount;
+        plane.vertices            = vertices.data();
+        r = _pfnGetTrackablePlane(_trackablePlaneTracker, &info, &plane);
+        if (XR_FAILED(r)) {
+            continue;
+        }
+
+        // A subsumed plane is a duplicate of the one that absorbed it.
+        if (plane.trackingState != XR_TRACKING_STATE_TRACKING_ANDROID ||
+            plane.subsumedByPlane != XR_NULL_TRACKABLE_ANDROID ||
+            plane.extents.width * plane.extents.height < kMinPlaneArea) {
+            continue;
+        }
+        present.insert((uint64_t)trackable);
+
+        std::vector<VROVector3f> boundary;
+        boundary.reserve(vertexCount);
+        for (uint32_t i = 0; i < vertexCount && i < vertices.size(); ++i) {
+            boundary.emplace_back(vertices[i].x, 0.0f, vertices[i].y);
+        }
+
+        const VROVector3f extent(plane.extents.width, 0, plane.extents.height);
+        const VROARPlaneAlignment alignment = mapAlignment(plane.planeType);
+        const VROMatrix4f transform = poseToMatrix(plane.centerPose);
+
+        auto it = _trackablePlanes.find((uint64_t)trackable);
+        const bool isNew = it == _trackablePlanes.end();
+        std::shared_ptr<VROARPlaneAnchor> anchor;
+        if (isNew) {
+            anchor = std::make_shared<VROARPlaneAnchor>();
+            anchor->setId(std::to_string((uint64_t)trackable));
+        } else {
+            anchor = it->second;
+            if (!hasMoved(*anchor, transform) &&
+                (anchor->shouldThrottleUpdate() ||
+                 !anchor->hasSignificantChanges(VROVector3f(0, 0, 0), extent, alignment, boundary))) {
+                continue;
+            }
+        }
+
+        anchor->setTransform(transform);
+        anchor->setCenter(VROVector3f(0, 0, 0));
+        anchor->setExtent(extent);
+        anchor->setAlignment(alignment);
+        anchor->setClassification(mapClassification(plane.planeLabel));
+        anchor->setBoundaryVertices(boundary);
+        anchor->recordUpdate(true);
+
+        if (isNew) {
+            _trackablePlanes[(uint64_t)trackable] = anchor;
+            addAnchor(anchor);
+        } else {
+            updateAnchor(anchor);
+        }
+    }
+
+    for (auto it = _trackablePlanes.begin(); it != _trackablePlanes.end();) {
+        if (present.find(it->first) == present.end()) {
+            std::shared_ptr<VROARPlaneAnchor> gone = it->second;
+            it = _trackablePlanes.erase(it);
+            removeAnchor(gone);
         } else {
             ++it;
         }
@@ -542,6 +746,9 @@ void VROARSessionOpenXR::setDelegate(std::shared_ptr<VROARSessionDelegate> deleg
         for (const auto &entry : _scenePlanes) {
             known.push_back(entry.second);
         }
+        for (const auto &entry : _trackablePlanes) {
+            known.push_back(entry.second);
+        }
         sortNearestFirst(known);
         ALOGV("handing %zu planes to the new scene", known.size());
         for (const auto &anchor : known) {
@@ -550,7 +757,7 @@ void VROARSessionOpenXR::setDelegate(std::shared_ptr<VROARSessionDelegate> deleg
         // With none found yet, query now rather than at the next 5 s tick: right
         // after spatial data is granted the last query still found nothing, and
         // an app waiting for a plane may give up before the next one.
-        if (_planes.empty() && _scenePlanes.empty()) {
+        if (_planes.empty() && _scenePlanes.empty() && _trackablePlanes.empty()) {
             _lastSceneQuery = std::chrono::steady_clock::time_point{};
         }
     }
@@ -670,6 +877,9 @@ VROARSessionOpenXR::performARHitTest(VROVector3f rayOrigin, VROVector3f rayDirec
         testPlane(entry.second);
     }
     for (const auto &entry : _scenePlanes) {
+        testPlane(entry.second);
+    }
+    for (const auto &entry : _trackablePlanes) {
         testPlane(entry.second);
     }
 
@@ -998,6 +1208,7 @@ void VROARSessionOpenXR::onBaseSpaceChangePending(XrTime changeTime) {
 
 void VROARSessionOpenXR::replaceBaseSpace(XrSpace baseSpace) {
     _baseSpace = baseSpace;
+    _lastTrackableSweep = std::chrono::steady_clock::time_point{};
     for (const auto &entry : _scenePlanes) {
         _relocateKeys.insert(entry.first);
     }
