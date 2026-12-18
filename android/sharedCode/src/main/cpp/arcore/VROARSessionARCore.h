@@ -401,6 +401,8 @@ private:
      stopRecording()/setRecordingJavaCallback(nullptr).
      */
     jobject _recordingJavaCallback = nullptr;
+    jmethodID _recordingObtainBufferMethod = nullptr;
+    jmethodID _recordingFrameMethod = nullptr;
     VROARRecordingStatus _recordingStatus = VROARRecordingStatus::None;
     void recordFrameForRecording(VROARFrameARCore *arFrame);
 

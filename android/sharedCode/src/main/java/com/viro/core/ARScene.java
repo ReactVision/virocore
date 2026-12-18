@@ -1444,16 +1444,18 @@ public class ARScene extends Scene {
         }
     }
 
-    // Called by native (VROARSessionARCore::recordFrameForRecording) once per
-    // frame while recording — see ARSessionRecorder.onRecordingFrame() for
-    // the actual encode/sidecar-write work.
-    void onRecordingFrame(byte[] y, byte[] u, byte[] v, int[] dims, long timestampNs, float[] pose,
-                          double[] geo, byte[] depth, byte[] depthConfidence, int[] depthDims,
-                          long depthTimestampNs, double[] conditions) {
-        if (mSessionRecorder != null) {
-            mSessionRecorder.onRecordingFrame(y, u, v, dims, timestampNs, pose, geo,
-                                              depth, depthConfidence, depthDims, depthTimestampNs,
-                                              conditions);
+    // Called by native (VROARSessionARCore::recordFrameForRecording) on the render
+    // thread, once per frame while recording: a buffer to copy the frame into, then
+    // the filled buffer. See ARSessionRecorder.obtainFrameBuffer().
+    java.nio.ByteBuffer obtainRecordingFrameBuffer(int imageBytes) {
+        com.viro.core.internal.ARSessionRecorder recorder = mSessionRecorder;
+        return recorder != null ? recorder.obtainFrameBuffer(imageBytes) : null;
+    }
+
+    void onRecordingFrame(java.nio.ByteBuffer frame, byte[] depth, byte[] depthConfidence) {
+        com.viro.core.internal.ARSessionRecorder recorder = mSessionRecorder;
+        if (recorder != null) {
+            recorder.onRecordingFrame(frame, depth, depthConfidence);
         }
     }
 
