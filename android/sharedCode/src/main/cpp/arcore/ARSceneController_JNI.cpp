@@ -1915,8 +1915,11 @@ VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
                 VRO_ENV env = VROPlatformGetJNIEnv();
                 VRO_OBJECT obj_j2 = VRO_NEW_LOCAL_REF(obj_w);
                 if (!VRO_IS_OBJECT_NULL(obj_j2)) {
-                    VROPlatformCallHostFunction(obj_j2, "onRecordingStartSuccess", "(Z)V",
-                                                (jboolean) session->isRecordingDepth());
+                    int width = 0, height = 0;
+                    session->getRecordingImageSize(&width, &height);
+                    VROPlatformCallHostFunction(obj_j2, "onRecordingStartSuccess", "(ZII)V",
+                                                (jboolean) session->isRecordingDepth(),
+                                                (jint) width, (jint) height);
                     VRO_DELETE_LOCAL_REF(obj_j2);
                 }
                 VRO_DELETE_WEAK_GLOBAL_REF(obj_w);
@@ -2034,6 +2037,48 @@ VRO_METHOD(void, nativeReportRecordingError)(VRO_ARGS
             session->reportRecordingError(error);
         }
     });
+}
+
+// ARSessionRecorder's repack of one camera plane into the encoder's input, run on
+// its recorder thread. Both buffers must be direct; false (nothing copied) when
+// either is not, or the strides reach past either buffer, so Java falls back.
+JNIEXPORT jboolean JNICALL
+Java_com_viro_core_internal_ARSessionRecorder_nativeCopyPlane(JNIEnv *env, jclass clazz,
+                                                              jobject src_j, jint srcOffset,
+                                                              jint srcRowStride, jint srcPixelStride,
+                                                              jobject dst_j, jint dstOffset,
+                                                              jint dstRowStride, jint dstPixelStride,
+                                                              jint w, jint h) {
+    if (!src_j || !dst_j || w <= 0 || h <= 0 || srcOffset < 0 || dstOffset < 0 ||
+        srcPixelStride <= 0 || dstPixelStride <= 0 ||
+        srcRowStride < (w - 1) * srcPixelStride + 1 || dstRowStride < (w - 1) * dstPixelStride + 1) {
+        return JNI_FALSE;
+    }
+    uint8_t *src = (uint8_t *) env->GetDirectBufferAddress(src_j);
+    uint8_t *dst = (uint8_t *) env->GetDirectBufferAddress(dst_j);
+    jlong srcCapacity = env->GetDirectBufferCapacity(src_j);
+    jlong dstCapacity = env->GetDirectBufferCapacity(dst_j);
+    jlong srcEnd = (jlong) srcOffset + (jlong) (h - 1) * srcRowStride + (jlong) (w - 1) * srcPixelStride + 1;
+    jlong dstEnd = (jlong) dstOffset + (jlong) (h - 1) * dstRowStride + (jlong) (w - 1) * dstPixelStride + 1;
+    if (!src || !dst || srcEnd > srcCapacity || dstEnd > dstCapacity) {
+        return JNI_FALSE;
+    }
+    src += srcOffset;
+    dst += dstOffset;
+    if (srcPixelStride == 1 && dstPixelStride == 1) {
+        for (int row = 0; row < h; row++) {
+            memcpy(dst + (size_t) row * dstRowStride, src + (size_t) row * srcRowStride, (size_t) w);
+        }
+        return JNI_TRUE;
+    }
+    for (int row = 0; row < h; row++) {
+        const uint8_t *s = src + (size_t) row * srcRowStride;
+        uint8_t *d = dst + (size_t) row * dstRowStride;
+        for (int col = 0; col < w; col++) {
+            d[(size_t) col * dstPixelStride] = s[(size_t) col * srcPixelStride];
+        }
+    }
+    return JNI_TRUE;
 }
 
 // WS-C: mirrors rvMatrixToCsvARC() (VROARSessionARCore.cpp) so a resolved

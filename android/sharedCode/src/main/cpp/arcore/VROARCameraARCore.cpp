@@ -228,6 +228,7 @@ VROVector3f VROARCameraARCore::getRotatedImageSize() {
 }
 
 void VROARCameraARCore::getImageCropRectangle(VROARDisplayRotation rotation, int width, int height,
+                                              int imageWidth, int imageHeight,
                                               int *outLeft, int *outRight, int *outBottom, int *outTop) {
 
     /*
@@ -236,12 +237,12 @@ void VROARCameraARCore::getImageCropRectangle(VROARDisplayRotation rotation, int
      while the viewport can vary). Capture the correct image width and height using the
      postRotationWidth and postRotationHeight variables.
      */
-    float postRotationWidth  = (float) _image->getWidth();
-    float postRotationHeight = (float) _image->getHeight();
+    float postRotationWidth  = (float) imageWidth;
+    float postRotationHeight = (float) imageHeight;
 
     if (rotation == VROARDisplayRotation::R0 || rotation == VROARDisplayRotation::R180) {
-        postRotationWidth  = (float) _image->getHeight();
-        postRotationHeight = (float) _image->getWidth();
+        postRotationWidth  = (float) imageHeight;
+        postRotationHeight = (float) imageWidth;
     }
 
     /*
@@ -367,6 +368,20 @@ void VROARCameraARCore::getRotatedImageData(uint8_t *data) {
     }
 }
 
+bool VROARCameraARCore::withCameraImage(const std::function<void(arcore::Image *)> &fn) {
+    if (_image != nullptr) {
+        fn(_image);
+        return true;
+    }
+    arcore::Image *image = nullptr;
+    if (_frame->acquireCameraImage(&image) != arcore::ImageRetrievalStatus::Success || !image) {
+        return false;
+    }
+    std::unique_ptr<arcore::Image> owned(image);
+    fn(image);
+    return true;
+}
+
 bool VROARCameraARCore::loadImageData() {
     if (_image == nullptr) {
         arcore::ImageRetrievalStatus status = _frame->acquireCameraImage(&_image);
@@ -386,7 +401,7 @@ void VROARCameraARCore::cropImage(const uint8_t *image, int imageStride, uint8_t
 
     int left, right, bottom, top;
     getImageCropRectangle(session->getDisplayRotation(), session->getWidth(), session->getHeight(),
-                          &left, &right, &bottom, &top);
+                          _image->getWidth(), _image->getHeight(), &left, &right, &bottom, &top);
     const uint32_t *source = (const uint32_t *) image;
     uint32_t *dest   = (uint32_t *) outImageData;
 
@@ -401,6 +416,16 @@ void VROARCameraARCore::cropImage(const uint8_t *image, int imageStride, uint8_t
 
 void VROARCameraARCore::getViewportCropRectangle(int *outLeft, int *outTop,
                                                  int *outWidth, int *outHeight) {
+    if (!loadImageData()) {
+        *outLeft = 0; *outTop = 0; *outWidth = 0; *outHeight = 0;
+        return;
+    }
+    getViewportCropRectangle(_image->getWidth(), _image->getHeight(), outLeft, outTop, outWidth, outHeight);
+}
+
+void VROARCameraARCore::getViewportCropRectangle(int imageWidth, int imageHeight,
+                                                 int *outLeft, int *outTop,
+                                                 int *outWidth, int *outHeight) {
     std::shared_ptr<VROARSessionARCore> session = _session.lock();
     if (!session) {
         *outLeft = 0; *outTop = 0; *outWidth = 0; *outHeight = 0;
@@ -408,7 +433,7 @@ void VROARCameraARCore::getViewportCropRectangle(int *outLeft, int *outTop,
     }
     int left, right, bottom, top;
     getImageCropRectangle(session->getDisplayRotation(), session->getWidth(), session->getHeight(),
-                          &left, &right, &bottom, &top);
+                          imageWidth, imageHeight, &left, &right, &bottom, &top);
     *outLeft   = left;
     *outTop    = top;
     *outWidth  = right - left;
@@ -426,6 +451,6 @@ VROVector3f VROARCameraARCore::getCroppedImageSize() {
 
     int left, right, bottom, top;
     getImageCropRectangle(session->getDisplayRotation(), session->getWidth(), session->getHeight(),
-                          &left, &right, &bottom, &top);
+                          _image->getWidth(), _image->getHeight(), &left, &right, &bottom, &top);
     return { (float) (right - left), (float) (bottom - top), 0 };
 }

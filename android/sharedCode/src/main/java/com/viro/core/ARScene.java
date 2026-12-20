@@ -600,6 +600,8 @@ public class ARScene extends Scene {
     // Start and stop run on their own threads; taking or setting mSessionRecorder under this lock makes
     // each stop own one recorder, so a second stop answers "Not recording" as on iOS.
     private final Object mRecorderLock = new Object();
+    // The stop dispose() started for a recording nobody had stopped, until stopRecording() reads it.
+    private java.util.concurrent.FutureTask<RecordingResult> mDisposeStop;
     private RecordingStartListener mRecordingStartListener;
 
     // Geospatial API state
@@ -667,11 +669,30 @@ public class ARScene extends Scene {
     public void dispose() {
         stopHeadsetImageTracking();
         stopPassthroughSource();
+        stopRecordingOnDispose();
         super.dispose();
         if (mNativeARDelegateRef != 0) {
             nativeDestroyARSceneDelegate(mNativeARDelegateRef);
             mNativeARDelegateRef = 0;
         }
+    }
+
+    // A scene torn down mid-recording: its recorder thread would otherwise wait for frames
+    // forever. Finished off this thread, since stop() blocks; a stopRecording() already on its
+    // way gets the result from mDisposeStop. The native recording is left alone, as before:
+    // the session is shared, and may be recording for another scene by now.
+    private void stopRecordingOnDispose() {
+        java.util.concurrent.FutureTask<RecordingResult> stop;
+        synchronized (mRecorderLock) {
+            com.viro.core.internal.ARSessionRecorder recorder = mSessionRecorder;
+            if (recorder == null) {
+                return;
+            }
+            mSessionRecorder = null;
+            stop = new java.util.concurrent.FutureTask<>(recorder::stop);
+            mDisposeStop = stop;
+        }
+        new Thread(stop, "ViroRecorderStop").start();
     }
 
     /**
@@ -1268,7 +1289,7 @@ public class ARScene extends Scene {
                             @Override public void onStarted() {
                                 mStarted = true;
                                 mPassthroughRecording = true;
-                                onRecordingStartSuccess(false);
+                                onRecordingStartSuccess(false, 0, 0);
                             }
                             @Override public void onError(String message) {
                                 if (mStarted) {
@@ -1373,14 +1394,27 @@ public class ARScene extends Scene {
         stopPassthroughSource();
         if (mNativeRef != 0) nativeStopRecording(mNativeRef);
         com.viro.core.internal.ARSessionRecorder recorder;
+        java.util.concurrent.FutureTask<RecordingResult> disposeStop;
         synchronized (mRecorderLock) {
             recorder = mSessionRecorder;
             mSessionRecorder = null;
+            disposeStop = mDisposeStop;
+            mDisposeStop = null;
         }
-        if (recorder == null) {
-            return new RecordingResult(false, "Not recording", 0, 0, 0, 0, -1);
+        if (recorder != null) {
+            return recorder.stop();
         }
-        return recorder.stop();
+        if (disposeStop != null) {
+            try {
+                return disposeStop.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return new RecordingResult(false, "Interrupted while the recording stopped", 0, 0, 0, 0, -1);
+            } catch (java.util.concurrent.ExecutionException e) {
+                return new RecordingResult(false, "Recording failed to stop: " + e.getCause(), 0, 0, 0, 0, -1);
+            }
+        }
+        return new RecordingResult(false, "Not recording", 0, 0, 0, 0, -1);
     }
 
     /**
@@ -1417,9 +1451,12 @@ public class ARScene extends Scene {
 
     // Called by native (ARSceneController_JNI.cpp::nativeStartRecording) once
     // the session has actually started recording.
-    void onRecordingStartSuccess(boolean depthActive) {
-        if (mSessionRecorder != null) {
-            mSessionRecorder.setDepthActive(depthActive);
+    // imageWidth x imageHeight is the camera image's size when native knows it (0 x 0 otherwise).
+    void onRecordingStartSuccess(boolean depthActive, int imageWidth, int imageHeight) {
+        com.viro.core.internal.ARSessionRecorder recorder = mSessionRecorder;
+        if (recorder != null) {
+            recorder.setDepthActive(depthActive);
+            recorder.prepareEncoder(imageWidth, imageHeight);
         }
         if (mRecordingStartListener != null) {
             mRecordingStartListener.onSuccess();
@@ -1444,16 +1481,18 @@ public class ARScene extends Scene {
         }
     }
 
-    // Called by native (VROARSessionARCore::recordFrameForRecording) once per
-    // frame while recording — see ARSessionRecorder.onRecordingFrame() for
-    // the actual encode/sidecar-write work.
-    void onRecordingFrame(byte[] y, byte[] u, byte[] v, int[] dims, long timestampNs, float[] pose,
-                          double[] geo, byte[] depth, byte[] depthConfidence, int[] depthDims,
-                          long depthTimestampNs, double[] conditions) {
-        if (mSessionRecorder != null) {
-            mSessionRecorder.onRecordingFrame(y, u, v, dims, timestampNs, pose, geo,
-                                              depth, depthConfidence, depthDims, depthTimestampNs,
-                                              conditions);
+    // Called by native (VROARSessionARCore::recordFrameForRecording) on the render
+    // thread, once per frame while recording: a buffer to copy the frame into, then
+    // the filled buffer. See ARSessionRecorder.obtainFrameBuffer().
+    java.nio.ByteBuffer obtainRecordingFrameBuffer(int imageBytes) {
+        com.viro.core.internal.ARSessionRecorder recorder = mSessionRecorder;
+        return recorder != null ? recorder.obtainFrameBuffer(imageBytes) : null;
+    }
+
+    void onRecordingFrame(java.nio.ByteBuffer frame, byte[] depth, byte[] depthConfidence) {
+        com.viro.core.internal.ARSessionRecorder recorder = mSessionRecorder;
+        if (recorder != null) {
+            recorder.onRecordingFrame(frame, depth, depthConfidence);
         }
     }
 
