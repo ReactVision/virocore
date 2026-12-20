@@ -674,6 +674,9 @@ public class ARScene extends Scene {
         stopPassthroughSource();
         stopRecordingOnDispose();
         synchronized (mNativeRefLock) {
+            if (mNativeRef != 0) {
+                nativeStopRecordingIfOwner(mNativeRef);
+            }
             super.dispose();
         }
         if (mNativeARDelegateRef != 0) {
@@ -684,8 +687,8 @@ public class ARScene extends Scene {
 
     // A scene torn down mid-recording: its recorder thread would otherwise wait for frames
     // forever. Finished off this thread, since stop() blocks; a stopRecording() already on its
-    // way gets the result from mDisposeStop. The native recording is left alone, as before:
-    // the session is shared, and may be recording for another scene by now.
+    // way gets the result from mDisposeStop. The native recording is stopped in dispose() only
+    // when it is this scene's: the session is shared, and may be recording for another scene.
     private void stopRecordingOnDispose() {
         java.util.concurrent.FutureTask<RecordingResult> stop;
         synchronized (mRecorderLock) {
@@ -2918,6 +2921,7 @@ public class ARScene extends Scene {
                                              double maxExposureSeconds, boolean torch);
     private native double[] nativeGetCaptureConditions(long sceneControllerRef);
     private native void nativeStopRecording(long sceneControllerRef);
+    private native void nativeStopRecordingIfOwner(long sceneControllerRef);
     private native int nativeGetRecordingStatus(long sceneControllerRef);
     private native boolean nativeIsOpenXRSession(long sceneControllerRef);
     private native float[] nativeLocateHeadAt(long sceneControllerRef, long monotonicNs);

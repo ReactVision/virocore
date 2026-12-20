@@ -340,6 +340,12 @@ public:
     void setRecordingJavaCallback(jobject javaARScene);
 
     /*
+     Whether the running recording calls back into this Java ARScene, so a scene
+     being disposed stops only its own recording. Render thread.
+     */
+    bool isRecordingFor(jobject javaARScene) const;
+
+    /*
      Called by the JNI layer if Java's ARSessionRecorder hits an IOException
      mid-recording (e.g. MediaCodec/MediaMuxer failure) — flips getRecordingStatus()
      to IOError so the JS layer can surface it instead of silently losing frames.

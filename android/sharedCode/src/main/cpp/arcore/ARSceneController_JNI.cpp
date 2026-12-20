@@ -1959,6 +1959,39 @@ VRO_METHOD(void, nativeStopRecording)(VRO_ARGS
     });
 }
 
+// Called by ARScene.dispose(): a scene replaced while the session lives on would leave
+// its recording running (and the torch on). The session is taken now, while the scene
+// still exists; the recording is stopped only if it still calls back into this ARScene.
+// The session's global ref keeps a recording ARScene reachable, so a cleared weak ref
+// means it is not this scene's recording.
+VRO_METHOD(void, nativeStopRecordingIfOwner)(VRO_ARGS
+                                             VRO_REF(VROARSceneController) sceneController_j) {
+    VRO_METHOD_PREAMBLE;
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSessionARCore> session = scene ?
+        std::dynamic_pointer_cast<VROARSessionARCore>(scene->getARSession()) : nullptr;
+    if (!session) {
+        return;
+    }
+    std::weak_ptr<VROARSessionARCore> session_w = session;
+    VRO_WEAK obj_w = VRO_NEW_WEAK_GLOBAL_REF(obj);
+
+    VROPlatformDispatchAsyncRenderer([session_w, obj_w] {
+        VRO_ENV env = VROPlatformGetJNIEnv();
+        VRO_OBJECT obj_j = VRO_NEW_LOCAL_REF(obj_w);
+        std::shared_ptr<VROARSessionARCore> session = session_w.lock();
+        if (session && !VRO_IS_OBJECT_NULL(obj_j) && session->isRecordingFor(obj_j)) {
+            pinfo("ARScene disposed mid-recording: stopping its native recording");
+            session->stopRecording();
+        }
+        if (!VRO_IS_OBJECT_NULL(obj_j)) {
+            VRO_DELETE_LOCAL_REF(obj_j);
+        }
+        VRO_DELETE_WEAK_GLOBAL_REF(obj_w);
+    });
+}
+
 // Synchronous, direct read (no render-thread dispatch) — VROARRecordingStatus
 // is a plain word-sized enum, so this is a status *poll*, not a mutation;
 // matches how simple getters elsewhere in this file avoid the dispatch
