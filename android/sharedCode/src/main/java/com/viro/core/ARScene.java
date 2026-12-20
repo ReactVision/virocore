@@ -602,6 +602,9 @@ public class ARScene extends Scene {
     private final Object mRecorderLock = new Object();
     // The stop dispose() started for a recording nobody had stopped, until stopRecording() reads it.
     private java.util.concurrent.FutureTask<RecordingResult> mDisposeStop;
+    // dispose() frees mNativeRef; stopRecording() can run on another thread at the same
+    // moment, so its check and use of the ref happen under this lock, as does the free.
+    private final Object mNativeRefLock = new Object();
     private RecordingStartListener mRecordingStartListener;
 
     // Geospatial API state
@@ -670,7 +673,9 @@ public class ARScene extends Scene {
         stopHeadsetImageTracking();
         stopPassthroughSource();
         stopRecordingOnDispose();
-        super.dispose();
+        synchronized (mNativeRefLock) {
+            super.dispose();
+        }
         if (mNativeARDelegateRef != 0) {
             nativeDestroyARSceneDelegate(mNativeARDelegateRef);
             mNativeARDelegateRef = 0;
@@ -1392,7 +1397,9 @@ public class ARScene extends Scene {
     public RecordingResult stopRecording() {
         // The recorder is Java-side, so it still stops after dispose.
         stopPassthroughSource();
-        if (mNativeRef != 0) nativeStopRecording(mNativeRef);
+        synchronized (mNativeRefLock) {
+            if (mNativeRef != 0) nativeStopRecording(mNativeRef);
+        }
         com.viro.core.internal.ARSessionRecorder recorder;
         java.util.concurrent.FutureTask<RecordingResult> disposeStop;
         synchronized (mRecorderLock) {
