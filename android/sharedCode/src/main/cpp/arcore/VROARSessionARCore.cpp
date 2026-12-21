@@ -3321,6 +3321,14 @@ void VROARSessionARCore::setRecordingJavaCallback(jobject javaARScene) {
     }
 }
 
+bool VROARSessionARCore::isRecordingFor(jobject javaARScene) const {
+    if (!_recordingJavaCallback || !javaARScene) {
+        return false;
+    }
+    JNIEnv *env = VROPlatformGetJNIEnv();
+    return env->IsSameObject(_recordingJavaCallback, javaARScene);
+}
+
 void VROARSessionARCore::reportRecordingError(std::string error) {
     _recordingStatus = VROARRecordingStatus::IOError;
     pwarn("VROARSessionARCore recording error: %s", error.c_str());
