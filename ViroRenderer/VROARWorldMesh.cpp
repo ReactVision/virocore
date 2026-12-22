@@ -383,22 +383,17 @@ bool VROARWorldMesh::fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
     }
 
     const VROVector3f cameraPosition = camera->getPosition();
-    std::vector<VROVector3f> points = frameMesh->getVertices();
-    std::vector<float> confidences = frameMesh->getConfidences();
     // Read here, on the render thread that writes them: the background task must not read
     // _config while setConfig() may be assigning it.
     const float voxelSize = _config.voxelSize;
     const int maxMemoryMB = _config.maxMemoryMB;
-    // The fused surface keeps the tag of what it was fused from, so getWorldMeshStats().source
-    // says "monocular" for estimated depth instead of claiming a depth sensor.
-    const std::string sourceTag = frameMesh->getSource();
     // A reset between here and the integration below must also drop this frame: it belongs to the
     // room being cleared, not to the next scan.
     const uint64_t capturedGeneration = _fusionGeneration.load();
 
     std::weak_ptr<VROARWorldMesh> weakSelf = shared_from_this();
-    VROPlatformDispatchAsyncBackground([weakSelf, points, confidences, cameraPosition, voxelSize,
-                                        maxMemoryMB, sourceTag, capturedGeneration]() {
+    VROPlatformDispatchAsyncBackground([weakSelf, frameMesh, cameraPosition, voxelSize,
+                                        maxMemoryMB, capturedGeneration]() {
         std::shared_ptr<VROARWorldMesh> self = weakSelf.lock();
         if (!self) return;
 
@@ -421,7 +416,8 @@ bool VROARWorldMesh::fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
                     std::max<size_t>(1, ((size_t)std::max(1, maxMemoryMB) << 20) / blockBytes);
                 self->_volume.reset(new VROTSDFVolume(voxelSize, voxelSize * 3.0f, maxBlocks));
             }
-            self->_volume->integrate(points, confidences, cameraPosition);
+            self->_volume->integrate(frameMesh->getVertices(), frameMesh->getConfidences(),
+                                     cameraPosition);
             if (self->_volume->consumeDirty()) {
                 self->_volume->extractSurface(&vertices, &outConfidences, &indices);
             }
@@ -433,8 +429,13 @@ bool VROARWorldMesh::fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
             return;
         }
 
-        VROPlatformDispatchAsyncRenderer([weakSelf, vertices, outConfidences, indices, generation,
-                                          sourceTag]() {
+        // The fused surface keeps the tag of what it was fused from, so getWorldMeshStats().source
+        // says "monocular" for estimated depth instead of claiming a depth sensor.
+        auto fused = std::make_shared<VROARDepthMesh>(std::move(vertices), std::move(indices),
+                                                      std::move(outConfidences),
+                                                      frameMesh->getSource());
+
+        VROPlatformDispatchAsyncRenderer([weakSelf, fused, generation]() {
             std::shared_ptr<VROARWorldMesh> self = weakSelf.lock();
             if (!self) return;
             if (self->_fusionGeneration.load() != generation) {
@@ -443,11 +444,6 @@ bool VROARWorldMesh::fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
                 self->_fusionInFlight = false;
                 return;
             }
-            auto fused = std::make_shared<VROARDepthMesh>(
-                std::vector<VROVector3f>(vertices),
-                std::vector<int>(indices),
-                std::vector<float>(outConfidences),
-                sourceTag);
             if (fused->isValid()) {
                 self->_lastMeshWasAccumulated = true;
                 self->applyMeshToPhysics(fused);
