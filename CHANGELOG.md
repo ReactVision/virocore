@@ -5,6 +5,7 @@
 ### Fixed
 
 - **iOS: the phone auto-locks again after a Viro view closes (`VROScreenAwakeHold`).** `VROViewAR`, `VROViewScene` and `VROViewMetal` turned `UIApplication.idleTimerDisabled` on when they were created and nothing turned it off, so after the first 3D or AR screen the phone stayed awake until the app was closed. Auto-lock is now off only while a Viro view is in a window, and the last one to leave puts back the value the app had before.
+- **Android: a `ViroGeometry` no longer disappears when its node's origin leaves the view (`VROGeometry::setSources`).** A geometry's bounds are computed once and cached, and new sources did not clear them. Android attaches the geometry to its node while it is still empty, which cached a box of no size, so the whole mesh was culled as soon as that one point was off screen, and taps tested against the point instead of the mesh. New sources now clear the cached bounds, which also covers vertices changed later, on every platform.
 
 ## v3.5.1 — 17 December 2026
 
