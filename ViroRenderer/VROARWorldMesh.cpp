@@ -30,6 +30,7 @@
 #include "VROPhysicsWorld.h"
 #include "VROPhysicsShape.h"
 #include "VROPencil.h"
+#include "VROPolyline.h"
 #include "VROLog.h"
 #include "VROPlatformUtil.h"
 #include "VROScene.h"
@@ -42,7 +43,6 @@
 #include "VROShapeUtils.h"
 #include "VROData.h"
 #include <btBulletDynamicsCommon.h>
-#include <unordered_set>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -467,6 +467,8 @@ void VROARWorldMesh::resetAccumulation() {
     // after a reset attached the *previous* room to the cloud anchor.
     removeFromPhysicsWorld();
     setCurrentMesh(nullptr);
+    _wireframe = nullptr;
+    _wireframeSource = nullptr;
     _lastMeshWasAccumulated = false;
 
     // Say so now rather than letting the app read the old counts until the next frame lands. The
@@ -690,15 +692,17 @@ namespace {
      Collects each edge of a triangle mesh once. Interior edges are shared by two triangles, so
      drawing per-triangle paints half of them twice; de-duplicating is what makes an edge budget
      mean what it says. Returns the count even when it overflows `budget`, so the caller can tell
-     how far over it is.
+     how far over it is. Edges come out as pairs of vertex indices.
      */
     size_t collectUniqueEdges(const std::vector<VROVector3f>& vertices,
                               const std::vector<int>& indices,
                               size_t budget,
-                              std::vector<std::pair<VROVector3f, VROVector3f>> *out) {
-        std::unordered_set<uint64_t> seen;
-        seen.reserve(indices.size());
-        size_t count = 0;
+                              std::vector<std::pair<int, int>> *out) {
+        // The edges seen so far, as a linked list per lower vertex index: {higher index, next}. A
+        // vertex has a handful, and walking them costs far less than hashing every edge.
+        std::vector<int> firstEdge(vertices.size(), -1);
+        std::vector<std::pair<int, int>> seen;
+        seen.reserve(indices.size() / 2);
 
         for (size_t i = 0; i + 2 < indices.size(); i += 3) {
             const int tri[3] = { indices[i], indices[i + 1], indices[i + 2] };
@@ -711,59 +715,80 @@ namespace {
                 int a = tri[e];
                 int b = tri[(e + 1) % 3];
                 if (a == b) continue;                       // degenerate
-                uint64_t key = (a < b)
-                    ? ((uint64_t)a << 32) | (uint32_t)b
-                    : ((uint64_t)b << 32) | (uint32_t)a;
-                if (!seen.insert(key).second) continue;     // already drawn from the other triangle
-                ++count;
+                const int lo = std::min(a, b), hi = std::max(a, b);
+                int edge = firstEdge[lo];
+                while (edge >= 0 && seen[edge].first != hi) edge = seen[edge].second;
+                if (edge >= 0) continue;                    // already drawn from the other triangle
+                seen.emplace_back(hi, firstEdge[lo]);
+                firstEdge[lo] = (int)seen.size() - 1;
                 if (out && out->size() < budget) {
-                    out->emplace_back(vertices[a], vertices[b]);
+                    out->emplace_back(a, b);
                 }
             }
         }
-        return count;
+        return seen.size();
+    }
+
+    std::shared_ptr<const VROPolylineSegments> buildWireframe(
+            const std::shared_ptr<VROARDepthMesh>& source, size_t budget, float cellSize) {
+        // Simplify by clustering rather than by dropping triangles. Stride decimation used to keep
+        // every Nth triangle and discard its neighbours, so a LiDAR room came out as loose triangles
+        // scattered in the air instead of a surface. Clustering keeps the surface connected.
+        std::shared_ptr<VROARDepthMesh> mesh = source;
+        if (cellSize > 0.0f) {
+            auto clustered = VROARWorldMesh::clusterMesh(mesh, cellSize);
+            if (clustered && clustered->getTriangleCount() > 0) {
+                mesh = clustered;
+            }
+
+            // Still over budget: grow the cells. Edge count falls roughly with the square of the cell
+            // size (edges scale with surface area / cell²), so one scaled retry usually lands it.
+            size_t edges = collectUniqueEdges(mesh->getVertices(), mesh->getIndices(), 0, nullptr);
+            if (edges > budget) {
+                float scale = std::sqrt((float)edges / (float)budget);
+                auto coarser = VROARWorldMesh::clusterMesh(source, cellSize * scale);
+                if (coarser && coarser->getTriangleCount() > 0) {
+                    mesh = coarser;
+                }
+            }
+        }
+
+        std::vector<std::pair<int, int>> edges;
+        edges.reserve(budget);
+        size_t total = collectUniqueEdges(mesh->getVertices(), mesh->getIndices(), budget, &edges);
+        if (total > edges.size()) {
+            // Whatever is left is drawn in mesh order, which is contiguous, so the part that does show
+            // reads as a surface rather than as specks.
+            pinfo("VROARWorldMesh: wireframe capped at %d of %d edges (raise debugDrawMaxEdges or "
+                  "debugDrawCellSize)", (int)edges.size(), (int)total);
+        }
+        if (edges.empty()) return nullptr;
+        return std::make_shared<VROPolylineSegments>(mesh->getVertices(), edges);
     }
 }
 
 void VROARWorldMesh::rebuildDebugWireframe() {
-    _debugEdges.clear();
-    _debugEdgeSource = _currentMesh;
-    if (!_currentMesh || !_currentMesh->isValid()) {
-        return;
-    }
+    _wireframeInFlight = true;
 
-    const size_t budget = (size_t)std::max(1, _config.debugDrawMaxEdges);
-
-    // Simplify by clustering rather than by dropping triangles. Stride decimation used to keep
-    // every Nth triangle and discard its neighbours, so a LiDAR room came out as loose triangles
-    // scattered in the air instead of a surface. Clustering keeps the surface connected.
+    std::weak_ptr<VROARWorldMesh> weakSelf = shared_from_this();
     std::shared_ptr<VROARDepthMesh> mesh = _currentMesh;
-    if (_config.debugDrawCellSize > 0.0f) {
-        auto clustered = clusterMesh(mesh, _config.debugDrawCellSize);
-        if (clustered && clustered->getTriangleCount() > 0) {
-            mesh = clustered;
-        }
+    const size_t budget = (size_t)std::max(1, _config.debugDrawMaxEdges);
+    const float cellSize = _config.debugDrawCellSize;
+    const uint64_t generation = _fusionGeneration.load();
 
-        // Still over budget: grow the cells. Edge count falls roughly with the square of the cell
-        // size (edges scale with surface area / cell²), so one scaled retry usually lands it.
-        size_t edges = collectUniqueEdges(mesh->getVertices(), mesh->getIndices(), 0, nullptr);
-        if (edges > budget) {
-            float scale = std::sqrt((float)edges / (float)budget);
-            auto coarser = clusterMesh(_currentMesh, _config.debugDrawCellSize * scale);
-            if (coarser && coarser->getTriangleCount() > 0) {
-                mesh = coarser;
-            }
-        }
-    }
+    VROPlatformDispatchAsyncBackground([weakSelf, mesh, budget, cellSize, generation]() {
+        std::shared_ptr<const VROPolylineSegments> wireframe = buildWireframe(mesh, budget, cellSize);
 
-    _debugEdges.reserve(budget);
-    size_t total = collectUniqueEdges(mesh->getVertices(), mesh->getIndices(), budget, &_debugEdges);
-    if (total > _debugEdges.size()) {
-        // Whatever is left is drawn in mesh order, which is contiguous, so the part that does show
-        // reads as a surface rather than as specks.
-        pinfo("VROARWorldMesh: wireframe capped at %d of %d edges (raise debugDrawMaxEdges or "
-              "debugDrawCellSize)", (int)_debugEdges.size(), (int)total);
-    }
+        VROPlatformDispatchAsyncRenderer([weakSelf, mesh, wireframe, generation]() {
+            std::shared_ptr<VROARWorldMesh> self = weakSelf.lock();
+            if (!self) return;
+            self->_wireframeInFlight = false;
+            // Reset while this was in flight: it shows the room the app just cleared.
+            if (self->_fusionGeneration.load() != generation) return;
+            self->_wireframe = wireframe;
+            self->_wireframeSource = mesh;
+        });
+    });
 }
 
 void VROARWorldMesh::debugDraw(std::shared_ptr<VROPencil> pencil) {
@@ -771,18 +796,13 @@ void VROARWorldMesh::debugDraw(std::shared_ptr<VROPencil> pencil) {
         return;
     }
 
-    // Rebuilding costs a clustering pass and a hash of every edge, so it happens when the mesh
-    // changes — at updateIntervalMs — not on every render frame.
-    if (_debugEdgeSource != _currentMesh) {
+    if (_wireframeSource != _currentMesh && !_wireframeInFlight) {
         rebuildDebugWireframe();
     }
 
     pencil->setDepthTestEnabled(_config.debugDrawDepthTest);
     pencil->setBrushThickness(_config.debugDrawLineThickness);
-
-    for (const auto& edge : _debugEdges) {
-        pencil->draw(edge.first, edge.second);
-    }
+    pencil->draw(_wireframe);
 }
 
 // ─── WS-C: mesh snapshot serialization ────────────────────────────────────────
