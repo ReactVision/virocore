@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+### Fixed
+
+- **iOS: the phone auto-locks again after a Viro view closes (`VROScreenAwakeHold`).** `VROViewAR`, `VROViewScene` and `VROViewMetal` turned `UIApplication.idleTimerDisabled` on when they were created and nothing turned it off, so after the first 3D or AR screen the phone stayed awake until the app was closed. Auto-lock is now off only while a Viro view is in a window, and the last one to leave puts back the value the app had before.
+
 ## v3.5.1 — 17 December 2026
 
 ### Added
