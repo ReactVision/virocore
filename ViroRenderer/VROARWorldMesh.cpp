@@ -42,7 +42,6 @@
 #include "VROShapeUtils.h"
 #include "VROData.h"
 #include <btBulletDynamicsCommon.h>
-#include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
 #include <cmath>
@@ -234,29 +233,10 @@ void VROARWorldMesh::setCurrentMesh(std::shared_ptr<VROARDepthMesh> mesh) {
 }
 
 void VROARWorldMesh::applyMeshToPhysics(std::shared_ptr<VROARDepthMesh> mesh) {
-    // Remove old body immediately on the render thread (fast — just unlinking). This also bumps
-    // _physicsGeneration, so any build still in flight for an older mesh drops itself.
-    removeFromPhysicsWorld();
+    // The old body stays in the world until its replacement is built, so nothing resting on it
+    // falls in between. Bumping the generation drops any build in flight for an older mesh.
+    const uint64_t physicsGeneration = ++_physicsGeneration;
     setCurrentMesh(mesh);
-    const uint64_t physicsGeneration = _physicsGeneration;
-
-    // Simplify for physics. Vertex clustering (gap-free) takes priority over stride decimation.
-    std::shared_ptr<VROARDepthMesh> physicsMesh = mesh;
-    if (_config.physicsCellSize > 0.0f) {
-        auto clustered = clusterMesh(mesh, _config.physicsCellSize);
-        if (clustered && clustered->getTriangleCount() > 0) {
-            physicsMesh = clustered;
-        }
-        // If clustering collapsed all triangles (e.g. dense ARCore depth grid with
-        // vertices closer than cellSize), fall through to the original mesh so
-        // physics still gets a shape. Stride decimation applies below if configured.
-    }
-    if (_config.physicsMaxTriangles > 0 &&
-               mesh->getTriangleCount() > _config.physicsMaxTriangles) {
-        physicsMesh = decimateMesh(mesh, _config.physicsMaxTriangles);
-        pinfo("VROARWorldMesh: decimated physics mesh from %d to %d triangles",
-              mesh->getTriangleCount(), physicsMesh->getTriangleCount());
-    }
 
     pinfo("VROARWorldMesh: updated mesh with %d vertices, %d triangles",
           mesh->getVertexCount(), mesh->getTriangleCount());
@@ -264,19 +244,36 @@ void VROARWorldMesh::applyMeshToPhysics(std::shared_ptr<VROARDepthMesh> mesh) {
     // ── Async BVH construction ────────────────────────────────────────────────
     // btBvhTriangleMeshShape construction is O(n log n) and can take 200–400 ms
     // for dense LiDAR meshes, blocking the render thread and causing ARKit to
-    // back up retaining ARFrames. Move it to a background thread; marshal only
+    // back up retaining ARFrames. Simplify and build on a background thread; marshal only
     // the rigid-body creation and physics-world insertion back to render thread.
     std::weak_ptr<VROARWorldMesh> weakSelf = shared_from_this();
-    auto vertices = physicsMesh->getVertices();
-    auto indices  = physicsMesh->getIndices();
+    float cellSize    = _config.physicsCellSize;
+    int maxTriangles  = _config.physicsMaxTriangles;
     float friction    = _config.friction;
     float restitution = _config.restitution;
     std::weak_ptr<VROPhysicsWorld> weakPhysicsWorld = _physicsWorld;
 
-    VROPlatformDispatchAsyncBackground([weakSelf, vertices, indices, physicsGeneration,
+    VROPlatformDispatchAsyncBackground([weakSelf, mesh, cellSize, maxTriangles, physicsGeneration,
                                         friction, restitution, weakPhysicsWorld]() {
-        // Build the expensive BVH on the background thread.
-        auto shape = std::make_shared<VROPhysicsShape>(vertices, indices);
+        // Simplify for physics. Vertex clustering (gap-free) takes priority over stride decimation.
+        std::shared_ptr<VROARDepthMesh> physicsMesh = mesh;
+        if (cellSize > 0.0f) {
+            auto clustered = clusterMesh(mesh, cellSize);
+            if (clustered && clustered->getTriangleCount() > 0) {
+                physicsMesh = clustered;
+            }
+            // If clustering collapsed all triangles (e.g. dense ARCore depth grid with
+            // vertices closer than cellSize), fall through to the original mesh so
+            // physics still gets a shape. Stride decimation applies below if configured.
+        }
+        if (maxTriangles > 0 && mesh->getTriangleCount() > maxTriangles) {
+            physicsMesh = decimateMesh(mesh, maxTriangles);
+            pinfo("VROARWorldMesh: decimated physics mesh from %d to %d triangles",
+                  mesh->getTriangleCount(), physicsMesh->getTriangleCount());
+        }
+
+        auto shape = std::make_shared<VROPhysicsShape>(physicsMesh->getVertices(),
+                                                       physicsMesh->getIndices());
         if (!shape->getBulletShape()) {
             pwarn("VROARWorldMesh: failed to create physics shape (background)");
             return;
@@ -292,6 +289,7 @@ void VROARWorldMesh::applyMeshToPhysics(std::shared_ptr<VROARDepthMesh> mesh) {
             // the app cleared, or replace a newer body that is already in the world.
             if (!self->_enabled || self->_physicsGeneration != physicsGeneration) return;
 
+            self->removeFromPhysicsWorld();
             self->_physicsShape = shape;
 
             btTransform transform;
@@ -557,6 +555,37 @@ std::shared_ptr<VROARDepthMesh> VROARWorldMesh::decimateMesh(
     );
 }
 
+namespace {
+    /*
+     An open-addressed map from a grid cell to an index. A room has tens of thousands of cells, and
+     std::unordered_map allocates for each one.
+     */
+    class CellIndex {
+    public:
+        explicit CellIndex(size_t maxCells) {
+            while (((size_t)1 << _bits) < maxCells * 2) ++_bits;
+            // A copy, since pair takes a reference and before C++17 kEmpty has no definition to refer to.
+            _slots.assign((size_t)1 << _bits, { uint64_t(kEmpty), 0 });
+        }
+        /* The index stored for the cell, after storing `index` if it had none. */
+        int findOrInsert(uint64_t cell, int index) {
+            size_t slot = (size_t)((cell * 0x9E3779B97F4A7C15ull) >> (64 - _bits));
+            while (_slots[slot].first != cell) {
+                if (_slots[slot].first == kEmpty) {
+                    _slots[slot] = { cell, index };
+                    break;
+                }
+                slot = (slot + 1) & (_slots.size() - 1);
+            }
+            return _slots[slot].second;
+        }
+    private:
+        static constexpr uint64_t kEmpty = ~0ull;    // a cell key uses 60 bits
+        int _bits = 4;
+        std::vector<std::pair<uint64_t, int>> _slots;
+    };
+}
+
 std::shared_ptr<VROARDepthMesh> VROARWorldMesh::clusterMesh(
     std::shared_ptr<VROARDepthMesh> mesh, float cellSize)
 {
@@ -575,8 +604,7 @@ std::shared_ptr<VROARDepthMesh> VROARWorldMesh::clusterMesh(
 
     // Map each vertex to its grid cell; keep one representative per cell.
     // Encode (ix, iy, iz) into a 64-bit key (max grid 2^20 per axis ≈ 1km at 1mm cells).
-    std::unordered_map<uint64_t, int> cellToRep;
-    cellToRep.reserve(verts.size() / 4);
+    CellIndex cellToRep(verts.size());
 
     std::vector<VROVector3f> newVerts;
     newVerts.reserve(verts.size() / 4);
@@ -591,14 +619,10 @@ std::shared_ptr<VROARDepthMesh> VROARWorldMesh::clusterMesh(
                      | ((uint64_t)(iy & 0xFFFFF) << 20)
                      |  (uint64_t)(iz & 0xFFFFF);
 
-        auto it = cellToRep.find(key);
-        if (it == cellToRep.end()) {
-            int repIdx = (int)newVerts.size();
-            cellToRep[key] = repIdx;
+        const int nextRep = (int)newVerts.size();
+        vertToRep[i] = cellToRep.findOrInsert(key, nextRep);
+        if (vertToRep[i] == nextRep) {
             newVerts.push_back(verts[i]);
-            vertToRep[i] = repIdx;
-        } else {
-            vertToRep[i] = it->second;
         }
     }
 

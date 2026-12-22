@@ -400,7 +400,7 @@ private:
     void setCurrentMesh(std::shared_ptr<VROARDepthMesh> mesh);
 
     /*
-     Bumped whenever the physics body is torn down (a new mesh, a reset, a disable). The BVH for a
+     Bumped whenever the physics body is superseded (a new mesh, a reset, a disable). The BVH for a
      mesh is built on a background thread and its body installed later on the render thread; that
      continuation compares the generation it was started under and drops itself if anything
      happened since. Without it a reset could be undone by a build already in flight, and two
