@@ -2820,6 +2820,10 @@ std::string VROARSessionARCore::rvGetVPSLocalizationJson() {
         if (converged && _cloudAnchorProviderRV->vpsGetRenderPose(renderPose)) {
             os << ",\"renderPose\":\"" << rvMatrixToCsvARC(renderPose) << "\"";
         }
+        VROMatrix4f worldFromMap;
+        if (converged && _cloudAnchorProviderRV->vpsGetWorldFromMap(worldFromMap)) {
+            os << ",\"worldFromMap\":\"" << rvMatrixToCsvARC(worldFromMap) << "\"";
+        }
         os << "}";
         return os.str();
     }
