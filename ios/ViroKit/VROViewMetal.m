@@ -38,6 +38,7 @@
 #import "VRORenderDelegateiOS.h"
 #import "VROSceneController.h"
 #import "VROSceneControlleriOS.h"
+#import "VROScreenAwakeHold.h"
 
 @interface VROViewMetal () {
     
@@ -60,6 +61,7 @@
     
     VROSceneController *_sceneController;
     std::shared_ptr<VRORenderDelegateiOS> _renderDelegateWrapper;
+    VROScreenAwakeHold *_awakeHold;
     
 }
 
@@ -110,9 +112,6 @@
     _headTracker = new VROHeadTracker();
     _headTracker->startTracking([UIApplication sharedApplication].statusBarOrientation);
     
-    // Do not allow the display to go into sleep
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
-    
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(orientationDidChange:)
                                                  name:UIApplicationDidChangeStatusBarOrientationNotification
@@ -121,6 +120,11 @@
     UITapGestureRecognizer *tapRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self
                                                                                     action:@selector(handleTap:)];
     [self addGestureRecognizer:tapRecognizer];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    _awakeHold = [VROScreenAwakeHold holdForView:self current:_awakeHold];
 }
 
 - (void)dealloc {

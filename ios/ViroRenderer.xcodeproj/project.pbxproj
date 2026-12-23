@@ -199,7 +199,9 @@
 		8A99E6D11EF1B95800712D79 /* VROARScene.h in Headers */ = {isa = PBXBuildFile; fileRef = 8A99E6CF1EF1B95800712D79 /* VROARScene.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8A9EEC6F1F26BE9700EB2228 /* Photos.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8AF39AB51F2295F700229AC0 /* Photos.framework */; };
 		8AABB6FC1F1ECD4E00D48D5C /* VROWeakProxy.h in Headers */ = {isa = PBXBuildFile; fileRef = 8AABB6FA1F1ECD4E00D48D5C /* VROWeakProxy.h */; };
+		A1D7E0032F0A000000C4B001 /* VROScreenAwakeHold.h in Headers */ = {isa = PBXBuildFile; fileRef = A1D7E0012F0A000000C4B001 /* VROScreenAwakeHold.h */; };
 		8AABB6FD1F1ECD4E00D48D5C /* VROWeakProxy.mm in Sources */ = {isa = PBXBuildFile; fileRef = 8AABB6FB1F1ECD4E00D48D5C /* VROWeakProxy.mm */; };
+		A1D7E0042F0A000000C4B001 /* VROScreenAwakeHold.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D7E0022F0A000000C4B001 /* VROScreenAwakeHold.m */; };
 		8AB5B739211B70700030906A /* VROARObjectTarget.h in Headers */ = {isa = PBXBuildFile; fileRef = 8AB5B738211B70700030906A /* VROARObjectTarget.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8AB5B73B211B72120030906A /* VROARObjectAnchor.h in Headers */ = {isa = PBXBuildFile; fileRef = 8AB5B73A211B72120030906A /* VROARObjectAnchor.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8ACA1B6C22A8467000611602 /* MobileCoreServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8ACA1B6B22A8467000611602 /* MobileCoreServices.framework */; };
@@ -1450,7 +1452,9 @@
 		8A99E6CE1EF1B95800712D79 /* VROARScene.cpp */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.objcpp; path = VROARScene.cpp; sourceTree = "<group>"; };
 		8A99E6CF1EF1B95800712D79 /* VROARScene.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROARScene.h; sourceTree = "<group>"; };
 		8AABB6FA1F1ECD4E00D48D5C /* VROWeakProxy.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROWeakProxy.h; sourceTree = "<group>"; };
+		A1D7E0012F0A000000C4B001 /* VROScreenAwakeHold.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROScreenAwakeHold.h; sourceTree = "<group>"; };
 		8AABB6FB1F1ECD4E00D48D5C /* VROWeakProxy.mm */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.objcpp; path = VROWeakProxy.mm; sourceTree = "<group>"; };
+		A1D7E0022F0A000000C4B001 /* VROScreenAwakeHold.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = VROScreenAwakeHold.m; sourceTree = "<group>"; };
 		8AB5B738211B70700030906A /* VROARObjectTarget.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROARObjectTarget.h; sourceTree = "<group>"; };
 		8AB5B73A211B72120030906A /* VROARObjectAnchor.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROARObjectAnchor.h; sourceTree = "<group>"; };
 		8ACA1B6B22A8467000611602 /* MobileCoreServices.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MobileCoreServices.framework; path = System/Library/Frameworks/MobileCoreServices.framework; sourceTree = SDKROOT; };
@@ -2786,7 +2790,9 @@
 				8ADC38D61F0AFD0A006DD653 /* VROARNodeDelegateiOS.h */,
 				8ADF360A1F14237B002BF73D /* VROARSceneDelegateiOS.h */,
 				8AABB6FA1F1ECD4E00D48D5C /* VROWeakProxy.h */,
+				A1D7E0012F0A000000C4B001 /* VROScreenAwakeHold.h */,
 				8AABB6FB1F1ECD4E00D48D5C /* VROWeakProxy.mm */,
+				A1D7E0022F0A000000C4B001 /* VROScreenAwakeHold.m */,
 				8B835CB921F667430043F172 /* VROBodyPlayeriOS.h */,
 				8B835CBB21F6679F0043F172 /* VROBodyPlayeriOS.cpp */,
 				8B358A6E21FB0D92001B76DA /* VROAnimBodyDataiOS.h */,
@@ -4267,6 +4273,7 @@
 				8A130DA51E40187F0050D83B /* VROSoundData.h in Headers */,
 				8F1DF5AA1F36408700886805 /* VROPortalFrame.h in Headers */,
 				8AABB6FC1F1ECD4E00D48D5C /* VROWeakProxy.h in Headers */,
+				A1D7E0032F0A000000C4B001 /* VROScreenAwakeHold.h in Headers */,
 				A5A1074A212D5188008B2DFB /* gif_lib_private.h in Headers */,
 				8AE44C982021317A00CE8394 /* VROARImageAnchor.h in Headers */,
 				8FB2B5951E1445BB00EDB629 /* VROAnimationGroup.h in Headers */,
@@ -5203,6 +5210,7 @@
 				8FA2E1631C460C600070DB26 /* VROAction.cpp in Sources */,
 				8F9209141F3CAF72003305C8 /* VROImageShaderProgram.cpp in Sources */,
 				8AABB6FD1F1ECD4E00D48D5C /* VROWeakProxy.mm in Sources */,
+				A1D7E0042F0A000000C4B001 /* VROScreenAwakeHold.m in Sources */,
 				8FC542952297598A00D2AFBB /* cnpy.cpp in Sources */,
 				8FD4DEFC1C18ED22003DC425 /* VROBox.cpp in Sources */,
 				8F83DEAA1C49B0540089C31A /* VROAllocationTracker.cpp in Sources */,

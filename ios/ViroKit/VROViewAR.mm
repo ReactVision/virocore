@@ -46,6 +46,7 @@
 #import "VROInputControllerAR.h"
 #import "VROProjector.h"
 #import "VROWeakProxy.h"
+#import "VROScreenAwakeHold.h"
 #import "VROViewRecorder.h"
 #import "VROARCameraInertial.h"
 #import "VRODeviceUtil.h"
@@ -89,6 +90,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     VROViewport _viewport;
 
     CADisplayLink *_displayLink;
+    VROScreenAwakeHold *_awakeHold;
     int _frame;
     VROWorldAlignment _worldAlignment;
 
@@ -234,9 +236,8 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 #endif
 
     /*
-     Disable going to sleep, and setup notifications.
+     Setup notifications.
      */
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(orientationDidChange:)
                                                  name:UIApplicationDidChangeStatusBarOrientationNotification
@@ -410,6 +411,11 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
         _inputController->onScreenTouchDown(viewportTouchPos);
         _inputController->onScreenTouchUp(viewportTouchPos);
     }
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    _awakeHold = [VROScreenAwakeHold holdForView:self current:_awakeHold];
 }
 
 - (void)dealloc {

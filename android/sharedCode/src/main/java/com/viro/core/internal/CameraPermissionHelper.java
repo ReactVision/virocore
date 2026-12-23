@@ -27,8 +27,16 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import androidx.activity.result.ActivityResultCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.ActivityResultRegistry;
+import androidx.activity.result.ActivityResultRegistryOwner;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * Helper to ask camera permission.
@@ -47,11 +55,63 @@ public class CameraPermissionHelper {
   }
 
   /**
-   * Check to see we have the necessary permissions for this app, and ask for them if we don't.
+   * Hears how a camera request ended, possibly before {@link #requestCameraPermission} returns.
    */
-  public static void requestCameraPermission(Activity activity) {
+  public interface RequestListener {
+    /** The camera was allowed or refused, by the user or by Android without asking them. */
+    void onAnswered();
+
+    /** Android dropped the request because another permission request was in progress. */
+    void onCancelled();
+  }
+
+  /**
+   * Ask for the camera. The listener is only called when the activity is an androidx
+   * ComponentActivity: a plain Activity hands the answer to nobody but itself.
+   */
+  public static void requestCameraPermission(Activity activity, RequestListener listener) {
+    try {
+      if (RegistryRequest.launch(activity, listener)) {
+        return;
+      }
+    } catch (NoClassDefFoundError e) {
+      // The app has no androidx.activity, or one older than 1.2.
+    }
     ActivityCompat.requestPermissions(activity, new String[]{CAMERA_PERMISSION},
             CAMERA_PERMISSION_CODE);
+  }
+
+  // Apart, so that the androidx.activity classes are only looked up inside the try above.
+  private static class RegistryRequest implements ActivityResultCallback<Map<String, Boolean>> {
+    private final RequestListener mListener;
+    private final ActivityResultLauncher<String[]> mLauncher;
+
+    private RegistryRequest(ActivityResultRegistry registry, RequestListener listener) {
+      mListener = listener;
+      // A key used twice would hand a late answer to the next request.
+      mLauncher = registry.register("viro_camera_" + UUID.randomUUID(),
+              new ActivityResultContracts.RequestMultiplePermissions(), this);
+    }
+
+    static boolean launch(Activity activity, RequestListener listener) {
+      if (!(activity instanceof ActivityResultRegistryOwner)) {
+        return false;
+      }
+      ActivityResultRegistry registry =
+              ((ActivityResultRegistryOwner) activity).getActivityResultRegistry();
+      new RegistryRequest(registry, listener).mLauncher.launch(new String[]{CAMERA_PERMISSION});
+      return true;
+    }
+
+    @Override
+    public void onActivityResult(Map<String, Boolean> answers) {
+      mLauncher.unregister();
+      if (answers.isEmpty()) {
+        mListener.onCancelled();
+      } else {
+        mListener.onAnswered();
+      }
+    }
   }
 
   /**

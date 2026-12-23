@@ -37,6 +37,7 @@
 #import "VROChoreographer.h"
 #import "VROInputControllerAR.h"
 #import "VROWeakProxy.h"
+#import "VROScreenAwakeHold.h"
 #import "VROViewRecorder.h"
 
 static VROVector3f const kZeroVector = VROVector3f();
@@ -49,6 +50,7 @@ static VROVector3f const kZeroVector = VROVector3f();
     std::shared_ptr<VROInputControllerAR> _inputController;
     
     CADisplayLink *_displayLink;
+    VROScreenAwakeHold *_awakeHold;
     int _frame;
 }
 
@@ -120,9 +122,8 @@ static VROVector3f const kZeroVector = VROVector3f();
     [_displayLink addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
 
     /*
-     Disable going to sleep, and setup notifications.
+     Setup notifications.
      */
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(orientationDidChange:)
                                                  name:UIApplicationDidChangeStatusBarOrientationNotification
@@ -256,6 +257,11 @@ static VROVector3f const kZeroVector = VROVector3f();
         _inputController->onScreenTouchDown(viewportTouchPos);
         _inputController->onScreenTouchUp(viewportTouchPos);
     }
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    _awakeHold = [VROScreenAwakeHold holdForView:self current:_awakeHold];
 }
 
 - (void)dealloc {
