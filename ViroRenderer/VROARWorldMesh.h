@@ -85,7 +85,7 @@ struct VROWorldMeshConfig {
     // Visualization
     bool debugDrawEnabled = false;         // Enable wireframe visualization of mesh
     bool debugDrawDepthTest = true;        // Depth-test wireframe against scene (occluded by real surfaces)
-    int debugDrawMaxEdges = 6000;          // Edge budget for the wireframe. Counted in unique edges,
+    int debugDrawMaxEdges = 30000;         // Edge budget for the wireframe. Counted in unique edges,
                                            // which is what costs: a shared edge is one line, not two.
                                            // Replaces debugDrawMaxTriangles, whose 1000 was sized for
                                            // one depth-image grid and starved an accumulated LiDAR mesh.
