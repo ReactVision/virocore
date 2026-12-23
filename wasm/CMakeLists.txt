@@ -306,6 +306,15 @@ SET( VIRO_TEST_SRC
      ${VIRO_RENDERER_SRC}/VROGLTFTest.cpp
      ${VIRO_RENDERER_SRC}/VROToneMappingTest.cpp
      ${VIRO_RENDERER_SRC}/VROPolygonTest.cpp
+     ${VIRO_RENDERER_SRC}/VROIKTest.cpp
+     ${VIRO_RENDERER_SRC}/VROBodyTrackerTest.cpp
+     ${VIRO_RENDERER_SRC}/VROObjectRecognitionTest.cpp
+     ${VIRO_RENDERER_SRC}/VROBodyRecognitionTest.cpp
+     ${VIRO_RENDERER_SRC}/VROBodyMesherTest.cpp
+     ${VIRO_RENDERER_SRC}/VROBodyIKController.cpp
+     ${VIRO_RENDERER_SRC}/VROARWorldMesh.cpp
+     ${VIRO_RENDERER_SRC}/VROARDepthMesh.cpp
+     ${VIRO_RENDERER_SRC}/VROTSDFVolume.cpp
 	 ../ViroRenderer/capi/TestAPI.cpp)
 
 # Full source list for the legacy SDL test executables.
@@ -343,7 +352,7 @@ SET(VIRO_LINK_FLAGS "-Oz \
 
 # Build executables for each test
 ADD_EXECUTABLE       (viro_fbx_test ${VIRO_RENDERER_SRC} test/fbx/bootstrap.cpp)
-SET_TARGET_PROPERTIES(viro_fbx_test PROPERTIES LINK_FLAGS ${VIRO_LINK_FLAGS})
+SET_TARGET_PROPERTIES(viro_fbx_test PROPERTIES LINK_FLAGS ${VIRO_LINK_FLAGS} SUFFIX ".html")
 TARGET_LINK_LIBRARIES(viro_fbx_test ${VIRO_LINK_LIBS})
 ADD_CUSTOM_COMMAND(TARGET viro_fbx_test
 				   PRE_BUILD
@@ -355,7 +364,7 @@ ADD_CUSTOM_COMMAND(TARGET viro_fbx_test
                    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 ADD_EXECUTABLE       (viro_pbr_test ${VIRO_RENDERER_SRC} test/pbr/bootstrap.cpp)
-SET_TARGET_PROPERTIES(viro_pbr_test PROPERTIES LINK_FLAGS ${VIRO_LINK_FLAGS})
+SET_TARGET_PROPERTIES(viro_pbr_test PROPERTIES LINK_FLAGS ${VIRO_LINK_FLAGS} SUFFIX ".html")
 TARGET_LINK_LIBRARIES(viro_pbr_test ${VIRO_LINK_LIBS})
 
 # ---------------------------------------------------------------------------

@@ -39,7 +39,7 @@ VROViewScene::VROViewScene(VRORendererTestType test) :
     attribs.stencil = 1;
     attribs.antialias = 1;
     
-    _context = emscripten_webgl_create_context("viroCanvas", &attribs);
+    _context = emscripten_webgl_create_context("#viroCanvas", &attribs);
     emscripten_webgl_make_context_current(_context);
     //emscripten_set_resize_callback(0 /* Window */, this, false, &VROViewScene::onResize);
     //emscripten_set_blur_callback("#window", NULL, false, onBlur);
@@ -101,7 +101,7 @@ void VROViewScene::drawFrame() {
 void VROViewScene::update() {
     double w = 0.0;
     double h = 0.0;
-    emscripten_get_element_css_size("viroCanvas", &w, &h);
+    emscripten_get_element_css_size("#viroCanvas", &w, &h);
     _width  = (int)w;
     _height = (int)h;
 }
