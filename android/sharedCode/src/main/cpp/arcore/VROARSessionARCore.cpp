@@ -1218,8 +1218,8 @@ void VROARSessionARCore::processUpdatedAnchors(VROARFrameARCore *frameAR) {
 
           // ATOMIC UPDATE: Sync plane data and anchor transform together
           // to ensure they're never out of sync
-          syncPlaneWithARCore(vPlane, plane); // Updates plane properties
-          vAnchor->sync(); // Updates anchor transform to match ARCore anchor
+          syncPlaneWithARCore(vPlane, plane, false); // Updates plane properties
+          vAnchor->setTransform(vPlane->getTransform()); // No ARCore anchor to sync from
 
           // Immediately propagate to application - no delay
           // This ensures the app sees consistent plane data + transform
@@ -1234,7 +1234,7 @@ void VROARSessionARCore::processUpdatedAnchors(VROARFrameARCore *frameAR) {
 
         std::shared_ptr<VROARPlaneAnchor> vPlane =
             std::make_shared<VROARPlaneAnchor>();
-        syncPlaneWithARCore(vPlane, plane);
+        syncPlaneWithARCore(vPlane, plane, true);
 
         // Filter out small planes (likely artifacts/noise)
         VROVector3f extent = vPlane->getExtent();
@@ -1247,10 +1247,8 @@ void VROARSessionARCore::processUpdatedAnchors(VROARFrameARCore *frameAR) {
           continue;
         }
 
-        // PURE ANDROID FIX: Do NOT create an arcore::Anchor for the plane.
-        // Instead, we use the plane's trackable pose directly.
-        // This prevents "fighting" between the anchor pose and the plane center
-        // pose.
+        // No arcore::Anchor for the plane: syncPlaneWithARCore() keeps the anchor on
+        // the surface, and two poses for one plane would fight.
         std::shared_ptr<VROARAnchorARCore> vAnchor =
             std::make_shared<VROARAnchorARCore>(key, nullptr, vPlane, session);
 
@@ -1446,34 +1444,38 @@ VROARSessionARCore::getAnchorForTrackable(arcore::Trackable *trackable) {
   return it->second;
 }
 
+// The pose moved the shortest way onto the surface `surface` lies in (its Y axis is the normal):
+// lifted onto it and tilted with it, without sliding or turning on it.
+static VROMatrix4f movedOntoSurface(const VROMatrix4f &pose, const VROMatrix4f &surface) {
+  const VROVector3f normal = VROVector3f(surface[4], surface[5], surface[6]).normalize();
+  const VROVector3f oldX(pose[0], pose[1], pose[2]);
+  const VROVector3f x = (oldX - normal * oldX.dot(normal)).normalize();
+  const VROVector3f z = x.cross(normal);
+  VROVector3f origin = pose.extractTranslation();
+  origin -= normal * (origin - surface.extractTranslation()).dot(normal);
+
+  const float m[16] = { x.x, x.y, x.z, 0, normal.x, normal.y, normal.z, 0,
+                        z.x, z.y, z.z, 0, origin.x, origin.y, origin.z, 1 };
+  return VROMatrix4f(m);
+}
+
 void VROARSessionARCore::syncPlaneWithARCore(
-    std::shared_ptr<VROARPlaneAnchor> plane, arcore::Plane *planeAR) {
-  // Get the plane's center pose directly from ARCore
-  // In ARCore, the anchor is created AT the plane's center, so we use
-  // the center pose as the anchor transform directly
+    std::shared_ptr<VROARPlaneAnchor> plane, arcore::Plane *planeAR, bool isNew) {
   arcore::Pose *centerPose = _session->createPose();
   planeAR->getCenterPose(centerPose);
 
   float transformMtx[16];
   centerPose->toMatrix(transformMtx);
 
-  VROMatrix4f transform(transformMtx);
-
-  // CRITICAL: Set transform on VROARPlaneAnchor because that's what the app
-  // uses! In Android's dual-anchor architecture, the app gets the
-  // VROARPlaneAnchor via getAnchorForTrackable(), so it needs the transform. We
-  // use the plane's current center pose directly, which updates as the plane
-  // grows.
-  plane->setTransform(transform);
-
-  // Fix for Regression: Set center to (0,0,0) (Local Coordinates)
-  // Since we just set the anchor's transform to be the plane's center pose
-  // (above), the plane's center relative to the anchor is the origin.
-  // Previously, this was set to 'worldCenter', causing a double-transformation
-  // when the app added WorldPosition (Anchor) + WorldPosition (Center).
-  plane->setCenter(VROVector3f(0, 0, 0));
-
   delete (centerPose);
+
+  // ARCore's center slides along the surface and turns on it as the plane grows, by a metre and
+  // more. The anchor does not, or everything attached to it would go along: it follows only the
+  // surface's height and tilt, and the center, extent and boundary are relative to it, as on iOS.
+  const VROMatrix4f center(transformMtx);
+  const VROMatrix4f transform = isNew ? center : movedOntoSurface(plane->getTransform(), center);
+  const VROMatrix4f centerToAnchor = transform.invert().multiply(center);
+  plane->setTransform(transform);
 
   // Update alignment directly from ARCore
   switch (planeAR->getPlaneType()) {
@@ -1490,33 +1492,41 @@ void VROARSessionARCore::syncPlaneWithARCore(
     plane->setAlignment(VROARPlaneAlignment::Horizontal);
   }
 
-  // Update extent directly from ARCore
-  float extentX = planeAR->getExtentX();
-  float extentZ = planeAR->getExtentZ();
-  plane->setExtent(VROVector3f(extentX, 0, extentZ));
-
-  // Update boundary vertices directly from ARCore
-  // ARCore provides polygon vertices in plane-local space (relative to center)
+  // ARCore gives the polygon as X, Z pairs around the center
   std::vector<VROVector3f> boundaryVertices;
   float *polygonArray = planeAR->getPolygon();
   int polygonArraySize = planeAR->getPolygonSize();
 
   if (polygonArraySize > 0) {
-    // Reserve space to avoid reallocations
     boundaryVertices.reserve(polygonArraySize / 2);
-
-    // ARCore polygon is 2D (X, Z pairs), parse directly
-    // Vertices are already in plane-local space relative to center
     for (int i = 0; i < polygonArraySize; i = i + 2) {
-      VROVector3f vertex;
-      vertex.x = polygonArray[i];
-      vertex.y = 0; // ARCore polygons are 2D
-      vertex.z = polygonArray[i + 1];
+      VROVector3f vertex = centerToAnchor.multiply(VROVector3f(polygonArray[i], 0, polygonArray[i + 1]));
+      vertex.y = 0;
       boundaryVertices.push_back(vertex);
     }
 
     delete[] polygonArray;
   }
+
+  const float sideX = planeAR->getExtentX(), sideZ = planeAR->getExtentZ();
+  plane->setSides(std::max(sideX, sideZ), std::min(sideX, sideZ));
+
+  // The rectangle around the plane along the anchor's axes, which ARCore's extent is not once
+  // its center has turned
+  std::vector<VROVector3f> corners = boundaryVertices;
+  if (corners.empty()) {
+    const float halfX = sideX / 2, halfZ = sideZ / 2;
+    for (int i = 0; i < 4; i++) {
+      corners.push_back(centerToAnchor.multiply(VROVector3f(i & 1 ? halfX : -halfX, 0, i & 2 ? halfZ : -halfZ)));
+    }
+  }
+  VROVector3f low = corners[0], high = corners[0];
+  for (const VROVector3f &corner : corners) {
+    low.x = std::min(low.x, corner.x);   low.z = std::min(low.z, corner.z);
+    high.x = std::max(high.x, corner.x); high.z = std::max(high.z, corner.z);
+  }
+  plane->setCenter(VROVector3f((low.x + high.x) / 2, 0, (low.z + high.z) / 2));
+  plane->setExtent(VROVector3f(high.x - low.x, 0, high.z - low.z));
   plane->setBoundaryVertices(std::move(boundaryVertices));
 
   // Infer basic plane classification from PlaneType
@@ -1545,33 +1555,6 @@ void VROARSessionARCore::syncPlaneWithARCore(
 
   // Record that an update occurred (for diagnostics)
   plane->recordUpdate(true);
-
-#ifdef VRO_PLANE_PRECISION_DEBUG_LOGGING
-  // PRECISION VALIDATION: Log comparison between ARCore raw data and ViroCore
-  // processed data This helps validate that we're preserving native precision
-  // WARNING: This logging happens on EVERY plane update and can severely impact
-  // performance! Only enable for debugging precision issues.
-  VROVector3f viroCenter = plane->getCenter();
-  VROVector3f viroExtent = plane->getExtent();
-  VROVector3f arcoreWorldCenter = transform.extractTranslation();
-  VROMatrix4f viroTransform = plane->getTransform();
-  VROVector3f viroTransformPosition = viroTransform.extractTranslation();
-
-  pinfo("ARCore Plane Precision Check:");
-  pinfo("  ARCore center pose (world): (%.6f, %.6f, %.6f)", arcoreWorldCenter.x,
-        arcoreWorldCenter.y, arcoreWorldCenter.z);
-  pinfo("  ViroCore plane.center (world): (%.6f, %.6f, %.6f) [should match "
-        "ARCore]",
-        viroCenter.x, viroCenter.y, viroCenter.z);
-  pinfo("  ViroCore plane.transform position: (%.6f, %.6f, %.6f) [should match "
-        "center]",
-        viroTransformPosition.x, viroTransformPosition.y,
-        viroTransformPosition.z);
-  pinfo("  ARCore extent: %.6f x %.6f", extentX, extentZ);
-  pinfo("  ViroCore extent: (%.6f, %.6f, %.6f)", viroExtent.x, viroExtent.y,
-        viroExtent.z);
-  pinfo("  Boundary vertices: %d", (int)boundaryVertices.size());
-#endif
 }
 
 void VROARSessionARCore::syncImageAnchorWithARCore(

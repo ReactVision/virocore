@@ -588,7 +588,7 @@ private:
      These methods sync Viro anchors (representing ARCore *trackables*) with their corresponding
      ARCore objects. The ARCore objects contain all the updated information.
      */
-    void syncPlaneWithARCore(std::shared_ptr<VROARPlaneAnchor> plane, arcore::Plane *planeAR);
+    void syncPlaneWithARCore(std::shared_ptr<VROARPlaneAnchor> plane, arcore::Plane *planeAR, bool isNew);
     void syncImageAnchorWithARCore(std::shared_ptr<VROARImageAnchor> imageAnchor,
                                    arcore::AugmentedImage *imageAR);
 
