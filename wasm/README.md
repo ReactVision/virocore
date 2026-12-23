@@ -2,9 +2,9 @@
 
 ## Building the shipped renderer
 
-`build_web.sh` is the one that matters: it produces the three files
-`@reactvision/viro-web-renderer` publishes, and through that package everything
-Viro renders on the web.
+`build_web.sh` is the one that matters: it produces `viro-web.js`, `.wasm` and
+`.data`, the renderer that `@reactvision/viro-web-renderer` publishes, and through
+that package everything Viro renders on the web.
 
 ```sh
 source ~/emsdk/emsdk_env.sh
@@ -34,31 +34,34 @@ so **everything in that directory is redistributed with the package**. It holds
 the GLSL the renderer loads at runtime and one font, `Roboto.ttf` — Apache 2.0,
 with its licence beside it, and the same face Viro renders text in on Android
 and Quest. A font that cannot be redistributed cannot go in there; that mistake
-held the package at unpublished for weeks.
+held the package at unpublished for weeks. The `Roboto-*.ttf` faces in `fonts/`
+are redistributed too, copied into the package by `npm run copy-wasm`, so the
+same licence rule applies to them.
 
 ## Command line builds
 
 1. Download Emscripten
 2. Run Emscripten's environment script to set the environment (change path below to your Emscripten SDK)
 ```
-source ~/Source/emsdk/emsdk_env.sh --build=Release
+source ~/Source/emsdk/emsdk_env.sh
 ```
-3. Build with the build.sh script, passing in the test target you'd like to build
+3. Build the `viro_fbx_test` target
 ```
-./build.sh viro_test_fbx
+emcmake cmake -H. -Bproducts -DCMAKE_BUILD_TYPE=Debug
+cmake --build products --target viro_fbx_test -- -j 4
 ```
 4. Start a local webserver to run the target using the run script
 ```
 ./run.sh
 ```
-5. Navigate to http://localhost:8080/build/viro_fbx_test.html
+5. Navigate to http://localhost:8080/viro_fbx_test.html
 
 ## CLion builds
 
 1. Download Emscripten
 2. Download CLion
 3. Open CLion and choose 'Create project from existing sources'
-4. Choose the `/ViroRenderer/wasm` folder
+4. Choose the `virocore/wasm` folder
 5. Wait for it to sync for a bit
 6. If the IDE tells you that project sources are located outside the project would, and asks you if you would like to chnage the project root, hit 'YES' (Change the project root). This *should* happen.
 7. Open up preferences (Command-Period)
@@ -67,31 +70,27 @@ source ~/Source/emsdk/emsdk_env.sh --build=Release
     * Name: Emscripten
     * Build type: Release
     
-    * For the following options, get _your_ paths by sourcing the EMSDK environment (step 2 above). It prints out the value of these variables
+    * For the following options, use _your_ paths; `<emsdk>` below is your Emscripten SDK directory
     
      _Example_ 
-    * CMake options: -DCMAKE_BUILD_TYPE=Debug -DCMAKE_TOOLCHAIN_FILE=/Users/radvani/Source/emsdk/emscripten/1.37.34/cmake/Modules/Platform/Emscripten.cmake
+    * CMake options: `-DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=<emsdk>/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake`
     * Environment Variables
-        * EMSDK: /Users/radvani/Source/emsdk
-        * EM_CONFIG: /Users/radvani/.emscripten
-        * BINARYEN_ROOT: /Users/radvani/Source/emsdk/clang/e1.37.34_64bit/binaryen
-        * EMSCRIPTEN: /Users/radvani/Source/emsdk/emscripten/1.37.34
+        * EMSDK: `<emsdk>`
     * Generation path: products
 
 10. DELETE the other profiles (e.g. Debug): this forces CLion to also use the Emscripten profile when compiling in the IDE
 11. Wait for the IDE to sync
-12. At the top right, change to Emscripten, and the target you want to build (e.g. viro_test_fbx)
+12. At the top right, change to Emscripten, and the target you want to build (e.g. viro_fbx_test)
 13. Build!
-     Note: if you can an error that the working directory `Products` does not exist, create it under ViroRenderer/wasm
+     Note: if you can an error that the working directory `Products` does not exist, create it under virocore/wasm
 
 14. To run with CLion, go to  `Run` -> `Edit Configurations` 
 15. Choose the desired target: e.g. `viro_fbx_test`
-16. Set Executable to `run.sh` (in the ViroRenderer/wasm directory)
-17. Set Program Arguments to `--no_browser --port 8080 ./products/build/`
-18. Set Environment Variable: `PATH=$PATH:/Users/radvani/Source/emsdk/emscripten/1.37.34:/usr/bin`
+16. Set Executable to `run.sh` (in the virocore/wasm directory)
+17. Set Environment Variable: `PATH=$PATH:<emsdk>/upstream/emscripten:/usr/bin`
       (Note: change to _your_ Emscripten path. The usr/bin is for Python)
-19. Run!
-20. Navigate to http://localhost:8080/build/viro_fbx_test.html
+18. Run!
+19. Navigate to http://localhost:8080/viro_fbx_test.html
 
 
 

@@ -17,9 +17,9 @@ ViroCore is the high-performance 3D rendering engine behind [ViroReact](https://
 | Platform | Graphics backend |
 | --- | --- |
 | Android | OpenGL ES |
-| iOS | Metal |
+| iOS | OpenGL ES |
 | Apple visionOS | Metal, through a CompositorServices immersive space |
-| Meta Horizon OS (Quest 3 / 3S) | OpenGL ES through OpenXR |
+| Meta Horizon OS (Quest 2 / Pro / 3 / 3S; mixed reality on Quest 3 / 3S) | OpenGL ES through OpenXR |
 | Web | WebGL2, compiled to WebAssembly and shipped as [`@reactvision/viro-web-renderer`](https://github.com/ReactVision/viro-web-renderer) |
 
 ViroCore is MIT licensed and free forever.
