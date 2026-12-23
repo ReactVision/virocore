@@ -59,6 +59,7 @@
 #include "VROLight.h"
 #include "VROTransaction.h"
 #include "VROAnimationFloat.h"
+#include <set>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -70,6 +71,7 @@ static std::string kVROGLTFInputSamplerKey = "timeInput";
 static std::mutex sLoadMutex;
 std::map<std::string, std::shared_ptr<VROVertexBuffer>> VROGLTFLoader::_dataCache;
 std::map<std::string, std::shared_ptr<VROTexture>> VROGLTFLoader::_textureCache;
+std::map<int, std::shared_ptr<VROImage>> VROGLTFLoader::_imageCache;
 std::map<int, std::shared_ptr<VROSkeleton>> VROGLTFLoader::_skinIndexToSkeleton;
 std::map<int, std::map<int, std::vector<std::shared_ptr<VROKeyframeAnimation>>>> VROGLTFLoader::_nodeKeyFrameAnims;
 std::map<int, std::vector<std::shared_ptr<VROSkeletalAnimation>>> VROGLTFLoader::_skinSkeletalAnims;
@@ -1152,7 +1154,18 @@ void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const
                     normalizeAnimationPointers(gModel);
                     std::shared_ptr<const tinygltf::Model> modelPtr =
                         std::make_shared<tinygltf::Model>(std::move(gModel));
-                    VROPlatformDispatchAsyncRenderer([rootNode, modelPtr, driver, onFinish] {
+
+                    // Here, because a large picture takes long enough to decode that the
+                    // rendering thread would miss frames.
+                    std::map<int, std::shared_ptr<VROImage>> images = decodeImages(*modelPtr);
+#if VRO_PLATFORM_ANDROID
+                    // The last view closed meanwhile: the task below waits for the next one to open,
+                    // and must not hold on to the pictures until then.
+                    if (!VROPlatformGetAssetManager()) {
+                        images.clear();
+                    }
+#endif
+                    VROPlatformDispatchAsyncRenderer([rootNode, modelPtr, images, driver, onFinish] {
                         const tinygltf::Model &model = *modelPtr;
 
                         // Everything from here to the second clearCachedData() builds one
@@ -1164,6 +1177,7 @@ void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const
                         // before injectGLTF, which calls out to the caller.
                         std::unique_lock<std::mutex> loadLock(sLoadMutex);
                         clearCachedData();
+                        _imageCache = images;
 
                         // Process and cache skinner and skeletal data needed for skeletal animation
                         // and skinner geometry to be set later on our nodes.
@@ -1248,6 +1262,7 @@ void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const
 void VROGLTFLoader::clearCachedData() {
     _dataCache.clear();
     _textureCache.clear();
+    _imageCache.clear();
     _skinIndexToSkeleton.clear();
     _skinIndexToJointNodeIndex.clear();
     _skinIndexToJointChildJoints.clear();
@@ -3793,6 +3808,53 @@ void VROGLTFLoader::processPBR(const tinygltf::Model &gModel, std::shared_ptr<VR
     vroMat->setLightingModel(VROLightingModel::PhysicallyBased);
 }
 
+std::map<int, std::shared_ptr<VROImage>> VROGLTFLoader::decodeImages(const tinygltf::Model &gModel) {
+    std::map<int, std::shared_ptr<VROImage>> images;
+    auto decode = [&](const tinygltf::ParameterMap &gPropMap, const std::string &name) {
+        auto prop = gPropMap.find(name);
+        int texture = prop == gPropMap.end() ? -1 : prop->second.TextureIndex();
+        int image = texture < 0 || texture >= (int) gModel.textures.size() ? -1 : gModel.textures[texture].source;
+        if (image >= 0 && image < (int) gModel.images.size() && images.find(image) == images.end()) {
+            images[image] = VROPlatformLoadImageWithBufferedData(gModel.images[image].rawByteVec,
+                                                                 VROTextureInternalFormat::RGBA8);
+        }
+    };
+
+    // Only what the loaded scenes draw: a file can hold many more pictures than that.
+    std::set<int> nodes, materials;
+    std::function<void(int)> visit = [&](int node) {
+        if (node < 0 || node >= (int) gModel.nodes.size() || !nodes.insert(node).second) {
+            return;
+        }
+        const tinygltf::Node &gNode = gModel.nodes[node];
+        if (gNode.mesh >= 0 && gNode.mesh < (int) gModel.meshes.size()) {
+            for (const tinygltf::Primitive &gPrimitive : gModel.meshes[gNode.mesh].primitives) {
+                materials.insert(gPrimitive.material);
+            }
+        }
+        std::for_each(gNode.children.begin(), gNode.children.end(), visit);
+    };
+    const bool hasDefault = gModel.defaultScene >= 0 && gModel.defaultScene < (int) gModel.scenes.size();
+    for (int i = 0; i < (int) gModel.scenes.size(); i++) {
+        if (!hasDefault || i == gModel.defaultScene) {
+            std::for_each(gModel.scenes[i].nodes.begin(), gModel.scenes[i].nodes.end(), visit);
+        }
+    }
+    for (int material : materials) {
+        if (material < 0 || material >= (int) gModel.materials.size()) {
+            continue;
+        }
+        const tinygltf::Material &gMat = gModel.materials[material];
+        for (const char *name : { "normalTexture", "occlusionTexture", "emissiveTexture" }) {
+            decode(gMat.additionalValues, name);
+        }
+        for (const char *name : { "metallicRoughnessTexture", "baseColorTexture" }) {
+            decode(gMat.pbrValues, name);
+        }
+    }
+    return images;
+}
+
 std::shared_ptr<VROTexture> VROGLTFLoader::getTexture(const tinygltf::Model &gModel, std::map<std::string, tinygltf::Parameter> gPropMap,
                                                       std::string targetedTextureName, bool srgb) {
     if (gPropMap.find(targetedTextureName) == gPropMap.end()) {
@@ -3822,15 +3884,16 @@ std::shared_ptr<VROTexture> VROGLTFLoader::getTexture(const tinygltf::Model &gMo
         return VROGLTFLoader::_textureCache[key];
     }
 
-    // Grab the GLTF image data of for this texture. By reference: the encoded
-    // bytes are decoded straight out of the model, never copied first.
-    const tinygltf::Image &gImg = gModel.images[imageIndex];
-    const std::string &imgName = gImg.name;
-
-    // Decode the GLTF image data / raw bytes into a VROImage data.
-    std::shared_ptr<VROImage> image = VROPlatformLoadImageWithBufferedData(gImg.rawByteVec, VROTextureInternalFormat::RGBA8);
+    auto decoded = _imageCache.find(imageIndex);
+    std::shared_ptr<VROImage> image;
+    if (decoded != _imageCache.end()) {
+        image = decoded->second;
+    } else if (imageIndex < (int) gModel.images.size()) {
+        image = VROPlatformLoadImageWithBufferedData(gModel.images[imageIndex].rawByteVec,
+                                                     VROTextureInternalFormat::RGBA8);
+    }
     if (image == nullptr){
-        perr("Error when parsing texture for image %s.", imgName.c_str());
+        perr("Error when parsing texture for image %d.", imageIndex);
         return nullptr;
     }
 

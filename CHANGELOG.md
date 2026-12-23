@@ -6,6 +6,7 @@
 
 - **The world mesh's physics body stays in the world until its replacement is built (`VROARWorldMesh`).** It used to be removed as soon as a new mesh arrived, so nothing was there to collide with while the next one was built.
 - **Fast and small physics bodies stop at walls and floors (`VROPhysicsWorld`).** Collisions were only checked where a body stood at the end of each 1/60 s step, so one that moved further than half its size could end up behind a thin wall, or behind the world mesh, which has no thickness. In a bench test of drops from 0.5 to 2 m onto a scanned floor, 62% of 5 cm balls, 89% of 5 cm boxes and 47% of 10 cm boxes fell through; now none, 2% and none. A fast body is now put back to where its path met a static or kinematic body, and collides there in the next step. Dynamic bodies are not checked against each other this way, nor are compound shapes, and objects of 3 cm and less can still fall through a scanned floor.
+- **iOS and Android: models decode their pictures off the render thread (`VROGLTFLoader`).** A GLB with four 4096 px textures held the render thread for about half a second when it loaded; now 2 ms. The time until the model shows is the same.
 - **The scene's depth is copied only when a shader reads it (`VROChoreographer`).** The copy ran on every frame with post-processing or occlusion on, about 0.9 ms of GPU time a frame on a Pixel 6 Pro. It starts with the first drawn material that samples `scene_depth_texture`.
 
 ### Fixed
