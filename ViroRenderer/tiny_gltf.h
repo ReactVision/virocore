@@ -3704,7 +3704,7 @@ bool TinyGLTF::LoadBinaryFromMemory(Model *model, std::string *err,
   // In case the Bin buffer is not present, the size is exactly 20 + size of
   // JSON contents,
   // so use "greater than" operator.
-  if ((20 + model_length > size) || (model_length < 1) ||
+  if ((model_length > size - 20) || (model_length < 1) ||
       (model_format != 0x4E4F534A)) {  // 0x4E4F534A = JSON format.
     if (err) {
       (*err) = "Invalid glTF binary.";
@@ -3717,10 +3717,12 @@ bool TinyGLTF::LoadBinaryFromMemory(Model *model, std::string *err,
                          model_length);
 
   is_binary_ = true;
-  bin_data_ = bytes + 20 + model_length +
-              8;  // 4 bytes (buffer_length) + 4 bytes(buffer_format)
-  bin_size_ =
-      length - (20 + model_length);  // extract header + JSON scene data.
+  // VIRO: what the file holds, not what its header says: a download cut short has less.
+  const size_t bin_start = static_cast<size_t>(20) + model_length +
+                           8;  // 4 bytes (buffer_length) + 4 bytes(buffer_format)
+  const size_t file_end = std::min<size_t>(length, size);
+  bin_size_ = file_end > bin_start ? file_end - bin_start : 0;
+  bin_data_ = bin_size_ > 0 ? bytes + bin_start : nullptr;
 
   bool ret =
       LoadFromString(model, err, reinterpret_cast<const char *>(&bytes[20]),
@@ -3748,7 +3750,14 @@ bool TinyGLTF::LoadBinaryFromFile(Model *model, std::string *err,
   }
 
   f.seekg(0, f.end);
-  size_t sz = static_cast<size_t>(f.tellg());
+  const std::streamoff end = f.tellg();
+  if (end <= 0) {
+    if (err) {
+      (*err) = "Empty file: " + filename;
+    }
+    return false;
+  }
+  size_t sz = static_cast<size_t>(end);
   std::vector<char> buf(sz);
 
   f.seekg(0, f.beg);
