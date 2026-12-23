@@ -70,6 +70,13 @@ static bool kDebugTracking = false;
 // When false (default), per-frame depth-texture update diagnostic logs are suppressed.
 static const bool kDebugDepthTextureLogs = false;
 
+// ARCore works depth out from the camera's movement, and normally has it back within 3 s of moving.
+static const float kDepthStallMovement = 0.25f;
+static const float kDepthStallMinStep = 0.03f;
+static const double kDepthStallMs = 4000;
+static const int kMaxDepthRestarts = 4;
+static const double kDepthOffMs = 1500;   // turned on again within 10 frames, depth carries on as it was
+
 // Generate a random UUID v4 string (xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx).
 static std::string generateUUID() {
     uint8_t b[16];
@@ -1028,6 +1035,7 @@ std::shared_ptr<VROTexture> VROARSessionARCore::getCameraBackgroundTexture() {
 }
 
 std::unique_ptr<VROARFrame> &VROARSessionARCore::updateFrame() {
+  restartStalledDepth();
   _session->update(_frame);
   _currentFrame =
       std::make_unique<VROARFrameARCore>(_frame, _viewport, shared_from_this());
@@ -1035,7 +1043,7 @@ std::unique_ptr<VROARFrame> &VROARSessionARCore::updateFrame() {
   VROARFrameARCore *arFrame = (VROARFrameARCore *)_currentFrame.get();
   arFrame->setDriver(_driver.lock());
   processUpdatedAnchors(arFrame);
-  updateDepthTexture();
+  checkDepthStall(updateDepthTexture());
   if (isSemanticModeEnabled()) {
       updateSemanticTexture();
   }
@@ -3558,9 +3566,68 @@ bool VROARSessionARCore::copyDepthForRecording(std::vector<uint8_t> &depth,
     return true;
 }
 
-void VROARSessionARCore::updateDepthTexture() {
-    if (!isDepthModeEnabled()) {
+void VROARSessionARCore::checkDepthStall(bool hasDepth) {
+    if (hasDepth) {
+        _depthRestarts = 0;
+    }
+    std::shared_ptr<VROARCamera> camera = _currentFrame->getCamera();
+    if (hasDepth || _depthRestarts >= kMaxDepthRestarts || !isDepthModeEnabled() ||
+        _frontCameraEnabled || !camera || camera->getTrackingState() != VROARTrackingState::Normal) {
+        _depthLost = false;
         return;
+    }
+
+    const VROVector3f position = camera->getPosition();
+    if (!_depthLost) {
+        _depthLost = true;
+        _depthLastPosition = position;
+        _depthMoved = 0;
+        _depthMovedTimeMs = 0;
+    }
+    const double now = VROTimeCurrentMillis();
+    if (_depthMovedTimeMs == 0) {
+        // Along the path, since someone scanning mostly turns in place. Small steps are a still hand's
+        // shake, large ones ARCore correcting its position.
+        const float step = position.distance(_depthLastPosition);
+        if (step > kDepthStallMinStep) {
+            _depthLastPosition = position;
+            _depthMoved += step < kDepthStallMovement ? step : 0;
+        }
+        if (_depthMoved > kDepthStallMovement) {
+            _depthMovedTimeMs = now;
+        }
+        return;
+    }
+
+    // Twice as long after each restart that did not help
+    if (now - _depthMovedTimeMs > kDepthStallMs * (1 << _depthRestarts)) {
+        if (!_session->isDepthModeSupported(_depthMode)) {
+            _depthRestarts = kMaxDepthRestarts;
+            return;
+        }
+        pinfo("VROARSessionARCore: tracking but no depth, restarting it (%d of %d)",
+              _depthRestarts + 1, kMaxDepthRestarts);
+        _depthRestartDue = true;
+        _depthRestarts++;
+        _depthLost = false;
+    }
+}
+
+void VROARSessionARCore::restartStalledDepth() {
+    const double now = VROTimeCurrentMillis();
+    if (_depthRestartDue) {
+        _depthRestartDue = false;
+        _session->setDepthMode(arcore::DepthMode::Disabled);
+        _depthOnTimeMs = now + kDepthOffMs;
+    } else if (_depthOnTimeMs > 0 && now > _depthOnTimeMs) {
+        _depthOnTimeMs = 0;
+        _session->setDepthMode(_depthMode);
+    }
+}
+
+bool VROARSessionARCore::updateDepthTexture() {
+    if (!isDepthModeEnabled()) {
+        return false;
     }
 
     // Acquire depth image from ARCore
@@ -3569,7 +3636,7 @@ void VROARSessionARCore::updateDepthTexture() {
 
     if (status != arcore::ImageRetrievalStatus::Success || depthImage == nullptr) {
         // pwarn("VROARSessionARCore: Failed to acquire depth image. Status: %d", (int)status);
-        return;
+        return false;
     }
 
     int width = depthImage->getWidth();
@@ -3578,7 +3645,7 @@ void VROARSessionARCore::updateDepthTexture() {
     if (width <= 0 || height <= 0) {
         if (kDebugDepthTextureLogs) pwarn("VROARSessionARCore: Invalid depth image dimensions: %d x %d", width, height);
         delete depthImage;
-        return;
+        return false;
     }
 
     // Get depth data (16-bit depth in millimeters)
@@ -3591,7 +3658,7 @@ void VROARSessionARCore::updateDepthTexture() {
     if (depthData == nullptr || depthDataLength <= 0) {
         if (kDebugDepthTextureLogs) pwarn("VROARSessionARCore: Invalid depth data. Length: %d", depthDataLength);
         delete depthImage;
-        return;
+        return false;
     }
 
     // Convert to float buffer
@@ -3664,6 +3731,8 @@ void VROARSessionARCore::updateDepthTexture() {
     }
 
     delete depthImage;
+    return std::any_of(_depthFloatBuffer.begin(), _depthFloatBuffer.end(),
+                       [](float depth) { return depth > 0; });
 }
 
 // Helper: create or update an R8 GPU texture with the given pixel data.

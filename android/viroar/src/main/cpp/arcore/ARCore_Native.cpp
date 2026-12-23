@@ -1171,6 +1171,18 @@ static const int32_t kMaxCameraConfigArea = 1920 * 1080;
         return ConfigStatus::UnsupportedConfiguration;
     }
 
+    void SessionNative::setDepthMode(DepthMode depthMode) {
+        ArConfig *config;
+        ArConfig_create(_session, &config);
+        ArSession_getConfig(_session, config);
+        ArConfig_setDepthMode(_session, config,
+                              depthMode == DepthMode::Disabled ? AR_DEPTH_MODE_DISABLED :
+                              depthMode == DepthMode::RawDepthOnly ? AR_DEPTH_MODE_RAW_DEPTH_ONLY :
+                              AR_DEPTH_MODE_AUTOMATIC);
+        ArSession_configure(_session, config);
+        ArConfig_destroy(config);
+    }
+
     void
     SessionNative::setDisplayGeometry(int rotation, int width, int height) {
         ArSession_setDisplayGeometry(_session, rotation, width, height);

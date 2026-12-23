@@ -238,6 +238,7 @@ namespace arcore {
         SessionNative(void *applicationContext, JNIEnv *env);
         virtual ~SessionNative();
         virtual ConfigStatus configure(Config *config);
+        virtual void setDepthMode(DepthMode depthMode);
         virtual void setDisplayGeometry(int rotation, int width, int height);
         virtual void setCameraTextureName(int32_t textureId);
         virtual void pause();
