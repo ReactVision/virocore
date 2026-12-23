@@ -405,7 +405,7 @@ private:
     std::shared_ptr<VROPhysicsShape> _physicsShape;
 
     // Current mesh data. Replaced on the render thread only, but read from others too: Android
-    // snapshots it on the UI thread (rvSnapshotWorldMeshToFile → serializeCurrentMesh). Writes and
+    // takes it on the UI thread to save it (rvSnapshotWorldMeshToFile). Writes and
     // off-thread reads hold _currentMeshMutex, and readers work on their own shared_ptr copy, so a
     // replacement mid-serialisation cannot free the vectors being read.
     std::shared_ptr<VROARDepthMesh> _currentMesh;

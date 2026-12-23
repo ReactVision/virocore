@@ -2482,6 +2482,35 @@ VRO_METHOD(jbyteArray, nativeRvSnapshotWorldMesh)(VRO_ARGS
     return result;
 }
 
+// The mesh is taken here, on the caller's thread, so the scene can close while the rest runs.
+VRO_METHOD(void, nativeRvSnapshotWorldMeshAsync)(VRO_ARGS
+                                                 VRO_REF(VROARSceneController) sceneController_j,
+                                                 jstring locationTransformCsv_j,
+                                                 VRO_OBJECT callback) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARWorldMesh> worldMesh = scene ? scene->getWorldMesh() : nullptr;
+    std::shared_ptr<VROARDepthMesh> mesh = worldMesh ? worldMesh->getCurrentMesh() : nullptr;
+    const float voxelSize = worldMesh ? worldMesh->getConfig().voxelSize : 0;
+    const VROMatrix4f locationTransform = rvParseMatrixCsvARC(VRO_STRING_STL(locationTransformCsv_j));
+    VRO_OBJECT callback_g = VRO_NEW_GLOBAL_REF(callback);
+
+    VROPlatformDispatchAsyncBackground([mesh, voxelSize, locationTransform, callback_g] {
+        VRO_ENV env = VROPlatformGetJNIEnv();
+        const std::vector<uint8_t> bytes = VROARWorldMesh::serializeMesh(mesh, locationTransform, voxelSize);
+
+        jbyteArray result = nullptr;
+        if (!bytes.empty()) {
+            result = env->NewByteArray((jsize)bytes.size());
+            env->SetByteArrayRegion(result, 0, (jsize)bytes.size(),
+                                    reinterpret_cast<const jbyte*>(bytes.data()));
+        }
+        VROPlatformCallHostFunction(callback_g, "onSnapshot", "([B)V", result);
+        if (result) VRO_DELETE_LOCAL_REF(result);
+        VRO_DELETE_GLOBAL_REF(callback_g);
+    });
+}
+
 // WS-C: reverse of nativeRvSnapshotWorldMesh — load a resolved mesh snapshot
 // and attach it for physics + visual occlusion. See VROARWorldMesh::
 // attachResolvedMesh() for the (compile-verified only, not visually tested)
