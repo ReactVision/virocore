@@ -601,6 +601,18 @@ int main() {
         snprintf(buf, sizeof(buf), "(%d vertices, worst %.1f mm off)", image->getStats().vertexCount, worst * 1000);
         check("a wall in a depth image lands where it is", image->getStats().vertexCount > 1000 && worst < 0.005f, buf);
 
+        auto doubtful = depthImage(eye, -2.5f);
+        std::fill(doubtful->confidence.begin(), doubtful->confidence.end(), 0.0f);
+        auto unsure = std::make_shared<VROARWorldMesh>(nullptr);
+        unsure->setEnabled(true);
+        unsure->setConfig(cfg);
+        fuse(*unsure, df, doubtful, 1);
+        const int once = unsure->getStats().vertexCount;
+        fuse(*unsure, df, doubtful, 1);
+        const int twice = unsure->getStats().vertexCount;
+        snprintf(buf, sizeof(buf), "(%d vertices after one image, %d after two)", once, twice);
+        check("doubtful depth counts once a second image agrees", once == 0 && twice > 1000, buf);
+
         fuse(*image, df, depthImage(eye, -2.5f, person), 5);
         const int stood = count(*image, -1.4f, -1.0f);
         fuse(*image, df, depthImage(eye, -2.5f), 40);

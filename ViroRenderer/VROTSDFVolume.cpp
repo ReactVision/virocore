@@ -43,6 +43,11 @@ namespace {
     // glass, gloss and thin things, and at full weight those would be erased.
     const float kFreeSpaceWeight = 0.2f;
 
+    // A voxel weighing less is not surface yet: confident depth counts at once, doubtful depth when
+    // a second image agrees. One image could otherwise leave a sheet where there is nothing, which
+    // stays until the camera looks through it. Asking for a third image makes a room slow to appear.
+    const float kMinSurfaceWeight = 2.0f * kMinConfidenceWeight;
+
 }  // namespace
 
 VROTSDFVolume::VROTSDFVolume(float voxelSize, float truncation, size_t maxBlocks)
@@ -385,7 +390,7 @@ void VROTSDFVolume::remeshBlock(int bx, int by, int bz) {
                                   : Voxel();
         sdfs[i] = voxel.sdf;
         weights[i] = voxel.weight;
-        states[i] = voxel.weight <= 0.0f ? kUnseen : voxel.sdf < 0.0f ? kInside : kOutside;
+        states[i] = voxel.weight < kMinSurfaceWeight ? kUnseen : voxel.sdf < 0.0f ? kInside : kOutside;
     }}}
 
     for (int z = 0; z <= kBlockSize; ++z) {
