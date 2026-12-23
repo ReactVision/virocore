@@ -447,6 +447,7 @@ private:
     std::shared_ptr<VROARDepthMesh> _wireframeSource;
     std::shared_ptr<const VROPolylineSegments> _wireframe;
     bool _wireframeInFlight = false;
+    float _wireframeClusterSize = 0.0f;   // cell size it was simplified with; see buildWireframe()
 
     // Configuration and state
     VROWorldMeshConfig _config;
