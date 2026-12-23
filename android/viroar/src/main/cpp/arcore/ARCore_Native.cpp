@@ -656,6 +656,23 @@ namespace arcore {
         ArCameraIntrinsics_destroy(intrinsics);
     }
 
+    void FrameNative::getTextureIntrinsics(float *outFx, float *outFy, float *outCx, float *outCy,
+                                           int *outWidth, int *outHeight) {
+        ArCamera *camera;
+        ArFrame_acquireCamera(_session, _frame, &camera);
+        ArCameraIntrinsics *intrinsics;
+        ArCameraIntrinsics_create(_session, &intrinsics);
+        ArCamera_getTextureIntrinsics(_session, camera, intrinsics);
+        ArCameraIntrinsics_getFocalLength(_session, intrinsics, outFx, outFy);
+        ArCameraIntrinsics_getPrincipalPoint(_session, intrinsics, outCx, outCy);
+        int32_t width = 0, height = 0;
+        ArCameraIntrinsics_getImageDimensions(_session, intrinsics, &width, &height);
+        *outWidth = width;
+        *outHeight = height;
+        ArCamera_release(camera);
+        ArCameraIntrinsics_destroy(intrinsics);
+    }
+
     TrackingState FrameNative::getTrackingState() {
         ArCamera *camera;
         ArFrame_acquireCamera(_session, _frame, &camera);
@@ -790,6 +807,8 @@ namespace arcore {
         }
     }
 
+    static const int64_t kMaxDepthImageAgeNs = 500000000;   // normally under 0.1 s
+
     ImageRetrievalStatus FrameNative::acquireDepthImage(Image **outImage) {
         ArImage *arImage = nullptr;
         ArStatus status = ArFrame_acquireDepthImage16Bits(_session, _frame, &arImage);
@@ -809,6 +828,13 @@ namespace arcore {
         } else if (status == AR_ERROR_NOT_YET_AVAILABLE) {
             return ImageRetrievalStatus::NotYetAvailable;
         } else if (status == AR_SUCCESS && arImage != nullptr) {
+            // Having lost tracking, ARCore can hand out the last image from before for seconds on end.
+            int64_t depthTimestamp = 0;
+            ArImage_getTimestamp(_session, arImage, &depthTimestamp);
+            if (getTimestampNs() - depthTimestamp > kMaxDepthImageAgeNs) {
+                ArImage_release(arImage);
+                return ImageRetrievalStatus::NotYetAvailable;
+            }
             *outImage = new ImageNative(arImage, _session);
             return ImageRetrievalStatus::Success;
         } else {
@@ -1160,6 +1186,18 @@ static const int32_t kMaxCameraConfigArea = 1920 * 1080;
             return ConfigStatus::SessionNotPaused;
         }
         return ConfigStatus::UnsupportedConfiguration;
+    }
+
+    void SessionNative::setDepthMode(DepthMode depthMode) {
+        ArConfig *config;
+        ArConfig_create(_session, &config);
+        ArSession_getConfig(_session, config);
+        ArConfig_setDepthMode(_session, config,
+                              depthMode == DepthMode::Disabled ? AR_DEPTH_MODE_DISABLED :
+                              depthMode == DepthMode::RawDepthOnly ? AR_DEPTH_MODE_RAW_DEPTH_ONLY :
+                              AR_DEPTH_MODE_AUTOMATIC);
+        ArSession_configure(_session, config);
+        ArConfig_destroy(config);
     }
 
     void

@@ -346,6 +346,12 @@ namespace arcore {
          needed one.
          */
         virtual void getImageDimensions(int *outWidth, int *outHeight) = 0;
+        /*
+         Intrinsics of the camera texture, and its size. Depth images cover the texture's view, not
+         the CPU image's: a 4:3 CPU image beside a 16:9 texture sees more above and below.
+         */
+        virtual void getTextureIntrinsics(float *outFx, float *outFy, float *outCx, float *outCy,
+                                          int *outWidth, int *outHeight) = 0;
         virtual TrackingState getTrackingState() = 0;
         virtual TrackingFailureReason getTrackingFailureReason() = 0;
         virtual void getLightEstimate(LightEstimate *outLightEstimate) = 0;
@@ -367,7 +373,8 @@ namespace arcore {
 
         /*
          * Acquire the depth image for this frame.
-         * Returns Success if depth image was acquired, otherwise returns an error status.
+         * Returns Success if depth image was acquired, otherwise returns an error status
+         * (NotYetAvailable when ARCore only has an image from well before this frame).
          * The depth image contains 16-bit unsigned integers representing depth in millimeters.
          * Caller must delete the returned Image when done.
          */
@@ -437,6 +444,7 @@ namespace arcore {
     public:
         virtual ~Session() {}
         virtual ConfigStatus configure(Config *config) = 0;
+        virtual void setDepthMode(DepthMode depthMode) = 0;   // on the running session, without a pause
         virtual void setDisplayGeometry(int rotation, int width, int height) = 0;
         virtual void setCameraTextureName(int32_t textureId) = 0;
         virtual void pause() = 0;

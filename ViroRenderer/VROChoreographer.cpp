@@ -261,7 +261,6 @@ void VROChoreographer::setViewport(VROViewport viewport, std::shared_ptr<VRODriv
     }
     if (_sceneDepthTarget) {
         _sceneDepthTarget->setViewport(rtViewport);
-        _sceneDepthTarget->hydrate();
     }
     _gaussianBlurPass->setViewPort(viewport, driver);
 
@@ -292,6 +291,19 @@ void VROChoreographer::render(VROEyeType eye,
     renderScene(scene, outgoingScene, metadata, context, driver);
 }
 
+void VROChoreographer::captureSceneDepth(VRORenderContext *context) {
+    // Only shader modifiers that sample it need it, and they ask for it as they are drawn. It stays
+    // on after the first, or an object that comes back into view would have none for a frame.
+    _sceneDepthNeeded = _sceneDepthNeeded || context->isSceneDepthRequested();
+    if (!_sceneDepthTarget || !_sceneDepthNeeded
+        || _sceneDepthTarget->getWidth() != _hdrTarget->getWidth() || !_sceneDepthTarget->hydrate()) {
+        _lastSceneDepthTexture = nullptr;
+        return;
+    }
+    _hdrTarget->blitDepth(_sceneDepthTarget);
+    _lastSceneDepthTexture = _sceneDepthTarget->getTexture(0);
+}
+
 void VROChoreographer::renderScene(std::shared_ptr<VROScene> scene,
                                    std::shared_ptr<VROScene> outgoingScene,
                                    const std::shared_ptr<VRORenderMetadata> &metadata,
@@ -310,10 +322,7 @@ void VROChoreographer::renderScene(std::shared_ptr<VROScene> scene,
 
             // Capture scene depth from the HDR target's depth renderbuffer into the
             // depth texture target, so the next frame can sample it.
-            if (_sceneDepthTarget && _sceneDepthTarget->getWidth() == _hdrTarget->getWidth()) {
-                _hdrTarget->blitDepth(_sceneDepthTarget);
-                _lastSceneDepthTexture = _sceneDepthTarget->getTexture(0);
-            }
+            captureSceneDepth(context);
 
             // Blur the image. The finished result will reside in _blurTargetB.
             inputs.textures[kGaussianInput] = _hdrTarget->getTexture(2);
@@ -360,10 +369,7 @@ void VROChoreographer::renderScene(std::shared_ptr<VROScene> scene,
             _baseRenderPass->render(scene, outgoingScene, inputs, context, driver);
 
             // Capture scene depth for the next frame
-            if (_sceneDepthTarget && _sceneDepthTarget->getWidth() == _hdrTarget->getWidth()) {
-                _hdrTarget->blitDepth(_sceneDepthTarget);
-                _lastSceneDepthTexture = _sceneDepthTarget->getTexture(0);
-            }
+            captureSceneDepth(context);
 
             // Run additional post-processing on the HDR image
             bool canProcessMask = metadata->requiresPostProcessMaskPass() && _postProcessMaskEnabled;

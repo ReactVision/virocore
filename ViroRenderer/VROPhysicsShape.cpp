@@ -335,6 +335,8 @@ btCollisionShape* VROPhysicsShape::generateTriangleMeshShape(
 
     // Create Bullet triangle mesh (must persist for lifetime of shape)
     _triangleMesh = new btTriangleMesh();
+    _triangleMesh->preallocateVertices((int) indices.size());
+    _triangleMesh->preallocateIndices((int) indices.size());
 
     int trianglesAdded = 0;
 
@@ -369,7 +371,7 @@ btCollisionShape* VROPhysicsShape::generateTriangleMeshShape(
             btVector3(v0.x, v0.y, v0.z),
             btVector3(v1.x, v1.y, v1.z),
             btVector3(v2.x, v2.y, v2.z),
-            true  // Remove duplicate vertices
+            false  // Bullet finds duplicates by searching every earlier vertex
         );
         trianglesAdded++;
     }

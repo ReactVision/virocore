@@ -2411,7 +2411,9 @@ VRO_METHOD(void, nativeSetWorldMeshConfig)(VRO_ARGS
                                       friction, restitution, collisionTag, debugDrawEnabled] {
         std::shared_ptr<VROARScene> scene = scene_w.lock();
         if (scene) {
-            VROWorldMeshConfig config;
+            // Not a default one: the fields missing here belong to nativeSetWorldMeshFusion, and
+            // resetting them for a moment would throw the fused room away.
+            VROWorldMeshConfig config = scene->getWorldMeshConfig();
             config.stride = stride;
             config.minConfidence = minConfidence;
             config.maxDepth = maxDepth;
@@ -2478,6 +2480,35 @@ VRO_METHOD(jbyteArray, nativeRvSnapshotWorldMesh)(VRO_ARGS
     env->SetByteArrayRegion(result, 0, (jsize)bytes.size(),
                              reinterpret_cast<const jbyte*>(bytes.data()));
     return result;
+}
+
+// The mesh is taken here, on the caller's thread, so the scene can close while the rest runs.
+VRO_METHOD(void, nativeRvSnapshotWorldMeshAsync)(VRO_ARGS
+                                                 VRO_REF(VROARSceneController) sceneController_j,
+                                                 jstring locationTransformCsv_j,
+                                                 VRO_OBJECT callback) {
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARWorldMesh> worldMesh = scene ? scene->getWorldMesh() : nullptr;
+    std::shared_ptr<VROARDepthMesh> mesh = worldMesh ? worldMesh->getCurrentMesh() : nullptr;
+    const float voxelSize = worldMesh ? worldMesh->getConfig().voxelSize : 0;
+    const VROMatrix4f locationTransform = rvParseMatrixCsvARC(VRO_STRING_STL(locationTransformCsv_j));
+    VRO_OBJECT callback_g = VRO_NEW_GLOBAL_REF(callback);
+
+    VROPlatformDispatchAsyncBackground([mesh, voxelSize, locationTransform, callback_g] {
+        VRO_ENV env = VROPlatformGetJNIEnv();
+        const std::vector<uint8_t> bytes = VROARWorldMesh::serializeMesh(mesh, locationTransform, voxelSize);
+
+        jbyteArray result = nullptr;
+        if (!bytes.empty()) {
+            result = env->NewByteArray((jsize)bytes.size());
+            env->SetByteArrayRegion(result, 0, (jsize)bytes.size(),
+                                    reinterpret_cast<const jbyte*>(bytes.data()));
+        }
+        VROPlatformCallHostFunction(callback_g, "onSnapshot", "([B)V", result);
+        if (result) VRO_DELETE_LOCAL_REF(result);
+        VRO_DELETE_GLOBAL_REF(callback_g);
+    });
 }
 
 // WS-C: reverse of nativeRvSnapshotWorldMesh — load a resolved mesh snapshot
