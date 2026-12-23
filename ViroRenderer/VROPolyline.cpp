@@ -41,6 +41,7 @@
 #include "VROAnimationFloat.h"
 
 static const int kNumJointSegments = 16;
+static const int kNumSegmentJointSides = 8;
 static std::shared_ptr<VROShaderModifier> sPolylineShaderGeometryModifier;
 static std::shared_ptr<VROShaderModifier> sPolylineShaderVertexModifier;
 
@@ -62,6 +63,72 @@ std::shared_ptr<VROPolyline> VROPolyline::createPolyline(std::vector<std::vector
     polyline->setMaterials({ material });
     polyline->updateBoundingBox();
     return polyline;
+}
+
+std::shared_ptr<VROPolyline> VROPolyline::createPolyline(const VROPolylineSegments &segments, float thickness) {
+    std::shared_ptr<VROPolyline> polyline = std::make_shared<VROPolyline>();
+    polyline->_thickness = thickness;
+    polyline->setSources(segments.sources);
+    polyline->setElements(segments.elements);
+    return polyline;
+}
+
+VROPolylineSegments::VROPolylineSegments(const std::vector<VROVector3f> &points,
+                                         const std::vector<std::pair<int, int>> &segments) {
+    std::vector<VROShapeVertexLayout> corners;
+    std::vector<int> indices;
+    corners.reserve(segments.size() * 4 + points.size() * kNumSegmentJointSides);
+    indices.reserve(segments.size() * 6 + points.size() * (kNumSegmentJointSides - 2) * 3);
+    
+    // Encoded as writeCorner and writeEndcapCorner do.
+    auto addCorner = [&corners](const VROVector3f &position, const VROVector3f &direction, float rotation) {
+        VROShapeVertexLayout corner = {};
+        corner.x = position.x;
+        corner.y = position.y;
+        corner.z = position.z;
+        corner.nx = direction.x;
+        corner.ny = direction.y;
+        corner.nz = direction.z;
+        corner.tx = rotation;
+        corners.push_back(corner);
+    };
+    
+    std::vector<bool> used(points.size(), false);
+    for (const std::pair<int, int> &segment : segments) {
+        const VROVector3f &a = points[segment.first];
+        const VROVector3f &b = points[segment.second];
+        const VROVector3f direction = VROLineSegment(a, b).ray();
+        const int first = (int) corners.size();
+        
+        addCorner(a, direction.scale(-1), 0);
+        addCorner(a, direction, 0);
+        addCorner(b, direction.scale(-1), 0);
+        addCorner(b, direction, 0);
+        indices.insert(indices.end(), { first, first + 1, first + 2, first + 2, first + 1, first + 3 });
+        used[segment.first] = used[segment.second] = true;
+    }
+    
+    for (size_t p = 0; p < points.size(); p++) {
+        if (!used[p]) {
+            continue;
+        }
+        const int first = (int) corners.size();
+        for (int i = 0; i < kNumSegmentJointSides; i++) {
+            addCorner(points[p], { 1, 0, 0 }, i * 2 * M_PI / kNumSegmentJointSides);
+            if (i >= 2) {
+                indices.insert(indices.end(), { first, first + i - 1, first + i });
+            }
+        }
+    }
+    
+    std::shared_ptr<VROData> vertexData = std::make_shared<VROData>((void *) corners.data(),
+                                                                    (int) (corners.size() * sizeof(VROShapeVertexLayout)));
+    sources = VROShapeUtilBuildGeometrySources(vertexData, corners.size());
+    
+    std::shared_ptr<VROData> indexData = std::make_shared<VROData>((void *) indices.data(),
+                                                                   (int) (indices.size() * sizeof(int)));
+    elements.push_back(std::make_shared<VROGeometryElement>(indexData, VROGeometryPrimitiveType::Triangle,
+                                                            (int) indices.size() / 3, (int) sizeof(int)));
 }
 
 VROPolyline::VROPolyline() {

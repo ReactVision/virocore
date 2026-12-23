@@ -45,6 +45,7 @@ class VROARFrame;
 class VROPhysicsWorld;
 class VROPhysicsShape;
 class VROPencil;
+struct VROPolylineSegments;
 class VROScene;
 class VROGeometry;
 class btRigidBody;
@@ -400,7 +401,7 @@ private:
     void setCurrentMesh(std::shared_ptr<VROARDepthMesh> mesh);
 
     /*
-     Bumped whenever the physics body is torn down (a new mesh, a reset, a disable). The BVH for a
+     Bumped whenever the physics body is superseded (a new mesh, a reset, a disable). The BVH for a
      mesh is built on a background thread and its body installed later on the render thread; that
      continuation compares the generation it was started under and drops itself if anything
      happened since. Without it a reset could be undone by a build already in flight, and two
@@ -431,12 +432,13 @@ private:
     std::atomic<uint64_t> _fusionGeneration{0};
 
     /*
-     Cached wireframe for debugDraw(). Rebuilding it means clustering the mesh and de-duplicating
-     its edges, which is far too much to redo on every render frame; the mesh only changes at
-     updateIntervalMs. _debugEdgeSource is the mesh _debugEdges was built from, compared by pointer.
+     The wireframe debugDraw() draws, and the mesh it was built from, compared by pointer. Building
+     one takes several frames' time on a room, so it happens on a background thread, one at a time,
+     and the previous wireframe is drawn until it lands. Render thread only.
      */
-    std::shared_ptr<VROARDepthMesh> _debugEdgeSource;
-    std::vector<std::pair<VROVector3f, VROVector3f>> _debugEdges;
+    std::shared_ptr<VROARDepthMesh> _wireframeSource;
+    std::shared_ptr<const VROPolylineSegments> _wireframe;
+    bool _wireframeInFlight = false;
 
     // Configuration and state
     VROWorldMeshConfig _config;
@@ -473,10 +475,7 @@ private:
     bool fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
                    const std::unique_ptr<VROARFrame> &frame);
 
-    /*
-     Rebuilds _debugEdges from _currentMesh: simplify with vertex clustering, then collect each
-     edge once. Called from debugDraw() when the mesh has changed.
-     */
+    /* Starts building the wireframe of _currentMesh. */
     void rebuildDebugWireframe();
 
     /**

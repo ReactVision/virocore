@@ -30,6 +30,7 @@
 #include "VROPhysicsWorld.h"
 #include "VROPhysicsShape.h"
 #include "VROPencil.h"
+#include "VROPolyline.h"
 #include "VROLog.h"
 #include "VROPlatformUtil.h"
 #include "VROScene.h"
@@ -42,8 +43,6 @@
 #include "VROShapeUtils.h"
 #include "VROData.h"
 #include <btBulletDynamicsCommon.h>
-#include <unordered_map>
-#include <unordered_set>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -234,29 +233,10 @@ void VROARWorldMesh::setCurrentMesh(std::shared_ptr<VROARDepthMesh> mesh) {
 }
 
 void VROARWorldMesh::applyMeshToPhysics(std::shared_ptr<VROARDepthMesh> mesh) {
-    // Remove old body immediately on the render thread (fast — just unlinking). This also bumps
-    // _physicsGeneration, so any build still in flight for an older mesh drops itself.
-    removeFromPhysicsWorld();
+    // The old body stays in the world until its replacement is built, so nothing resting on it
+    // falls in between. Bumping the generation drops any build in flight for an older mesh.
+    const uint64_t physicsGeneration = ++_physicsGeneration;
     setCurrentMesh(mesh);
-    const uint64_t physicsGeneration = _physicsGeneration;
-
-    // Simplify for physics. Vertex clustering (gap-free) takes priority over stride decimation.
-    std::shared_ptr<VROARDepthMesh> physicsMesh = mesh;
-    if (_config.physicsCellSize > 0.0f) {
-        auto clustered = clusterMesh(mesh, _config.physicsCellSize);
-        if (clustered && clustered->getTriangleCount() > 0) {
-            physicsMesh = clustered;
-        }
-        // If clustering collapsed all triangles (e.g. dense ARCore depth grid with
-        // vertices closer than cellSize), fall through to the original mesh so
-        // physics still gets a shape. Stride decimation applies below if configured.
-    }
-    if (_config.physicsMaxTriangles > 0 &&
-               mesh->getTriangleCount() > _config.physicsMaxTriangles) {
-        physicsMesh = decimateMesh(mesh, _config.physicsMaxTriangles);
-        pinfo("VROARWorldMesh: decimated physics mesh from %d to %d triangles",
-              mesh->getTriangleCount(), physicsMesh->getTriangleCount());
-    }
 
     pinfo("VROARWorldMesh: updated mesh with %d vertices, %d triangles",
           mesh->getVertexCount(), mesh->getTriangleCount());
@@ -264,19 +244,36 @@ void VROARWorldMesh::applyMeshToPhysics(std::shared_ptr<VROARDepthMesh> mesh) {
     // ── Async BVH construction ────────────────────────────────────────────────
     // btBvhTriangleMeshShape construction is O(n log n) and can take 200–400 ms
     // for dense LiDAR meshes, blocking the render thread and causing ARKit to
-    // back up retaining ARFrames. Move it to a background thread; marshal only
+    // back up retaining ARFrames. Simplify and build on a background thread; marshal only
     // the rigid-body creation and physics-world insertion back to render thread.
     std::weak_ptr<VROARWorldMesh> weakSelf = shared_from_this();
-    auto vertices = physicsMesh->getVertices();
-    auto indices  = physicsMesh->getIndices();
+    float cellSize    = _config.physicsCellSize;
+    int maxTriangles  = _config.physicsMaxTriangles;
     float friction    = _config.friction;
     float restitution = _config.restitution;
     std::weak_ptr<VROPhysicsWorld> weakPhysicsWorld = _physicsWorld;
 
-    VROPlatformDispatchAsyncBackground([weakSelf, vertices, indices, physicsGeneration,
+    VROPlatformDispatchAsyncBackground([weakSelf, mesh, cellSize, maxTriangles, physicsGeneration,
                                         friction, restitution, weakPhysicsWorld]() {
-        // Build the expensive BVH on the background thread.
-        auto shape = std::make_shared<VROPhysicsShape>(vertices, indices);
+        // Simplify for physics. Vertex clustering (gap-free) takes priority over stride decimation.
+        std::shared_ptr<VROARDepthMesh> physicsMesh = mesh;
+        if (cellSize > 0.0f) {
+            auto clustered = clusterMesh(mesh, cellSize);
+            if (clustered && clustered->getTriangleCount() > 0) {
+                physicsMesh = clustered;
+            }
+            // If clustering collapsed all triangles (e.g. dense ARCore depth grid with
+            // vertices closer than cellSize), fall through to the original mesh so
+            // physics still gets a shape. Stride decimation applies below if configured.
+        }
+        if (maxTriangles > 0 && mesh->getTriangleCount() > maxTriangles) {
+            physicsMesh = decimateMesh(mesh, maxTriangles);
+            pinfo("VROARWorldMesh: decimated physics mesh from %d to %d triangles",
+                  mesh->getTriangleCount(), physicsMesh->getTriangleCount());
+        }
+
+        auto shape = std::make_shared<VROPhysicsShape>(physicsMesh->getVertices(),
+                                                       physicsMesh->getIndices());
         if (!shape->getBulletShape()) {
             pwarn("VROARWorldMesh: failed to create physics shape (background)");
             return;
@@ -292,6 +289,7 @@ void VROARWorldMesh::applyMeshToPhysics(std::shared_ptr<VROARDepthMesh> mesh) {
             // the app cleared, or replace a newer body that is already in the world.
             if (!self->_enabled || self->_physicsGeneration != physicsGeneration) return;
 
+            self->removeFromPhysicsWorld();
             self->_physicsShape = shape;
 
             btTransform transform;
@@ -383,22 +381,17 @@ bool VROARWorldMesh::fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
     }
 
     const VROVector3f cameraPosition = camera->getPosition();
-    std::vector<VROVector3f> points = frameMesh->getVertices();
-    std::vector<float> confidences = frameMesh->getConfidences();
     // Read here, on the render thread that writes them: the background task must not read
     // _config while setConfig() may be assigning it.
     const float voxelSize = _config.voxelSize;
     const int maxMemoryMB = _config.maxMemoryMB;
-    // The fused surface keeps the tag of what it was fused from, so getWorldMeshStats().source
-    // says "monocular" for estimated depth instead of claiming a depth sensor.
-    const std::string sourceTag = frameMesh->getSource();
     // A reset between here and the integration below must also drop this frame: it belongs to the
     // room being cleared, not to the next scan.
     const uint64_t capturedGeneration = _fusionGeneration.load();
 
     std::weak_ptr<VROARWorldMesh> weakSelf = shared_from_this();
-    VROPlatformDispatchAsyncBackground([weakSelf, points, confidences, cameraPosition, voxelSize,
-                                        maxMemoryMB, sourceTag, capturedGeneration]() {
+    VROPlatformDispatchAsyncBackground([weakSelf, frameMesh, cameraPosition, voxelSize,
+                                        maxMemoryMB, capturedGeneration]() {
         std::shared_ptr<VROARWorldMesh> self = weakSelf.lock();
         if (!self) return;
 
@@ -421,7 +414,8 @@ bool VROARWorldMesh::fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
                     std::max<size_t>(1, ((size_t)std::max(1, maxMemoryMB) << 20) / blockBytes);
                 self->_volume.reset(new VROTSDFVolume(voxelSize, voxelSize * 3.0f, maxBlocks));
             }
-            self->_volume->integrate(points, confidences, cameraPosition);
+            self->_volume->integrate(frameMesh->getVertices(), frameMesh->getConfidences(),
+                                     cameraPosition);
             if (self->_volume->consumeDirty()) {
                 self->_volume->extractSurface(&vertices, &outConfidences, &indices);
             }
@@ -433,8 +427,13 @@ bool VROARWorldMesh::fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
             return;
         }
 
-        VROPlatformDispatchAsyncRenderer([weakSelf, vertices, outConfidences, indices, generation,
-                                          sourceTag]() {
+        // The fused surface keeps the tag of what it was fused from, so getWorldMeshStats().source
+        // says "monocular" for estimated depth instead of claiming a depth sensor.
+        auto fused = std::make_shared<VROARDepthMesh>(std::move(vertices), std::move(indices),
+                                                      std::move(outConfidences),
+                                                      frameMesh->getSource());
+
+        VROPlatformDispatchAsyncRenderer([weakSelf, fused, generation]() {
             std::shared_ptr<VROARWorldMesh> self = weakSelf.lock();
             if (!self) return;
             if (self->_fusionGeneration.load() != generation) {
@@ -443,11 +442,6 @@ bool VROARWorldMesh::fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
                 self->_fusionInFlight = false;
                 return;
             }
-            auto fused = std::make_shared<VROARDepthMesh>(
-                std::vector<VROVector3f>(vertices),
-                std::vector<int>(indices),
-                std::vector<float>(outConfidences),
-                sourceTag);
             if (fused->isValid()) {
                 self->_lastMeshWasAccumulated = true;
                 self->applyMeshToPhysics(fused);
@@ -473,6 +467,8 @@ void VROARWorldMesh::resetAccumulation() {
     // after a reset attached the *previous* room to the cloud anchor.
     removeFromPhysicsWorld();
     setCurrentMesh(nullptr);
+    _wireframe = nullptr;
+    _wireframeSource = nullptr;
     _lastMeshWasAccumulated = false;
 
     // Say so now rather than letting the app read the old counts until the next frame lands. The
@@ -561,6 +557,37 @@ std::shared_ptr<VROARDepthMesh> VROARWorldMesh::decimateMesh(
     );
 }
 
+namespace {
+    /*
+     An open-addressed map from a grid cell to an index. A room has tens of thousands of cells, and
+     std::unordered_map allocates for each one.
+     */
+    class CellIndex {
+    public:
+        explicit CellIndex(size_t maxCells) {
+            while (((size_t)1 << _bits) < maxCells * 2) ++_bits;
+            // A copy, since pair takes a reference and before C++17 kEmpty has no definition to refer to.
+            _slots.assign((size_t)1 << _bits, { uint64_t(kEmpty), 0 });
+        }
+        /* The index stored for the cell, after storing `index` if it had none. */
+        int findOrInsert(uint64_t cell, int index) {
+            size_t slot = (size_t)((cell * 0x9E3779B97F4A7C15ull) >> (64 - _bits));
+            while (_slots[slot].first != cell) {
+                if (_slots[slot].first == kEmpty) {
+                    _slots[slot] = { cell, index };
+                    break;
+                }
+                slot = (slot + 1) & (_slots.size() - 1);
+            }
+            return _slots[slot].second;
+        }
+    private:
+        static constexpr uint64_t kEmpty = ~0ull;    // a cell key uses 60 bits
+        int _bits = 4;
+        std::vector<std::pair<uint64_t, int>> _slots;
+    };
+}
+
 std::shared_ptr<VROARDepthMesh> VROARWorldMesh::clusterMesh(
     std::shared_ptr<VROARDepthMesh> mesh, float cellSize)
 {
@@ -579,8 +606,7 @@ std::shared_ptr<VROARDepthMesh> VROARWorldMesh::clusterMesh(
 
     // Map each vertex to its grid cell; keep one representative per cell.
     // Encode (ix, iy, iz) into a 64-bit key (max grid 2^20 per axis ≈ 1km at 1mm cells).
-    std::unordered_map<uint64_t, int> cellToRep;
-    cellToRep.reserve(verts.size() / 4);
+    CellIndex cellToRep(verts.size());
 
     std::vector<VROVector3f> newVerts;
     newVerts.reserve(verts.size() / 4);
@@ -595,14 +621,10 @@ std::shared_ptr<VROARDepthMesh> VROARWorldMesh::clusterMesh(
                      | ((uint64_t)(iy & 0xFFFFF) << 20)
                      |  (uint64_t)(iz & 0xFFFFF);
 
-        auto it = cellToRep.find(key);
-        if (it == cellToRep.end()) {
-            int repIdx = (int)newVerts.size();
-            cellToRep[key] = repIdx;
+        const int nextRep = (int)newVerts.size();
+        vertToRep[i] = cellToRep.findOrInsert(key, nextRep);
+        if (vertToRep[i] == nextRep) {
             newVerts.push_back(verts[i]);
-            vertToRep[i] = repIdx;
-        } else {
-            vertToRep[i] = it->second;
         }
     }
 
@@ -670,15 +692,17 @@ namespace {
      Collects each edge of a triangle mesh once. Interior edges are shared by two triangles, so
      drawing per-triangle paints half of them twice; de-duplicating is what makes an edge budget
      mean what it says. Returns the count even when it overflows `budget`, so the caller can tell
-     how far over it is.
+     how far over it is. Edges come out as pairs of vertex indices.
      */
     size_t collectUniqueEdges(const std::vector<VROVector3f>& vertices,
                               const std::vector<int>& indices,
                               size_t budget,
-                              std::vector<std::pair<VROVector3f, VROVector3f>> *out) {
-        std::unordered_set<uint64_t> seen;
-        seen.reserve(indices.size());
-        size_t count = 0;
+                              std::vector<std::pair<int, int>> *out) {
+        // The edges seen so far, as a linked list per lower vertex index: {higher index, next}. A
+        // vertex has a handful, and walking them costs far less than hashing every edge.
+        std::vector<int> firstEdge(vertices.size(), -1);
+        std::vector<std::pair<int, int>> seen;
+        seen.reserve(indices.size() / 2);
 
         for (size_t i = 0; i + 2 < indices.size(); i += 3) {
             const int tri[3] = { indices[i], indices[i + 1], indices[i + 2] };
@@ -691,59 +715,80 @@ namespace {
                 int a = tri[e];
                 int b = tri[(e + 1) % 3];
                 if (a == b) continue;                       // degenerate
-                uint64_t key = (a < b)
-                    ? ((uint64_t)a << 32) | (uint32_t)b
-                    : ((uint64_t)b << 32) | (uint32_t)a;
-                if (!seen.insert(key).second) continue;     // already drawn from the other triangle
-                ++count;
+                const int lo = std::min(a, b), hi = std::max(a, b);
+                int edge = firstEdge[lo];
+                while (edge >= 0 && seen[edge].first != hi) edge = seen[edge].second;
+                if (edge >= 0) continue;                    // already drawn from the other triangle
+                seen.emplace_back(hi, firstEdge[lo]);
+                firstEdge[lo] = (int)seen.size() - 1;
                 if (out && out->size() < budget) {
-                    out->emplace_back(vertices[a], vertices[b]);
+                    out->emplace_back(a, b);
                 }
             }
         }
-        return count;
+        return seen.size();
+    }
+
+    std::shared_ptr<const VROPolylineSegments> buildWireframe(
+            const std::shared_ptr<VROARDepthMesh>& source, size_t budget, float cellSize) {
+        // Simplify by clustering rather than by dropping triangles. Stride decimation used to keep
+        // every Nth triangle and discard its neighbours, so a LiDAR room came out as loose triangles
+        // scattered in the air instead of a surface. Clustering keeps the surface connected.
+        std::shared_ptr<VROARDepthMesh> mesh = source;
+        if (cellSize > 0.0f) {
+            auto clustered = VROARWorldMesh::clusterMesh(mesh, cellSize);
+            if (clustered && clustered->getTriangleCount() > 0) {
+                mesh = clustered;
+            }
+
+            // Still over budget: grow the cells. Edge count falls roughly with the square of the cell
+            // size (edges scale with surface area / cell²), so one scaled retry usually lands it.
+            size_t edges = collectUniqueEdges(mesh->getVertices(), mesh->getIndices(), 0, nullptr);
+            if (edges > budget) {
+                float scale = std::sqrt((float)edges / (float)budget);
+                auto coarser = VROARWorldMesh::clusterMesh(source, cellSize * scale);
+                if (coarser && coarser->getTriangleCount() > 0) {
+                    mesh = coarser;
+                }
+            }
+        }
+
+        std::vector<std::pair<int, int>> edges;
+        edges.reserve(budget);
+        size_t total = collectUniqueEdges(mesh->getVertices(), mesh->getIndices(), budget, &edges);
+        if (total > edges.size()) {
+            // Whatever is left is drawn in mesh order, which is contiguous, so the part that does show
+            // reads as a surface rather than as specks.
+            pinfo("VROARWorldMesh: wireframe capped at %d of %d edges (raise debugDrawMaxEdges or "
+                  "debugDrawCellSize)", (int)edges.size(), (int)total);
+        }
+        if (edges.empty()) return nullptr;
+        return std::make_shared<VROPolylineSegments>(mesh->getVertices(), edges);
     }
 }
 
 void VROARWorldMesh::rebuildDebugWireframe() {
-    _debugEdges.clear();
-    _debugEdgeSource = _currentMesh;
-    if (!_currentMesh || !_currentMesh->isValid()) {
-        return;
-    }
+    _wireframeInFlight = true;
 
-    const size_t budget = (size_t)std::max(1, _config.debugDrawMaxEdges);
-
-    // Simplify by clustering rather than by dropping triangles. Stride decimation used to keep
-    // every Nth triangle and discard its neighbours, so a LiDAR room came out as loose triangles
-    // scattered in the air instead of a surface. Clustering keeps the surface connected.
+    std::weak_ptr<VROARWorldMesh> weakSelf = shared_from_this();
     std::shared_ptr<VROARDepthMesh> mesh = _currentMesh;
-    if (_config.debugDrawCellSize > 0.0f) {
-        auto clustered = clusterMesh(mesh, _config.debugDrawCellSize);
-        if (clustered && clustered->getTriangleCount() > 0) {
-            mesh = clustered;
-        }
+    const size_t budget = (size_t)std::max(1, _config.debugDrawMaxEdges);
+    const float cellSize = _config.debugDrawCellSize;
+    const uint64_t generation = _fusionGeneration.load();
 
-        // Still over budget: grow the cells. Edge count falls roughly with the square of the cell
-        // size (edges scale with surface area / cell²), so one scaled retry usually lands it.
-        size_t edges = collectUniqueEdges(mesh->getVertices(), mesh->getIndices(), 0, nullptr);
-        if (edges > budget) {
-            float scale = std::sqrt((float)edges / (float)budget);
-            auto coarser = clusterMesh(_currentMesh, _config.debugDrawCellSize * scale);
-            if (coarser && coarser->getTriangleCount() > 0) {
-                mesh = coarser;
-            }
-        }
-    }
+    VROPlatformDispatchAsyncBackground([weakSelf, mesh, budget, cellSize, generation]() {
+        std::shared_ptr<const VROPolylineSegments> wireframe = buildWireframe(mesh, budget, cellSize);
 
-    _debugEdges.reserve(budget);
-    size_t total = collectUniqueEdges(mesh->getVertices(), mesh->getIndices(), budget, &_debugEdges);
-    if (total > _debugEdges.size()) {
-        // Whatever is left is drawn in mesh order, which is contiguous, so the part that does show
-        // reads as a surface rather than as specks.
-        pinfo("VROARWorldMesh: wireframe capped at %d of %d edges (raise debugDrawMaxEdges or "
-              "debugDrawCellSize)", (int)_debugEdges.size(), (int)total);
-    }
+        VROPlatformDispatchAsyncRenderer([weakSelf, mesh, wireframe, generation]() {
+            std::shared_ptr<VROARWorldMesh> self = weakSelf.lock();
+            if (!self) return;
+            self->_wireframeInFlight = false;
+            // Reset while this was in flight: it shows the room the app just cleared.
+            if (self->_fusionGeneration.load() != generation) return;
+            self->_wireframe = wireframe;
+            self->_wireframeSource = mesh;
+        });
+    });
 }
 
 void VROARWorldMesh::debugDraw(std::shared_ptr<VROPencil> pencil) {
@@ -751,18 +796,13 @@ void VROARWorldMesh::debugDraw(std::shared_ptr<VROPencil> pencil) {
         return;
     }
 
-    // Rebuilding costs a clustering pass and a hash of every edge, so it happens when the mesh
-    // changes — at updateIntervalMs — not on every render frame.
-    if (_debugEdgeSource != _currentMesh) {
+    if (_wireframeSource != _currentMesh && !_wireframeInFlight) {
         rebuildDebugWireframe();
     }
 
     pencil->setDepthTestEnabled(_config.debugDrawDepthTest);
     pencil->setBrushThickness(_config.debugDrawLineThickness);
-
-    for (const auto& edge : _debugEdges) {
-        pencil->draw(edge.first, edge.second);
-    }
+    pencil->draw(_wireframe);
 }
 
 // ─── WS-C: mesh snapshot serialization ────────────────────────────────────────
