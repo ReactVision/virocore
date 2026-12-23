@@ -401,14 +401,22 @@ private:
     void setCurrentMesh(std::shared_ptr<VROARDepthMesh> mesh);
 
     /*
-     Bumped whenever the physics body is superseded (a new mesh, a reset, a disable). The BVH for a
-     mesh is built on a background thread and its body installed later on the render thread; that
+     Bumped whenever the physics body is torn down (a reset, a disable, a replacement). The BVH for
+     a mesh is built on a background thread and its body installed later on the render thread; that
      continuation compares the generation it was started under and drops itself if anything
-     happened since. Without it a reset could be undone by a build already in flight, and two
-     overlapping builds could finish out of order and leave the newer body out of the world.
+     happened since. Without it a reset could be undone by a build already in flight.
+
+     One build at a time, or a mesh that updates faster than a build finishes would never get a
+     body. _physicsSource is the mesh the last one was started from, compared by pointer.
      Render thread only.
      */
     uint64_t _physicsGeneration = 0;
+    bool _physicsBuildInFlight = false;
+    std::shared_ptr<VROARDepthMesh> _physicsSource;
+    double _lastPhysicsBuildMs = 0.0;
+
+    /* Starts building the body for the current mesh, if it has none and one is worth building. */
+    void updatePhysicsBody();
 
     // Last source announced to the log, so the line appears on a change rather than every update.
     VROWorldMeshSource _lastReportedSource = VROWorldMeshSource::Unknown;

@@ -55,6 +55,8 @@ void BulletRigidBodyDeleter::operator()(btRigidBody *body) const {
     delete body;
 }
 
+static const double kUnusedPhysicsIntervalMs = 1000.0;
+
 static VROWorldMeshSource sourceFromMeshTag(const std::string& tag) {
     if (tag == "lidar")     return VROWorldMeshSource::LiDAR;
     if (tag == "depth")     return VROWorldMeshSource::Depth;
@@ -133,6 +135,8 @@ void VROARWorldMesh::updateFromFrame(const std::unique_ptr<VROARFrame>& frame) {
     if (!_enabled || !frame) {
         return;
     }
+
+    updatePhysicsBody();
 
     // Check if it's time for an update
     if (!shouldUpdate()) {
@@ -233,13 +237,30 @@ void VROARWorldMesh::setCurrentMesh(std::shared_ptr<VROARDepthMesh> mesh) {
 }
 
 void VROARWorldMesh::applyMeshToPhysics(std::shared_ptr<VROARDepthMesh> mesh) {
-    // The old body stays in the world until its replacement is built, so nothing resting on it
-    // falls in between. Bumping the generation drops any build in flight for an older mesh.
-    const uint64_t physicsGeneration = ++_physicsGeneration;
     setCurrentMesh(mesh);
 
     pinfo("VROARWorldMesh: updated mesh with %d vertices, %d triangles",
           mesh->getVertexCount(), mesh->getTriangleCount());
+    updatePhysicsBody();
+}
+
+void VROARWorldMesh::updatePhysicsBody() {
+    const std::shared_ptr<VROARDepthMesh> mesh = _currentMesh;
+    if (_physicsBuildInFlight || !mesh || !mesh->isValid() || _physicsSource == mesh) return;
+
+    // With nothing in the scene to hit it, a body that is a second old will do: it only has to be
+    // there when something is added.
+    const double now = getCurrentTimeMs();
+    std::shared_ptr<VROPhysicsWorld> physicsWorld = _physicsWorld.lock();
+    const bool unused = !physicsWorld || !physicsWorld->hasPhysicsBodies();
+    if (unused && _physicsSource && now - _lastPhysicsBuildMs < kUnusedPhysicsIntervalMs) return;
+    _physicsBuildInFlight = true;
+    _physicsSource = mesh;
+    _lastPhysicsBuildMs = now;
+
+    // The old body stays in the world until its replacement is built, so nothing resting on it
+    // falls in between.
+    const uint64_t physicsGeneration = _physicsGeneration;
 
     // ── Async BVH construction ────────────────────────────────────────────────
     // btBvhTriangleMeshShape construction is O(n log n) and can take 200–400 ms
@@ -276,20 +297,21 @@ void VROARWorldMesh::applyMeshToPhysics(std::shared_ptr<VROARDepthMesh> mesh) {
                                                        physicsMesh->getIndices());
         if (!shape->getBulletShape()) {
             pwarn("VROARWorldMesh: failed to create physics shape (background)");
-            return;
+            shape = nullptr;
         }
 
         // Marshal rigid-body creation + physics-world insertion back to render thread.
-        VROPlatformDispatchAsyncRenderer([weakSelf, shape, friction, restitution,
+        VROPlatformDispatchAsyncRenderer([weakSelf, mesh, shape, friction, restitution,
                                           weakPhysicsWorld, physicsGeneration]() {
             auto self = weakSelf.lock();
             if (!self) return;
-            // Abort if the world mesh was disabled, or if a newer mesh, a reset or a disable tore
-            // the body down since this build started: installing it now would bring back a room
-            // the app cleared, or replace a newer body that is already in the world.
-            if (!self->_enabled || self->_physicsGeneration != physicsGeneration) return;
+            self->_physicsBuildInFlight = false;
+            // Abort if the world mesh was disabled, or if a reset or a disable tore the body down
+            // since this build started: installing it now would bring back a room the app cleared.
+            if (!shape || !self->_enabled || self->_physicsGeneration != physicsGeneration) return;
 
             self->removeFromPhysicsWorld();
+            self->_physicsSource = mesh;
             self->_physicsShape = shape;
 
             btTransform transform;
@@ -346,6 +368,7 @@ void VROARWorldMesh::removeFromPhysicsWorld() {
     _rigidBody.reset();
     _motionState.reset();
     _physicsShape = nullptr;
+    _physicsSource = nullptr;
 }
 
 bool VROARWorldMesh::shouldFuse(VROWorldMeshSource source) const {
