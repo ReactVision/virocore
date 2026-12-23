@@ -1106,7 +1106,7 @@ void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const
                                             [gltfManifestFilePath, overwriteResourceMap, isGLTFBinary, rootNode, driver, onFinish]
                                             (std::string cachedFilePath, bool isTemp) {
                 // Then use TinyGltf to parse the GTLF structure, and corresponding auxiliary resource files.
-                VROPlatformDispatchAsyncBackground([gltfManifestFilePath, overwriteResourceMap, isGLTFBinary, cachedFilePath, rootNode, driver, onFinish] {
+                VROPlatformDispatchAsyncBackground([gltfManifestFilePath, overwriteResourceMap, isGLTFBinary, cachedFilePath, isTemp, rootNode, driver, onFinish] {
                     tinygltf::Model gModel;
                     tinygltf::TinyGLTF gLoader;
                     std::string err;
@@ -1122,6 +1122,9 @@ void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const
                     } else {
                         ret = gLoader.LoadASCIIFromFile(&gModel, &err, cachedFilePath, gltfManifestFilePath, overwriteResourceMap,
                                                         tinygltf::NO_REQUIRE);
+                    }
+                    if (isTemp) {
+                        VROPlatformDeleteFile(cachedFilePath);
                     }
 
                     // Fail fast if any errors were encountered.

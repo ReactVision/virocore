@@ -1333,15 +1333,17 @@ static bool LoadExternalFile(std::vector<unsigned char> *out, std::string *err,
   // that the renderer uses.
   bool isTemp, success;
   const std::string filename = VROModelIOUtil::retrieveResource(viroUrl, VROResourceType::URL, &isTemp, &success);
-  if (isTemp) {
-      VROPlatformDeleteFile(viroUrl);
-  }
   if (!success) {
       if (err) {
           (*err) += "File not found : " + requestedFileName + "\n";
       }
       return false;
   }
+  struct TempFile {
+      const std::string &path;
+      const bool temp;
+      ~TempFile() { if (temp) VROPlatformDeleteFile(path); }
+  } tempFile = { filename, isTemp };
 
   out->clear();
   std::vector<std::string> paths;
