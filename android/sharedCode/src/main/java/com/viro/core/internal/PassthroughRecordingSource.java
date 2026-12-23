@@ -94,13 +94,7 @@ public class PassthroughRecordingSource implements PassthroughCameraFeed.Listene
         float[] cam = feed.cameraPose(head);
         float[] k = feed.intrinsics();
         float[] pose = {cam[0], cam[1], cam[2], cam[3], cam[4], cam[5], cam[6], k[0], k[1], k[2], k[3]};
-        Image.Plane[] p = image.getPlanes();
-        int[] dims = {image.getWidth(), image.getHeight(),
-                p[0].getRowStride(), p[1].getRowStride(), p[1].getPixelStride(),
-                p[2].getRowStride(), p[2].getPixelStride()};
-        mRecorder.onRecordingFrame(PassthroughCameraFeed.bytes(p[0].getBuffer()),
-                PassthroughCameraFeed.bytes(p[1].getBuffer()), PassthroughCameraFeed.bytes(p[2].getBuffer()),
-                dims, monotonicNs, pose, null, null, null, null, 0, null);
+        mRecorder.recordImage(image, monotonicNs, pose);
         if (!mStartedReported) {
             mStartedReported = true;
             mListener.onStarted();

@@ -1,5 +1,28 @@
 # CHANGELOG
 
+## v3.6.0 — 22 December 2026
+
+### Added
+
+- **VPS: `rvGetVPSLocalizationJson()` reports `worldFromMap` on iOS and Android.** The inverse of the localiser's smoothed `T_map_world`, as `rvGetVPSWorldFromMap()` gives it, column-major like `renderPose`, present once the localiser has converged. It is the location's map frame in this session's world: the frame devices of different families share when they meet in a VPS location, read straight from the localiser instead of combined from `renderPose` and a camera pose taken at another instant.
+- **Android: `CameraImageListener.isReadyForCameraImage()`.** A default method, true unless overridden, asked on the render thread before a frame is copied. A listener that is busy, or wants fewer frames, skips the copy and the conversion.
+
+### Changed
+
+- **Android: AR session recording runs off the render thread (`ARSessionRecorder`, `VROARSessionARCore`).** The render thread copies the camera image into one of three pooled buffers and returns; a recorder thread repacks and encodes it, and drops a frame when all three are in use instead of stalling the camera. On a Pixel 6 Pro a release build records at 30 fps (26 to 27 before), and a debuggable one at 30 fps (6 before). Poses pair with video frames by position, as on iOS.
+- **Android: camera images for a `CameraImageListener` are converted off the render thread (`VROCameraImageListener`).** The planes are copied on the render thread and converted to rotated RGBA on a background thread, one frame in flight. `onCameraImageUpdated` still runs on the application thread; frames are skipped while one is still being converted or delivered.
+- **Android: the recording's encoder is built before its first frame.** Native passes the camera image size at start (`ARScene.onRecordingStartSuccess(ZII)V`), so a recording from a cold start no longer loses 2 to 3 frames near its start; it starts about 150 ms later, with no gap.
+
+### Fixed
+
+- **Android: a repeated ARCore frame is not recorded twice.** ARCore hands back its previous frame when no new camera image has arrived; it was recorded with the same pose time and video timestamp. It is skipped, and `stopRecording` logs how many were.
+- **Android: recording failures are handled.** JNI method lookups are checked one at a time; a half-built encoder is released when the muxer fails; no empty `video.mp4` is left when nothing was encoded; the header's codec matches the video after an HEVC to H.264 fallback; an interrupted recorder thread releases its encoder; `session.jsonl` is flushed and closed under one lock.
+- **Android: a scene torn down mid-recording stops its recording (`ARScene.dispose()`).** Its recorder thread waited for frames forever, and the native recording kept running, with the torch on, when the scene was replaced while the session lived on. `dispose()` now stops the Java recorder on its own thread (a `stopRecording()` already on its way gets that result) and stops the session's native recording when it is this scene's; a recording started by another scene on the same session is left alone.
+- **Android: `stopRecording()` and `dispose()` no longer race on the scene's native reference.** `stopRecording()` checked it and then used it while `dispose()` on another thread could free it in between; both now hold one lock.
+- **iOS: the phone auto-locks again after a Viro view closes (`VROScreenAwakeHold`).** `VROViewAR`, `VROViewScene` and `VROViewMetal` turned `UIApplication.idleTimerDisabled` on when they were created and nothing turned it off, so after the first 3D or AR screen the phone stayed awake until the app was closed. Auto-lock is now off only while a Viro view is in a window, and the last one to leave puts back the value the app had before.
+- **Android: a `ViroGeometry` no longer disappears when its node's origin leaves the view (`VROGeometry::setSources`).** A geometry's bounds are computed once and cached, and new sources did not clear them. Android attaches the geometry to its node while it is still empty, which cached a box of no size, so the whole mesh was culled as soon as that one point was off screen, and taps tested against the point instead of the mesh. New sources now clear the cached bounds, which also covers vertices changed later, on every platform.
+- **Android 17: a camera refused for good is reported (`ViroViewARCore`, `CameraPermissionHelper`).** The refusal was only reported when the activity resumed after Android's question. Once the user has refused twice, Android 17 answers without showing anything, so no resume came: the view stayed black and `StartupListener.onFailure` was never called. (Android 16 opens and closes an invisible activity, so it was reported there.) The view now hears the answer itself, through the activity's `ActivityResultRegistry`, and reports `CAMERA_PERMISSIONS_NOT_GRANTED` once. A request Android drops because another permission question is open is no longer taken for a refusal: the camera is asked for once that question closes. Both need an activity that extends androidx's `ComponentActivity` (`ReactActivity` does) and `androidx.activity` 1.2 or later in the app; without them the request works as before.
+
 ## v3.5.1 — 17 December 2026
 
 ### Added

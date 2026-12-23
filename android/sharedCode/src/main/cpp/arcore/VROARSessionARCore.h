@@ -322,6 +322,12 @@ public:
      session was measuring depth. Valid from the startRecording() success callback.
      */
     bool isRecordingDepth() const { return _recordingDepth; }
+
+    /*
+     Size of the CPU camera image the recording copies each frame, or 0 x 0 before the
+     first frame. Lets the recorder build its encoder before that frame arrives.
+     */
+    void getRecordingImageSize(int *outWidth, int *outHeight) const;
     VROARCaptureConditions getCaptureConditions() const override;
 
     /*
@@ -332,6 +338,12 @@ public:
      (done automatically by stopRecording()).
      */
     void setRecordingJavaCallback(jobject javaARScene);
+
+    /*
+     Whether the running recording calls back into this Java ARScene, so a scene
+     being disposed stops only its own recording. Render thread.
+     */
+    bool isRecordingFor(jobject javaARScene) const;
 
     /*
      Called by the JNI layer if Java's ARSessionRecorder hits an IOException
@@ -401,6 +413,12 @@ private:
      stopRecording()/setRecordingJavaCallback(nullptr).
      */
     jobject _recordingJavaCallback = nullptr;
+    jmethodID _recordingObtainBufferMethod = nullptr;
+    jmethodID _recordingFrameMethod = nullptr;
+    // ARCore returns its previous frame again when no new camera image has arrived; that
+    // frame is not recorded twice. Reset by startRecording().
+    int64_t _lastRecordedFrameTimestampNs = -1;
+    int _recordingRepeatedFrames = 0;
     VROARRecordingStatus _recordingStatus = VROARRecordingStatus::None;
     void recordFrameForRecording(VROARFrameARCore *arFrame);
 

@@ -1915,8 +1915,11 @@ VRO_METHOD(void, nativeStartRecording)(VRO_ARGS
                 VRO_ENV env = VROPlatformGetJNIEnv();
                 VRO_OBJECT obj_j2 = VRO_NEW_LOCAL_REF(obj_w);
                 if (!VRO_IS_OBJECT_NULL(obj_j2)) {
-                    VROPlatformCallHostFunction(obj_j2, "onRecordingStartSuccess", "(Z)V",
-                                                (jboolean) session->isRecordingDepth());
+                    int width = 0, height = 0;
+                    session->getRecordingImageSize(&width, &height);
+                    VROPlatformCallHostFunction(obj_j2, "onRecordingStartSuccess", "(ZII)V",
+                                                (jboolean) session->isRecordingDepth(),
+                                                (jint) width, (jint) height);
                     VRO_DELETE_LOCAL_REF(obj_j2);
                 }
                 VRO_DELETE_WEAK_GLOBAL_REF(obj_w);
@@ -1953,6 +1956,39 @@ VRO_METHOD(void, nativeStopRecording)(VRO_ARGS
         if (session) {
             session->stopRecording();
         }
+    });
+}
+
+// Called by ARScene.dispose(): a scene replaced while the session lives on would leave
+// its recording running (and the torch on). The session is taken now, while the scene
+// still exists; the recording is stopped only if it still calls back into this ARScene.
+// The session's global ref keeps a recording ARScene reachable, so a cleared weak ref
+// means it is not this scene's recording.
+VRO_METHOD(void, nativeStopRecordingIfOwner)(VRO_ARGS
+                                             VRO_REF(VROARSceneController) sceneController_j) {
+    VRO_METHOD_PREAMBLE;
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    std::shared_ptr<VROARSessionARCore> session = scene ?
+        std::dynamic_pointer_cast<VROARSessionARCore>(scene->getARSession()) : nullptr;
+    if (!session) {
+        return;
+    }
+    std::weak_ptr<VROARSessionARCore> session_w = session;
+    VRO_WEAK obj_w = VRO_NEW_WEAK_GLOBAL_REF(obj);
+
+    VROPlatformDispatchAsyncRenderer([session_w, obj_w] {
+        VRO_ENV env = VROPlatformGetJNIEnv();
+        VRO_OBJECT obj_j = VRO_NEW_LOCAL_REF(obj_w);
+        std::shared_ptr<VROARSessionARCore> session = session_w.lock();
+        if (session && !VRO_IS_OBJECT_NULL(obj_j) && session->isRecordingFor(obj_j)) {
+            pinfo("ARScene disposed mid-recording: stopping its native recording");
+            session->stopRecording();
+        }
+        if (!VRO_IS_OBJECT_NULL(obj_j)) {
+            VRO_DELETE_LOCAL_REF(obj_j);
+        }
+        VRO_DELETE_WEAK_GLOBAL_REF(obj_w);
     });
 }
 
@@ -2034,6 +2070,48 @@ VRO_METHOD(void, nativeReportRecordingError)(VRO_ARGS
             session->reportRecordingError(error);
         }
     });
+}
+
+// ARSessionRecorder's repack of one camera plane into the encoder's input, run on
+// its recorder thread. Both buffers must be direct; false (nothing copied) when
+// either is not, or the strides reach past either buffer, so Java falls back.
+JNIEXPORT jboolean JNICALL
+Java_com_viro_core_internal_ARSessionRecorder_nativeCopyPlane(JNIEnv *env, jclass clazz,
+                                                              jobject src_j, jint srcOffset,
+                                                              jint srcRowStride, jint srcPixelStride,
+                                                              jobject dst_j, jint dstOffset,
+                                                              jint dstRowStride, jint dstPixelStride,
+                                                              jint w, jint h) {
+    if (!src_j || !dst_j || w <= 0 || h <= 0 || srcOffset < 0 || dstOffset < 0 ||
+        srcPixelStride <= 0 || dstPixelStride <= 0 ||
+        srcRowStride < (w - 1) * srcPixelStride + 1 || dstRowStride < (w - 1) * dstPixelStride + 1) {
+        return JNI_FALSE;
+    }
+    uint8_t *src = (uint8_t *) env->GetDirectBufferAddress(src_j);
+    uint8_t *dst = (uint8_t *) env->GetDirectBufferAddress(dst_j);
+    jlong srcCapacity = env->GetDirectBufferCapacity(src_j);
+    jlong dstCapacity = env->GetDirectBufferCapacity(dst_j);
+    jlong srcEnd = (jlong) srcOffset + (jlong) (h - 1) * srcRowStride + (jlong) (w - 1) * srcPixelStride + 1;
+    jlong dstEnd = (jlong) dstOffset + (jlong) (h - 1) * dstRowStride + (jlong) (w - 1) * dstPixelStride + 1;
+    if (!src || !dst || srcEnd > srcCapacity || dstEnd > dstCapacity) {
+        return JNI_FALSE;
+    }
+    src += srcOffset;
+    dst += dstOffset;
+    if (srcPixelStride == 1 && dstPixelStride == 1) {
+        for (int row = 0; row < h; row++) {
+            memcpy(dst + (size_t) row * dstRowStride, src + (size_t) row * srcRowStride, (size_t) w);
+        }
+        return JNI_TRUE;
+    }
+    for (int row = 0; row < h; row++) {
+        const uint8_t *s = src + (size_t) row * srcRowStride;
+        uint8_t *d = dst + (size_t) row * dstRowStride;
+        for (int col = 0; col < w; col++) {
+            d[(size_t) col * dstPixelStride] = s[(size_t) col * srcPixelStride];
+        }
+    }
+    return JNI_TRUE;
 }
 
 // WS-C: mirrors rvMatrixToCsvARC() (VROARSessionARCore.cpp) so a resolved

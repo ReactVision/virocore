@@ -242,6 +242,34 @@ public class ViroViewARCore extends ViroView {
         }
     };
 
+    private static class CameraRequestListener implements CameraPermissionHelper.RequestListener {
+
+        private final WeakReference<ViroViewARCore> mView;
+
+        CameraRequestListener(ViroViewARCore view) {
+            mView = new WeakReference<ViroViewARCore>(view);
+        }
+
+        @Override
+        public void onAnswered() {
+            ViroViewARCore view = mView.get();
+            // Since Android 17 a permanent refusal is answered without showing anything, so the
+            // activity never pauses and no resume follows. After a question, one does.
+            if (view != null && view.mActivityResumed) {
+                view.onActivityResumed(view.mWeakActivity.get());
+            }
+        }
+
+        @Override
+        public void onCancelled() {
+            ViroViewARCore view = mView.get();
+            if (view != null) {
+                // Ask again on the resume that follows the other request.
+                view.mRequestedCameraPermissions = false;
+            }
+        }
+    }
+
     private static class ViroARRenderer implements GLSurfaceView.Renderer {
 
         private WeakReference<ViroViewARCore> mView;
@@ -435,6 +463,7 @@ public class ViroViewARCore extends ViroView {
     private AtomicBoolean mRendererSurfaceInitialized = new AtomicBoolean(false);
     private AtomicBoolean mARCoreInstalled = new AtomicBoolean(false);
     private boolean mRequestedCameraPermissions = false;
+    private boolean mActivityResumed = false;
 
     private boolean mAppRequestedInstall = true;
     private boolean mUserRequestedInstall = false;
@@ -786,6 +815,7 @@ public class ViroViewARCore extends ViroView {
         if (mWeakActivity.get() != activity) {
             return;
         }
+        mActivityResumed = false;
 
         // Note that the order matters - GLSurfaceView is paused first so that it does not try
         // to query the session. If Session is paused before GLSurfaceView, GLSurfaceView may
@@ -807,6 +837,7 @@ public class ViroViewARCore extends ViroView {
             return;
         }
 
+        mActivityResumed = true;
         boolean hasCameraPermission = CameraPermissionHelper.hasCameraPermission(activity);
 
         if (!hasCameraPermission && mRequestedCameraPermissions) {
@@ -816,8 +847,8 @@ public class ViroViewARCore extends ViroView {
         }
 
         if (!hasCameraPermission) {
-            CameraPermissionHelper.requestCameraPermission(activity);
             mRequestedCameraPermissions = true;
+            CameraPermissionHelper.requestCameraPermission(activity, new CameraRequestListener(this));
             return;
         }
 
@@ -1068,8 +1099,9 @@ public class ViroViewARCore extends ViroView {
     }
 
     /**
-     * Install a {@link CameraImageListener} which will be invoked each frame as the AR camera
-     * image is updated. This can be used to perform additional processing on the real-world
+     * Install a {@link CameraImageListener} which will be invoked with the AR camera image as it
+     * is updated (see the listener for which frames it receives), on the application thread.
+     * This can be used to perform additional processing on the real-world
      * images before they are rendered to the device.
      *
      * @param context The {@link ViroContext} is required to set an image listener.
