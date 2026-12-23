@@ -35,6 +35,67 @@
 static const float kPhysicsStepTime = 1 / 60.f;
 static const float kPhysicsMaxSteps = 10;
 
+/*
+ The first body that does not move by itself on a path, among those the path really goes into:
+ one it only slides along would hold a body back on every bump.
+ */
+struct VROSurfaceSweep : public btCollisionWorld::ClosestConvexResultCallback {
+    VROSurfaceSweep(const btCollisionObject *body, const btVector3 &from, const btVector3 &to, btScalar minDepth) :
+        ClosestConvexResultCallback(from, to), _motion(to - from), _minDepth(minDepth) {
+        m_collisionFilterGroup = body->getBroadphaseHandle()->m_collisionFilterGroup;
+        m_collisionFilterMask = body->getBroadphaseHandle()->m_collisionFilterMask;
+    }
+    btScalar addSingleResult(btCollisionWorld::LocalConvexResult &result, bool normalInWorldSpace) override {
+        const btCollisionObject *surface = result.m_hitCollisionObject;
+        const btVector3 normal = normalInWorldSpace ? result.m_hitNormalLocal
+                                                    : surface->getWorldTransform().getBasis() * result.m_hitNormalLocal;
+        if (!surface->isStaticOrKinematicObject() || !surface->hasContactResponse()
+            || -_motion.dot(normal) < _minDepth) {
+            return 1;
+        }
+        return ClosestConvexResultCallback::addSingleResult(result, normalInWorldSpace);
+    }
+    btVector3 _motion;
+    btScalar _minDepth;
+};
+
+/*
+ Runs after each physics step. Bullet only looks at where a step leaves a body, so one that moves
+ further than half its size can end up behind a thin wall, or the floor of a scanned room, which
+ has no thickness. Such a body is put back to where it reached the surface, and the next step
+ collides it there. Bullet's own continuous mode is not used: it reports collisions with bodies
+ that move along with this one, and keeps contacts of bodies that have been deleted.
+ */
+static void stopAtSurfaces(btDynamicsWorld *world, btScalar timeStep) {
+    for (int i = 0; i < world->getNumCollisionObjects(); i++) {
+        btRigidBody *body = btRigidBody::upcast(world->getCollisionObjectArray()[i]);
+        if (!body || body->isStaticOrKinematicObject() || !body->isActive() || !body->hasContactResponse()
+            || !body->getCollisionShape() || !body->getCollisionShape()->isConvex()) {
+            continue;
+        }
+        btVector3 lo, hi;
+        body->getCollisionShape()->getAabb(btTransform::getIdentity(), lo, hi);
+        const btVector3 size = hi - lo;
+        const btScalar half = size[size.minAxis()] / 2;
+        const btVector3 motion = body->getLinearVelocity() * timeStep;
+        if (motion.length2() < half * half / 4) {
+            continue;
+        }
+
+        btTransform to = body->getWorldTransform();
+        btTransform from = to;
+        from.setOrigin(to.getOrigin() - motion);
+        // Smaller than the body, so that it stops a little inside the surface, where Bullet sees it.
+        btSphereShape sphere(0.7f * half);
+        VROSurfaceSweep sweep(body, from.getOrigin(), to.getOrigin(), half / 2);
+        world->convexSweepTest(&sphere, from, to, sweep);
+        if (sweep.hasHit()) {
+            to.setOrigin(from.getOrigin() + motion * sweep.m_closestHitFraction);
+            body->setCenterOfMassTransform(to);
+        }
+    }
+}
+
 VROPhysicsWorld::VROPhysicsWorld() :
     _lastStepTime(0) {
     // Set to a default DbvtBroadphase (Dynamic AABB tree) as recommended by bullet.
@@ -48,6 +109,8 @@ VROPhysicsWorld::VROPhysicsWorld() :
 
     // Finally, we create the physics world with the prepared configurations.
     _dynamicsWorld = new btDiscreteDynamicsWorld(_collisionDispatcher, _broadphase, _constraintSolver, _collisionConfiguration);
+
+    _dynamicsWorld->setInternalTickCallback(stopAtSurfaces);
 
     // Default to Earth's gravity if none is set.
     _dynamicsWorld->setGravity({0,-9.81f,0});
