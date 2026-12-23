@@ -367,7 +367,8 @@ namespace arcore {
 
         /*
          * Acquire the depth image for this frame.
-         * Returns Success if depth image was acquired, otherwise returns an error status.
+         * Returns Success if depth image was acquired, otherwise returns an error status
+         * (NotYetAvailable when ARCore only has an image from well before this frame).
          * The depth image contains 16-bit unsigned integers representing depth in millimeters.
          * Caller must delete the returned Image when done.
          */

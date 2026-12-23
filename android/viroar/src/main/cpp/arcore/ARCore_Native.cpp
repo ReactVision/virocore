@@ -790,6 +790,8 @@ namespace arcore {
         }
     }
 
+    static const int64_t kMaxDepthImageAgeNs = 500000000;   // normally under 0.1 s
+
     ImageRetrievalStatus FrameNative::acquireDepthImage(Image **outImage) {
         ArImage *arImage = nullptr;
         ArStatus status = ArFrame_acquireDepthImage16Bits(_session, _frame, &arImage);
@@ -809,6 +811,13 @@ namespace arcore {
         } else if (status == AR_ERROR_NOT_YET_AVAILABLE) {
             return ImageRetrievalStatus::NotYetAvailable;
         } else if (status == AR_SUCCESS && arImage != nullptr) {
+            // Having lost tracking, ARCore can hand out the last image from before for seconds on end.
+            int64_t depthTimestamp = 0;
+            ArImage_getTimestamp(_session, arImage, &depthTimestamp);
+            if (getTimestampNs() - depthTimestamp > kMaxDepthImageAgeNs) {
+                ArImage_release(arImage);
+                return ImageRetrievalStatus::NotYetAvailable;
+            }
             *outImage = new ImageNative(arImage, _session);
             return ImageRetrievalStatus::Success;
         } else {
