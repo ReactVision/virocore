@@ -315,7 +315,19 @@ public:
      *
      * @return Empty vector if there is no current mesh.
      */
-    std::vector<uint8_t> serializeCurrentMesh(const VROMatrix4f& locationTransform) const;
+    std::vector<uint8_t> serializeCurrentMesh(const VROMatrix4f& locationTransform) const {
+        return serializeMesh(getCurrentMesh(), locationTransform, _config.voxelSize);
+    }
+
+    /**
+     * serializeCurrentMesh() for a mesh taken earlier, on any thread. A background task holds the
+     * mesh and not this object, whose destructor has to run where the physics world is stepped.
+     *
+     * A mesh made from depth is simplified to within half of voxelSize. The fusion makes about
+     * 2,000 triangles per square metre at 4 cm, on a bare wall as on a chair.
+     */
+    static std::vector<uint8_t> serializeMesh(std::shared_ptr<VROARDepthMesh> mesh,
+                                              const VROMatrix4f& locationTransform, float voxelSize);
 
     /**
      * WS-C: reconstruct a VROARDepthMesh from bytes produced by

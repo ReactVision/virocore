@@ -180,6 +180,45 @@ static std::shared_ptr<VROARDepthMesh> roomPatch(const VROVector3f &eye, const V
     return std::make_shared<VROARDepthMesh>(std::move(v), std::move(idx), std::move(conf), "depth");
 }
 
+static double surfaceArea(const VROARDepthMesh &mesh) {
+    const auto &v = mesh.getVertices(); const auto &i = mesh.getIndices();
+    double area = 0;
+    for (size_t t = 0; t + 2 < i.size(); t += 3) {
+        area += v[i[t + 1]].subtract(v[i[t]]).cross(v[i[t + 2]].subtract(v[i[t]])).magnitude() * 0.5;
+    }
+    return area;
+}
+
+static double distanceToTriangle(const VROVector3f &p, const VROVector3f &a, const VROVector3f &b, const VROVector3f &c) {
+    const VROVector3f corners[] = { a, b, c };
+    const VROVector3f normal = b.subtract(a).cross(c.subtract(a));
+    bool inside = normal.magnitude() > 1e-12f;
+    double nearest = 1e9;
+    for (int k = 0; k < 3; ++k) {
+        const VROVector3f from = corners[k], edge = corners[(k + 1) % 3].subtract(from), toPoint = p.subtract(from);
+        inside = inside && normal.dot(edge.cross(toPoint)) >= 0;
+        const float along = edge.dot(edge) > 0 ? std::min(1.0f, std::max(0.0f, toPoint.dot(edge) / edge.dot(edge))) : 0.0f;
+        nearest = std::min(nearest, (double)toPoint.subtract(edge.scale(along)).magnitude());
+    }
+    return inside ? std::fabs(p.subtract(a).dot(normal)) / normal.magnitude() : nearest;
+}
+
+// How far every `step`th triangle corner of `from` is from the surface of `to`, at worst. Corners and
+// not vertices, because a fused mesh also holds vertices no triangle uses.
+static double farthestFrom(const VROARDepthMesh &to, const VROARDepthMesh &from, size_t step) {
+    const auto &v = to.getVertices(); const auto &i = to.getIndices();
+    double worst = 0;
+    for (size_t n = 0; n < from.getIndices().size(); n += step) {
+        const VROVector3f point = from.getVertices()[from.getIndices()[n]];
+        double nearest = 1e9;
+        for (size_t t = 0; t + 2 < i.size(); t += 3) {
+            nearest = std::min(nearest, distanceToTriangle(point, v[i[t]], v[i[t + 1]], v[i[t + 2]]));
+        }
+        worst = std::max(worst, nearest);
+    }
+    return worst;
+}
+
 int main() {
     int fails = 0;
     auto check = [&](const char *name, bool ok, const char *detail) {
@@ -240,16 +279,17 @@ int main() {
     snprintf(buf, sizeof(buf), "(%zu bytes)", snap.size());
     check("serializeCurrentMesh produces a valid .rvwm", magicOk, buf);
 
-    auto loaded = VROARWorldMesh::loadMeshSnapshot(snap, L);
-    double rt = 0;
-    if (loaded && mesh) {
-        const auto &a = mesh->getVertices(); const auto &b = loaded->getVertices();
-        if (a.size() == b.size()) for (size_t i=0;i<a.size();i++)
-            rt = std::max(rt, (double)a[i].subtract(b[i]).magnitude());
-        else rt = 1e9;
-    } else rt = 1e9;
-    snprintf(buf, sizeof(buf), "(max error %.2e m)", rt);
-    check("the snapshot comes back identical under the same transform", rt < 1e-4, buf);
+    // The snapshot has fewer triangles than the mesh, so it is compared as a surface.
+    auto sameSurface = [&](const std::vector<uint8_t> &bytes, const std::shared_ptr<VROARDepthMesh> &live, size_t step) {
+        auto saved = VROARWorldMesh::loadMeshSnapshot(bytes, L);
+        if (!saved || !live) { snprintf(buf, sizeof(buf), "(nothing to compare)"); return false; }
+        const double off = std::max(farthestFrom(*saved, *live, step), farthestFrom(*live, *saved, step));
+        const double area = surfaceArea(*saved) / surfaceArea(*live);
+        snprintf(buf, sizeof(buf), "(%zu of %zu triangles, %.1f mm off at worst, %.1f%% of the area)",
+                 saved->getIndices().size() / 3, live->getIndices().size() / 3, off * 1000, area * 100);
+        return off < 0.0205 && area > 0.97 && area < 1.01;
+    };
+    check("the snapshot comes back in the same place", sameSurface(snap, mesh, 7), buf);
 
     // ── 5. Limited tracking: nothing is integrated ─────────────────────────
     int beforeLimited = worldMesh->getStats().vertexCount;
@@ -395,12 +435,8 @@ int main() {
         check("and builds the 20,000 vertices the criteria ask for", finalCount >= 20000, buf);
 
         // The one VPS Lite uploads, off the same walk.
-        std::vector<uint8_t> roomSnap = walk->serializeCurrentMesh(L);
-        const uint32_t snapVertices = roomSnap.size() > 13
-            ? (uint32_t)(roomSnap[5] | (roomSnap[6] << 8) | (roomSnap[7] << 16) | ((uint32_t)roomSnap[8] << 24))
-            : 0;
-        snprintf(buf, sizeof(buf), "(%u vertices, %zu bytes)", snapVertices, roomSnap.size());
-        check("and the snapshot carries the whole room", snapVertices >= 20000, buf);
+        check("and the snapshot carries the whole room",
+              sameSurface(walk->serializeCurrentMesh(L), walk->getCurrentMesh(), 199), buf);
     }
 
     // ── 9b. The same walk, with a noisy sensor ────────────────────────────
@@ -491,12 +527,8 @@ int main() {
               gap.vertexCount == fused && gap.source == VROWorldMeshSource::Depth, buf);
 
         // And the snapshot in that gap is still the room, not the polygons.
-        std::vector<uint8_t> gapSnap = flaky->serializeCurrentMesh(L);
-        const uint32_t gapVertices = gapSnap.size() > 13
-            ? (uint32_t)(gapSnap[5] | (gapSnap[6] << 8) | (gapSnap[7] << 16) | ((uint32_t)gapSnap[8] << 24))
-            : 0;
-        snprintf(buf, sizeof(buf), "(%u vertices)", gapVertices);
-        check("and a snapshot taken in the gap still holds the room", (int)gapVertices == fused, buf);
+        check("and a snapshot taken in the gap still holds the room",
+              sameSurface(flaky->serializeCurrentMesh(L), flaky->getCurrentMesh(), 7), buf);
 
         f.planeMesh = nullptr;
     }

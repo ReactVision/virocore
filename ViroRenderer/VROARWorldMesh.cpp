@@ -25,6 +25,7 @@
 
 #include "VROARWorldMesh.h"
 #include "VROARDepthMesh.h"
+#include "VROMeshSimplifier.h"
 #include "VROARFrame.h"
 #include "VROARCamera.h"
 #include "VROPhysicsWorld.h"
@@ -919,13 +920,14 @@ namespace {
     }
 }
 
-std::vector<uint8_t> VROARWorldMesh::serializeCurrentMesh(const VROMatrix4f& locationTransform) const {
-    // Called from the UI thread on Android. Hold our own reference for the whole serialisation:
-    // the render thread may replace _currentMesh at any moment, and the vectors read below belong
-    // to the mesh, not to us.
-    const std::shared_ptr<VROARDepthMesh> mesh = getCurrentMesh();
+std::vector<uint8_t> VROARWorldMesh::serializeMesh(std::shared_ptr<VROARDepthMesh> mesh,
+                                                   const VROMatrix4f& locationTransform, float voxelSize) {
     if (!mesh || !mesh->isValid()) {
         return {};
+    }
+    const VROWorldMeshSource source = sourceFromMeshTag(mesh->getSource());
+    if (source == VROWorldMeshSource::Depth || source == VROWorldMeshSource::Monocular) {
+        mesh = simplifyMesh(*mesh, 0.5f * voxelSize);
     }
 
     const std::vector<VROVector3f>& vertices    = mesh->getVertices();
