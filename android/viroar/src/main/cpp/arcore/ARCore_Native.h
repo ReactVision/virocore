@@ -173,6 +173,8 @@ namespace arcore {
         virtual void getProjectionMatrix(float near, float far, float *outMatrix);
         virtual void getImageIntrinsics(float *outFx, float *outFy, float *outCx, float *outCy);
         virtual void getImageDimensions(int *outWidth, int *outHeight);
+        virtual void getTextureIntrinsics(float *outFx, float *outFy, float *outCx, float *outCy,
+                                          int *outWidth, int *outHeight);
         virtual TrackingState getTrackingState();
         virtual TrackingFailureReason getTrackingFailureReason();
         virtual void getLightEstimate(LightEstimate *outLightEstimate);

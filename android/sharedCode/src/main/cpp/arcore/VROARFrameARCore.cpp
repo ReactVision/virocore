@@ -347,39 +347,6 @@ VROVector3f VROARFrameARCore::getAmbientLightColor() const {
     return VROLight::convertGammaToLinear(gammaColor);
 }
 
-bool VROARFrameARCore::getCameraImageDimensions(int *outWidth, int *outHeight) {
-    if (_cameraImageW > 0 && _cameraImageH > 0) {
-        *outWidth = _cameraImageW; *outHeight = _cameraImageH;
-        return true;
-    }
-    // getCameraImageY may already have paid for the acquire this frame.
-    if (_lumaW > 0 && _lumaH > 0) {
-        _cameraImageW = _lumaW; _cameraImageH = _lumaH;
-        *outWidth = _cameraImageW; *outHeight = _cameraImageH;
-        return true;
-    }
-    // The intrinsics carry the size with no image to acquire. Acquiring one only to read its size
-    // failed with ResourceExhausted whenever other code held images, and the depth mesh — the
-    // world mesh's only source on most phones — went with it.
-    int w = 0, h = 0;
-    _frame->getImageDimensions(&w, &h);
-    if (w > 0 && h > 0) {
-        _cameraImageW = w; _cameraImageH = h;
-        *outWidth = _cameraImageW; *outHeight = _cameraImageH;
-        return true;
-    }
-    arcore::Image *img = nullptr;
-    if (_frame->acquireCameraImage(&img) != arcore::ImageRetrievalStatus::Success || !img) {
-        return false;
-    }
-    _cameraImageW = img->getWidth();
-    _cameraImageH = img->getHeight();
-    delete img;
-    if (_cameraImageW <= 0 || _cameraImageH <= 0) return false;
-    *outWidth = _cameraImageW; *outHeight = _cameraImageH;
-    return true;
-}
-
 bool VROARFrameARCore::getCameraImageY(const uint8_t** data, int* width, int* height) {
     if (!_lumaData.empty()) {
         *data = _lumaData.data(); *width = _lumaW; *height = _lumaH;
@@ -600,6 +567,21 @@ int VROARFrameARCore::getSemanticImageHeight() const {
 
 #pragma mark - Depth Map
 
+bool VROARFrameARCore::getDepthIntrinsics(int depthWidth, int depthHeight, float *outFx, float *outFy,
+                                          float *outCx, float *outCy) const {
+    float fx = 0, fy = 0, cx = 0, cy = 0;
+    int width = 0, height = 0;
+    _frame->getTextureIntrinsics(&fx, &fy, &cx, &cy, &width, &height);
+    if (fx <= 0 || fy <= 0 || width <= 0 || height <= 0) {
+        return false;
+    }
+    const float sx = (float)depthWidth / (float)width;
+    const float sy = (float)depthHeight / (float)height;
+    *outFx = fx * sx; *outCx = cx * sx;
+    *outFy = fy * sy; *outCy = cy * sy;
+    return true;
+}
+
 bool VROARFrameARCore::getDepthMap(VROARDepthMap *out) {
     if (!out || !_frame) {
         return false;
@@ -664,16 +646,7 @@ bool VROARFrameARCore::getDepthMap(VROARDepthMap *out) {
         delete confidenceImage;
     }
 
-    // Intrinsics belong to the CPU camera image; the depth image covers the same view.
-    float fx = 0, fy = 0, cx = 0, cy = 0;
-    _frame->getImageIntrinsics(&fx, &fy, &cx, &cy);
-    int imageWidth = 0, imageHeight = 0;
-    if (fx > 0 && fy > 0 && getCameraImageDimensions(&imageWidth, &imageHeight)) {
-        float sx = (float)width / (float)imageWidth;
-        float sy = (float)height / (float)imageHeight;
-        out->fx = fx * sx; out->cx = cx * sx;
-        out->fy = fy * sy; out->cy = cy * sy;
-    } else {
+    if (!getDepthIntrinsics(width, height, &out->fx, &out->fy, &out->cx, &out->cy)) {
         out->fx = out->fy = out->cx = out->cy = 0;
     }
 
@@ -753,27 +726,12 @@ std::shared_ptr<VROARDepthMesh> VROARFrameARCore::generateDepthMesh(
     // plane, a centimetre from the camera, whatever its depth. The depth only ever reached the
     // maxDepth filter. iOS (VROARFrameiOS::generateDepthMesh) always did this the right way.
     float fx = 0, fy = 0, cx = 0, cy = 0;
-    _frame->getImageIntrinsics(&fx, &fy, &cx, &cy);
-    if (fx <= 0 || fy <= 0) {
+    if (!getDepthIntrinsics(depthWidth, depthHeight, &fx, &fy, &cx, &cy)) {
         delete depthImage;
         if (confidenceImage) delete confidenceImage;
         pinfo("VROARFrameARCore: no camera intrinsics, cannot build depth mesh");
         return nullptr;
     }
-
-    // Intrinsics are relative to the CPU camera image; scale them to the depth image, which is
-    // much smaller (ARCore gives 160x120) but covers the same field of view.
-    int imageWidth = 0, imageHeight = 0;
-    if (!getCameraImageDimensions(&imageWidth, &imageHeight)) {
-        delete depthImage;
-        if (confidenceImage) delete confidenceImage;
-        pinfo("VROARFrameARCore: no camera image size, cannot scale intrinsics");
-        return nullptr;
-    }
-    const float sx = (float)depthWidth  / (float)imageWidth;
-    const float sy = (float)depthHeight / (float)imageHeight;
-    fx *= sx; cx *= sx;
-    fy *= sy; cy *= sy;
 
     // The physical camera pose, not the view matrix: the depth image is aligned with the CPU
     // image (+X along a readout row, +Y up the image, -Z forward), while the view matrix inverts

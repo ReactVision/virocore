@@ -1,6 +1,7 @@
 // Drives the production VROARWorldMesh on the host: updateFromFrame -> fusion -> extraction ->
 // stats -> serialization. No reimplementation — the shipping .cpp, linked against minimal
 // stand-ins for the platform pieces (dispatch, physics, scene) that fusion never touches.
+#include <algorithm>
 #include <cstdio>
 #include <cmath>
 #include <vector>
@@ -34,6 +35,8 @@ class FakeFrame : public VROARFrame {
 public:
     std::shared_ptr<FakeCamera> camera = std::make_shared<FakeCamera>();
     std::shared_ptr<VROARDepthMesh> depthMesh;
+    /** The whole depth image, on platforms that give one with intrinsics. */
+    std::shared_ptr<VROARDepthMap> depthMap;
     /** ARKit's path: a mesh the platform already accumulated. Takes priority over depthMesh. */
     std::shared_ptr<VROARDepthMesh> anchorMesh;
     /** The last-resort fallback: triangulated plane anchors, a handful of flat polygons. */
@@ -51,7 +54,12 @@ public:
     const std::vector<std::shared_ptr<VROARAnchor>> &getAnchors() const override { return anchors; }
     std::shared_ptr<VROARPointCloud> getPointCloud() override { return nullptr; }
 
-    bool hasDepthData() const override { return depthMesh != nullptr; }
+    bool hasDepthData() const override { return depthMesh != nullptr || depthMap != nullptr; }
+    bool getDepthMap(VROARDepthMap *out) override {
+        if (!depthMap) return false;
+        *out = *depthMap;
+        return true;
+    }
     std::shared_ptr<VROARDepthMesh> generateDepthMesh(int, float, float) override { return depthMesh; }
     std::shared_ptr<VROARDepthMesh> generateMeshAnchorMesh() override { return anchorMesh; }
     std::shared_ptr<VROARDepthMesh> generatePlaneMesh() override { return planeMesh; }
@@ -75,6 +83,31 @@ static std::shared_ptr<VROARDepthMesh> wallMesh(float z, float cx, float cy, int
         idx.push_back(b); idx.push_back(d); idx.push_back(c);
     }
     return std::make_shared<VROARDepthMesh>(std::move(v), std::move(idx), std::move(conf), source);
+}
+
+// What a 160 x 90 depth camera at `eye`, looking down -Z, measures of a wall at z = `wallZ` with a
+// box in front of it: the box's front face spans `box` = { minX, maxX, minY, maxY, z }.
+static std::shared_ptr<VROARDepthMap> depthImage(const VROVector3f &eye, float wallZ, const float *box = nullptr,
+                                                 const char *source = "arcore") {
+    auto map = std::make_shared<VROARDepthMap>();
+    map->width = map->confidenceWidth = 160;
+    map->height = map->confidenceHeight = 90;
+    map->fx = map->fy = 120.0f;
+    map->cx = 80.0f; map->cy = 45.0f;
+    map->source = source;
+    map->cameraToWorld.toIdentity();
+    map->cameraToWorld.translate(eye);
+    for (int y = 0; y < map->height; ++y) for (int x = 0; x < map->width; ++x) {
+        float depth = eye.z - wallZ;
+        if (box) {
+            const float d = eye.z - box[4];
+            const float wx = eye.x + (x - map->cx) / map->fx * d, wy = eye.y - (y - map->cy) / map->fy * d;
+            if (wx >= box[0] && wx <= box[1] && wy >= box[2] && wy <= box[3]) depth = d;
+        }
+        map->depth.push_back(depth);
+        map->confidence.push_back(1.0f);
+    }
+    return map;
 }
 
 // A 4 x 5 x 2.5 m room — floor, ceiling and four walls, sampled on a 4 cm grid — as the depth
@@ -538,6 +571,126 @@ int main() {
         VROWorldMeshStats ms = mono->getStats();
         snprintf(buf, sizeof(buf), "(source=%s, accumulated=%d)", VROWorldMeshSourceToString(ms.source), ms.accumulated);
         check("fused monocular depth reports monocular", ms.source == VROWorldMeshSource::Monocular && ms.accumulated, buf);
+    }
+
+    // ── 13. A whole depth image fuses, and clears what it sees through ─────
+    {
+        auto count = [](VROARWorldMesh &mesh, float minZ, float maxZ) {
+            int n = 0;
+            for (const VROVector3f &v : mesh.getCurrentMesh()->getVertices()) n += v.z > minZ && v.z < maxZ;
+            return n;
+        };
+        auto fuse = [](VROARWorldMesh &mesh, FakeFrame &frame, std::shared_ptr<VROARDepthMap> map, int times) {
+            frame.depthMap = map;
+            for (int i = 0; i < times; ++i) {
+                std::unique_ptr<VROARFrame> held(&frame); mesh.updateFromFrame(held); held.release();
+            }
+        };
+        const VROVector3f eye(0, 0, 0);
+        const float person[] = { -0.3f, 0.3f, -0.6f, 0.6f, -1.2f };
+
+        auto image = std::make_shared<VROARWorldMesh>(nullptr);
+        image->setEnabled(true);
+        image->setConfig(cfg);
+        FakeFrame df; df.bind();
+        df.camera->position = eye;
+
+        fuse(*image, df, depthImage(eye, -2.5f), 3);
+        float worst = 0;
+        for (const VROVector3f &v : image->getCurrentMesh()->getVertices()) worst = std::max(worst, std::fabs(v.z + 2.5f));
+        snprintf(buf, sizeof(buf), "(%d vertices, worst %.1f mm off)", image->getStats().vertexCount, worst * 1000);
+        check("a wall in a depth image lands where it is", image->getStats().vertexCount > 1000 && worst < 0.005f, buf);
+
+        fuse(*image, df, depthImage(eye, -2.5f, person), 5);
+        const int stood = count(*image, -1.4f, -1.0f);
+        fuse(*image, df, depthImage(eye, -2.5f), 40);
+        const int left = count(*image, -1.4f, -1.0f);
+        snprintf(buf, sizeof(buf), "(%d vertices while there, %d after)", stood, left);
+        check("someone who walks away does not stay in the room", stood > 200 && left == 0, buf);
+
+        // The same in front of a wall too far away to be fused, beside one that is not.
+        auto hall = std::make_shared<VROARWorldMesh>(nullptr);
+        hall->setEnabled(true);
+        hall->setConfig(cfg);
+        auto farWall = [&](const float *box) {
+            auto map = depthImage(eye, -8.0f, box);
+            for (size_t i = 0; i < map->depth.size(); ++i) if (i % map->width < 40) map->depth[i] = 2.5f;
+            return map;
+        };
+        fuse(*hall, df, farWall(person), 5);
+        const int stoodFar = count(*hall, -1.4f, -1.0f);
+        fuse(*hall, df, farWall(nullptr), 40);
+        const int leftFar = count(*hall, -1.4f, -1.0f);
+        snprintf(buf, sizeof(buf), "(%d vertices while there, %d after)", stoodFar, leftFar);
+        check("nor in front of a wall out of range", stoodFar > 200 && leftFar == 0 && count(*hall, -9.0f, -5.0f) == 0, buf);
+
+        auto open = std::make_shared<VROARWorldMesh>(nullptr);
+        open->setEnabled(true);
+        open->setConfig(cfg);
+        const VROVector3f elsewhere(10, 0, 0);
+        df.camera->position = elsewhere;
+        fuse(*open, df, depthImage(elsewhere, -2.5f), 3);
+        df.camera->position = eye;
+        fuse(*open, df, depthImage(eye, -8.0f, person), 5);
+        const int stoodOpen = count(*open, -1.4f, -1.0f);
+        fuse(*open, df, depthImage(eye, -8.0f), 40);
+        const int leftOpen = count(*open, -1.4f, -1.0f);
+        snprintf(buf, sizeof(buf), "(%d vertices while there, %d after)", stoodOpen, leftOpen);
+        check("nor when nothing at all is in range", stoodOpen > 200 && leftOpen == 0, buf);
+
+        // A 5 cm post that depth reads straight through in every second frame, as it does with
+        // thin things.
+        auto post = std::make_shared<VROARWorldMesh>(nullptr);
+        post->setEnabled(true);
+        post->setConfig(cfg);
+        const float thin[] = { -0.025f, 0.025f, -0.6f, 0.6f, -1.2f };
+        for (int i = 0; i < 60; ++i) {
+            const VROVector3f side(-0.5f + i / 59.0f, 0, 0);
+            df.camera->position = side;
+            fuse(*post, df, depthImage(side, -2.5f, i % 2 ? nullptr : thin), 1);
+        }
+        std::vector<float> heights;
+        for (const VROVector3f &v : post->getCurrentMesh()->getVertices()) {
+            if (v.z > -1.35f && v.z < -1.05f) heights.push_back(v.y);
+        }
+        std::sort(heights.begin(), heights.end());
+        float gap = 0;
+        for (size_t i = 1; i < heights.size(); ++i) gap = std::max(gap, heights[i] - heights[i - 1]);
+        const float tall = heights.empty() ? 0 : heights.back() - heights.front();
+        snprintf(buf, sizeof(buf), "(%.2f m of the 0.90 m in view, largest gap %.0f mm)", tall, gap * 1000);
+        check("a thin post that depth sometimes misses stays", tall > 0.6f && gap < 0.081f, buf);
+
+        // Behind the surface nothing was measured, so what is there has to stay.
+        auto behind = std::make_shared<VROARWorldMesh>(nullptr);
+        behind->setEnabled(true);
+        behind->setConfig(cfg);
+        df.camera->position = eye;
+        fuse(*behind, df, depthImage(eye, -2.5f), 5);
+        const int wallBefore = count(*behind, -2.6f, -2.4f);
+        fuse(*behind, df, depthImage(eye, -1.2f), 40);
+        const int wallAfter = count(*behind, -2.6f, -2.4f);
+        snprintf(buf, sizeof(buf), "(%d vertices before, %d after)", wallBefore, wallAfter);
+        check("a wall behind something stays", wallBefore > 1000 && wallAfter == wallBefore, buf);
+
+        // Outdoors every pixel can be out of range, and the ground plane is all there is.
+        auto outdoors = std::make_shared<VROARWorldMesh>(nullptr);
+        outdoors->setEnabled(true);
+        outdoors->setConfig(cfg);
+        FakeFrame of; of.bind();
+        of.planeMesh = wallMesh(-2.0f, 0, 0, 2, "plane");
+        fuse(*outdoors, of, depthImage(eye, -30.0f), 1);
+        check("planes stand in for a depth image with nothing in range",
+              outdoors->getStats().source == VROWorldMeshSource::Plane && outdoors->getStats().vertexCount > 0, "");
+
+        // Estimated depth has no usable intrinsics and keeps going through its sampled mesh.
+        auto estimated = std::make_shared<VROARWorldMesh>(nullptr);
+        estimated->setEnabled(true);
+        estimated->setConfig(cfg);
+        FakeFrame ef; ef.bind();
+        ef.depthMesh = wallMesh(-2.0f, 0, 0, 40, "monocular");
+        fuse(*estimated, ef, depthImage(eye, -2.5f, nullptr, "monocular"), 1);
+        check("an estimated depth image is not fused as a measured one",
+              estimated->getStats().source == VROWorldMeshSource::Monocular && count(*estimated, -2.1f, -1.9f) > 100, "");
     }
 
     printf("\n%s  (%d failures)\n", fails == 0 ? "ALL GREEN" : "FAILURES", fails);

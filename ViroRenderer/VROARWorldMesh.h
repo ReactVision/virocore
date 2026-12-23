@@ -476,13 +476,20 @@ private:
     /* Whether this source is one the volume should fuse. */
     bool shouldFuse(VROWorldMeshSource source) const;
 
+    /* Records where the latest depth came from, for getStats() and staleness. */
+    void noteSource(VROWorldMeshSource source);
+
+    /* Fuses the frame's whole depth image, where the platform gives one with intrinsics. False when
+       it does not, and the caller falls back to the sampled depth mesh. */
+    bool fuseDepthMap(const std::unique_ptr<VROARFrame> &frame);
+
     /*
-     Hands the frame's samples to the fused volume on a background thread and, when the volume has
-     changed, re-meshes it and applies the result on the render thread. Returns true when the frame
-     was taken over by fusion, so the caller does not also apply the single-frame mesh.
+     Runs `integrate` on the fused volume on a background thread and, when the volume has changed,
+     re-meshes it and applies the result on the render thread. Returns true when the frame was taken
+     over by fusion, so the caller does not also apply the single-frame mesh.
      */
-    bool fuseFrame(std::shared_ptr<VROARDepthMesh> frameMesh,
-                   const std::unique_ptr<VROARFrame> &frame);
+    bool fuseFrame(const std::unique_ptr<VROARFrame> &frame, const std::string &sourceTag,
+                   std::function<void(VROTSDFVolume &)> integrate);
 
     /* Starts building the wireframe of _currentMesh. */
     void rebuildDebugWireframe();

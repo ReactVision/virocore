@@ -656,6 +656,23 @@ namespace arcore {
         ArCameraIntrinsics_destroy(intrinsics);
     }
 
+    void FrameNative::getTextureIntrinsics(float *outFx, float *outFy, float *outCx, float *outCy,
+                                           int *outWidth, int *outHeight) {
+        ArCamera *camera;
+        ArFrame_acquireCamera(_session, _frame, &camera);
+        ArCameraIntrinsics *intrinsics;
+        ArCameraIntrinsics_create(_session, &intrinsics);
+        ArCamera_getTextureIntrinsics(_session, camera, intrinsics);
+        ArCameraIntrinsics_getFocalLength(_session, intrinsics, outFx, outFy);
+        ArCameraIntrinsics_getPrincipalPoint(_session, intrinsics, outCx, outCy);
+        int32_t width = 0, height = 0;
+        ArCameraIntrinsics_getImageDimensions(_session, intrinsics, &width, &height);
+        *outWidth = width;
+        *outHeight = height;
+        ArCamera_release(camera);
+        ArCameraIntrinsics_destroy(intrinsics);
+    }
+
     TrackingState FrameNative::getTrackingState() {
         ArCamera *camera;
         ArFrame_acquireCamera(_session, _frame, &camera);

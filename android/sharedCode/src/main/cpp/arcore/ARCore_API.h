@@ -346,6 +346,12 @@ namespace arcore {
          needed one.
          */
         virtual void getImageDimensions(int *outWidth, int *outHeight) = 0;
+        /*
+         Intrinsics of the camera texture, and its size. Depth images cover the texture's view, not
+         the CPU image's: a 4:3 CPU image beside a 16:9 texture sees more above and below.
+         */
+        virtual void getTextureIntrinsics(float *outFx, float *outFy, float *outCx, float *outCy,
+                                          int *outWidth, int *outHeight) = 0;
         virtual TrackingState getTrackingState() = 0;
         virtual TrackingFailureReason getTrackingFailureReason() = 0;
         virtual void getLightEstimate(LightEstimate *outLightEstimate) = 0;

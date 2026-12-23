@@ -6,6 +6,7 @@
 //
 
 #include "VROTSDFVolume.h"
+#include "VROARFrame.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +32,17 @@ namespace {
         return (int)std::floor(v);
     }
 
+    // Caps a voxel's weight so a surface that moves can still be corrected rather than being
+    // pinned by thousands of old observations.
+    const float kMaxWeight = 64.0f;
+
+    // Zero would make a sample invisible, and no confidence does not mean the depth is worthless.
+    const float kMinConfidenceWeight = 0.05f;
+
+    // Seeing through a voxel counts for less than seeing a surface in it: depth reads through
+    // glass, gloss and thin things, and at full weight those would be erased.
+    const float kFreeSpaceWeight = 0.2f;
+
 }  // namespace
 
 VROTSDFVolume::VROTSDFVolume(float voxelSize, float truncation, size_t maxBlocks)
@@ -55,11 +67,30 @@ uint64_t VROTSDFVolume::blockKey(int bx, int by, int bz) {
          | ((uint64_t)(bz + (1 << 20)) & mask);
 }
 
-void VROTSDFVolume::unpackCell(uint64_t key, int *gx, int *gy, int *gz) {
+void VROTSDFVolume::unpackKey(uint64_t key, int *bx, int *by, int *bz) {
     const uint64_t mask = (1ull << 21) - 1;
-    *gz = (int)((key        ) & mask) - (1 << 20);
-    *gy = (int)((key >> 21  ) & mask) - (1 << 20);
-    *gx = (int)((key >> 42  ) & mask) - (1 << 20);
+    *bz = (int)((key        ) & mask) - (1 << 20);
+    *by = (int)((key >> 21  ) & mask) - (1 << 20);
+    *bx = (int)((key >> 42  ) & mask) - (1 << 20);
+}
+
+void VROTSDFVolume::Surface::set(const CellVertex &vertex) {
+    int16_t &slot = slots[vertex.cell];
+    if (slot < 0) {
+        slot = (int16_t) vertices.size();
+        vertices.push_back(vertex);
+    } else {
+        vertices[slot] = vertex;
+    }
+}
+
+void VROTSDFVolume::Surface::remove(int cell) {
+    const int16_t slot = slots[cell];
+    if (slot < 0) return;
+    vertices[slot] = vertices.back();
+    slots[vertices[slot].cell] = slot;
+    slots[cell] = -1;
+    vertices.pop_back();
 }
 
 VROTSDFVolume::Block *VROTSDFVolume::touchBlock(uint64_t key) {
@@ -138,13 +169,147 @@ void VROTSDFVolume::integrate(const std::vector<VROVector3f> &points,
 
                     const float newWeight = v->weight + w;
                     v->sdf = (v->sdf * v->weight + sdf * w) / newWeight;
-                    // Cap the weight so a surface that moves can still be corrected rather than
-                    // being pinned by thousands of old observations.
-                    v->weight = std::min(newWeight, 64.0f);
+                    v->weight = std::min(newWeight, kMaxWeight);
                     _dirty = true;
                 }
             }
         }
+    }
+
+    evictIfNeeded();
+}
+
+struct VROTSDFVolume::DepthView {
+    const VROARDepthMap &map;
+    const float maxDepth;
+    const float *m;   // camera to world, column-major; the camera looks along -Z
+
+    // World offsets from the camera, in camera axes with z pointing forward.
+    VROVector3f toCamera(float x, float y, float z) const {
+        x -= m[12]; y -= m[13]; z -= m[14];
+        return { m[0] * x + m[1] * y + m[2] * z,
+                 m[4] * x + m[5] * y + m[6] * z,
+                 -(m[8] * x + m[9] * y + m[10] * z) };
+    }
+    float depthAt(int px, int py) const {
+        const float depth = map.depth[(size_t)py * map.width + px];
+        return depth > 0.0f && depth <= maxDepth ? depth : 0.0f;   // NaN fails both
+    }
+    float weightAt(int px, int py) const {
+        if (map.confidence.empty()) return 1.0f;
+        const int cx = px * map.confidenceWidth / map.width;
+        const int cy = py * map.confidenceHeight / map.height;
+        return std::max(kMinConfidenceWeight, map.confidence[(size_t)cy * map.confidenceWidth + cx]);
+    }
+    // Whether a sphere can project into the image. Errs towards yes.
+    bool mayContain(const VROVector3f &centre, float radius) const {
+        if (centre.z < -radius || centre.z > maxDepth + radius) return false;
+        if (centre.z <= radius) return true;
+        const float nearest = centre.z - radius;
+        const float reachX = radius * (map.fx + std::fabs(centre.x) * map.fx / centre.z) / nearest;
+        const float reachY = radius * (map.fy + std::fabs(centre.y) * map.fy / centre.z) / nearest;
+        const float px = map.fx * centre.x / centre.z + map.cx;
+        const float py = -map.fy * centre.y / centre.z + map.cy;
+        return px >= -reachX && px <= map.width + reachX && py >= -reachY && py <= map.height + reachY;
+    }
+};
+
+bool VROTSDFVolume::integrateBlock(const DepthView &view, int bx, int by, int bz, Block *block) {
+    const VROARDepthMap &map = view.map;
+    const float *m = view.m;
+    bool changed = false;
+
+    for (int lz = 0; lz < kBlockSize; ++lz) {
+        for (int ly = 0; ly < kBlockSize; ++ly) {
+            VROVector3f p = view.toCamera(((float)(bx * kBlockSize) + 0.5f) * _voxelSize,
+                                          ((float)(by * kBlockSize + ly) + 0.5f) * _voxelSize,
+                                          ((float)(bz * kBlockSize + lz) + 0.5f) * _voxelSize);
+            for (int lx = 0; lx < kBlockSize; ++lx, p.x += m[0] * _voxelSize,
+                                                    p.y += m[4] * _voxelSize,
+                                                    p.z -= m[8] * _voxelSize) {
+                if (p.z < 0.05f) continue;
+                const float fpx = map.fx * p.x / p.z + map.cx + 0.5f;
+                const float fpy = -map.fy * p.y / p.z + map.cy + 0.5f;
+                if (!(fpx >= 0.0f && fpx < map.width && fpy >= 0.0f && fpy < map.height)) continue;
+                const int px = (int)fpx, py = (int)fpy;
+
+                const float depth = map.depth[(size_t)py * map.width + px];
+                if (!(depth > 0.0f) || depth - p.z < -_truncation) continue;   // NaN too
+                // Along the ray, not the optical axis, as the sampled path measures it.
+                float sdf = (depth - p.z) * p.magnitude() / p.z;
+                if (sdf < -_truncation) continue;
+                // Nothing is fused past maxDepth, but seeing that far still clears what is nearer: well
+                // nearer, as depth gets less exact with range and a hole here may not be filled again.
+                if (depth > view.maxDepth
+                    && (sdf <= _truncation || p.z > std::min(view.maxDepth, 0.7f * depth))) continue;
+
+                Voxel &voxel = block->voxels[voxelIndex(lx, ly, lz)];
+                float w = view.weightAt(px, py);
+                if (sdf > _truncation) {
+                    if (voxel.weight <= 0.0f || voxel.sdf >= _truncation) continue;   // already empty
+                    sdf = _truncation;
+                    w *= kFreeSpaceWeight;
+                }
+                const float newWeight = voxel.weight + w;
+                voxel.sdf = (voxel.sdf * voxel.weight + sdf * w) / newWeight;
+                voxel.weight = std::min(newWeight, kMaxWeight);
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+void VROTSDFVolume::integrate(const VROARDepthMap &map, float maxDepth) {
+    if (map.width <= 0 || map.height <= 0 || map.fx <= 0.0f || map.fy <= 0.0f
+        || map.depth.size() < (size_t)map.width * map.height
+        || (!map.confidence.empty()
+            && (map.confidenceWidth <= 0 || map.confidenceHeight <= 0
+                || map.confidence.size() < (size_t)map.confidenceWidth * map.confidenceHeight))) return;
+    ++_frameCounter;
+
+    const float *m = map.cameraToWorld.getArray();
+    const DepthView view = { map, maxDepth, m };
+    const float blockEdge = _voxelSize * kBlockSize;
+
+    // The blocks the surface passes through. At maxDepth neighbouring rays are half a block apart.
+    std::unordered_set<uint64_t> surface;
+    const int step = std::max(1, (int)(0.5f * blockEdge * std::min(map.fx, map.fy) / std::max(maxDepth, 0.1f)));
+    uint64_t lastKey = 0;
+    for (int py = 0; py < map.height; py += step) {
+        for (int px = 0; px < map.width; px += step) {
+            const float depth = view.depthAt(px, py);
+            if (depth <= 0.0f) continue;
+            const float rx = (px - map.cx) / map.fx, ry = -(py - map.cy) / map.fy;
+            const VROVector3f ray(m[0] * rx + m[4] * ry - m[8],
+                                  m[1] * rx + m[5] * ry - m[9],
+                                  m[2] * rx + m[6] * ry - m[10]);
+            for (int i = -2; i <= 2; ++i) {
+                const float t = depth + _truncation * 0.5f * i;
+                const uint64_t key = blockKey(floorToInt((m[12] + ray.x * t) / blockEdge),
+                                              floorToInt((m[13] + ray.y * t) / blockEdge),
+                                              floorToInt((m[14] + ray.z * t) / blockEdge));
+                if (key != lastKey || surface.empty()) surface.insert(key);
+                lastKey = key;
+            }
+        }
+    }
+
+    const float radius = blockEdge * 0.87f;   // half the diagonal
+    int bx, by, bz;
+    for (auto &entry : _blocks) {
+        unpackKey(entry.first, &bx, &by, &bz);
+        const VROVector3f centre = view.toCamera((bx + 0.5f) * blockEdge, (by + 0.5f) * blockEdge,
+                                                 (bz + 0.5f) * blockEdge);
+        if (!view.mayContain(centre, radius) || surface.count(entry.first)) continue;
+        if (integrateBlock(view, bx, by, bz, entry.second.get())) {
+            _dirtyBlocks.insert(entry.first);
+            _dirty = true;
+        }
+    }
+    for (uint64_t key : surface) {
+        unpackKey(key, &bx, &by, &bz);
+        if (integrateBlock(view, bx, by, bz, touchBlock(key))) _dirty = true;
     }
 
     evictIfNeeded();
@@ -163,15 +328,14 @@ void VROTSDFVolume::evictIfNeeded() {
     std::partial_sort(byAge.begin(), byAge.begin() + excess, byAge.end());
     for (size_t i = 0; i < excess; ++i) {
         _blocks.erase(byAge[i].second);
-        // Its cells no longer have voxels behind them, so they have to be reconsidered rather
-        // than left in the cache describing a surface that was dropped.
+        // Its neighbours' cells no longer have those voxels behind them, so they have to be
+        // reconsidered rather than left in the cache describing a surface that was dropped.
         _dirtyBlocks.insert(byAge[i].second);
     }
 }
 
 void VROTSDFVolume::reset() {
     _blocks.clear();
-    _cells.clear();
     _dirtyBlocks.clear();
     _frameCounter = 0;
     _dirty = true;
@@ -195,46 +359,62 @@ void VROTSDFVolume::remeshBlock(int bx, int by, int bz) {
     // A cell reads the voxels at its corner and one past it on each axis, so a voxel in this block
     // can be read by a cell that starts in the block before it. Recomputing from one short of the
     // origin covers that overlap; without it a changed block leaves a seam along its low faces.
-    const int x0 = bx * kBlockSize - 1, x1 = bx * kBlockSize + kBlockSize;
-    const int y0 = by * kBlockSize - 1, y1 = by * kBlockSize + kBlockSize;
-    const int z0 = bz * kBlockSize - 1, z1 = bz * kBlockSize + kBlockSize;
+    const int x0 = bx * kBlockSize - 1, y0 = by * kBlockSize - 1, z0 = bz * kBlockSize - 1;
+    const int last = kBlockSize - 1;
 
-    // Those cells read only this block and its neighbours, so look the 27 up once.
-    const Block *blocks[3][3][3];
+    // Copy every voxel those cells read, one past the block on each side, so that a cell looks up
+    // no blocks.
+    constexpr int kSide = kBlockSize + 2;
+    enum : uint8_t { kUnseen = 0, kInside = 1, kOutside = 2 };
+    Block *blocks[3][3][3];
+    float sdfs[kSide * kSide * kSide];
+    float weights[kSide * kSide * kSide];
+    uint8_t states[kSide * kSide * kSide];
     for (int z = 0; z < 3; ++z) {
     for (int y = 0; y < 3; ++y) {
     for (int x = 0; x < 3; ++x) {
         auto it = _blocks.find(blockKey(bx + x - 1, by + y - 1, bz + z - 1));
         blocks[z][y][x] = (it == _blocks.end()) ? nullptr : it->second.get();
     }}}
-    auto voxelAt = [&](int gx, int gy, int gz) -> const Voxel * {
-        const int x = gx - (bx - 1) * kBlockSize;
-        const int y = gy - (by - 1) * kBlockSize;
-        const int z = gz - (bz - 1) * kBlockSize;
-        const Block *block = blocks[z / kBlockSize][y / kBlockSize][x / kBlockSize];
-        if (!block) return nullptr;
-        return &block->voxels[voxelIndex(x % kBlockSize, y % kBlockSize, z % kBlockSize)];
-    };
+    auto blockOf = [](int i) { return (i + last) / kBlockSize; };   // of 0 to kSide - 1, as an index into blocks
+    for (int z = 0, i = 0; z < kSide; ++z) {
+    for (int y = 0; y < kSide; ++y) {
+    for (int x = 0; x < kSide; ++x, ++i) {
+        const Block *block = blocks[blockOf(z)][blockOf(y)][blockOf(x)];
+        const Voxel voxel = block ? block->voxels[voxelIndex((x + last) & last, (y + last) & last, (z + last) & last)]
+                                  : Voxel();
+        sdfs[i] = voxel.sdf;
+        weights[i] = voxel.weight;
+        states[i] = voxel.weight <= 0.0f ? kUnseen : voxel.sdf < 0.0f ? kInside : kOutside;
+    }}}
 
-    for (int gz = z0; gz < z1; ++gz) {
-    for (int gy = y0; gy < y1; ++gy) {
-    for (int gx = x0; gx < x1; ++gx) {
-        const uint64_t key = cellKey(gx, gy, gz);
+    for (int z = 0; z <= kBlockSize; ++z) {
+    for (int y = 0; y <= kBlockSize; ++y) {
+    for (int x = 0; x <= kBlockSize; ++x) {
         ++_lastRemeshedCells;
+        Block *owner = blocks[blockOf(z)][blockOf(y)][blockOf(x)];
+        if (!owner) continue;
+        const int cell = voxelIndex((x + last) & last, (y + last) & last, (z + last) & last);
+
+        int corners[8];
+        bool complete = true;
+        uint8_t sides = 0;
+        for (int c = 0; c < 8; ++c) {
+            corners[c] = ((z + kCorner[c][2]) * kSide + y + kCorner[c][1]) * kSide + x + kCorner[c][0];
+            complete = complete && states[corners[c]] != kUnseen;
+            sides |= states[corners[c]];
+        }
+        if (!complete || sides != (kInside | kOutside)) {
+            if (owner->surface) owner->surface->remove(cell);
+            continue;
+        }
 
         float sdf[8], wgt[8];
-        bool complete = true;
         for (int c = 0; c < 8; ++c) {
-            const Voxel *v = voxelAt(gx + kCorner[c][0], gy + kCorner[c][1], gz + kCorner[c][2]);
-            if (!v || v->weight <= 0.0f) { complete = false; break; }
-            sdf[c] = v->sdf;
-            wgt[c] = v->weight;
+            sdf[c] = sdfs[corners[c]];
+            wgt[c] = weights[corners[c]];
         }
-        if (!complete) { _cells.erase(key); continue; }
-
-        bool neg = false, pos = false;
-        for (int c = 0; c < 8; ++c) { (sdf[c] < 0.0f) ? neg = true : pos = true; }
-        if (!neg || !pos) { _cells.erase(key); continue; }
+        const int gx = x0 + x, gy = y0 + y, gz = z0 + z;
 
         // Average of the zero crossings on the edges that change sign. That average is what pulls
         // the vertex onto the surface instead of leaving it at the cell centre.
@@ -258,9 +438,9 @@ void VROTSDFVolume::remeshBlock(int bx, int by, int bz) {
             confidence += 0.5f * (wgt[a] + wgt[b]);
             ++crossings;
         }
-        if (crossings == 0) { _cells.erase(key); continue; }
 
         CellVertex cv;
+        cv.cell = (int16_t) cell;
         cv.position = sum.scale(1.0f / (float)crossings).scale(_voxelSize);
         // Normalised back out of the weight cap, so it reads like the per-sample confidences the
         // non-fused path produces.
@@ -269,7 +449,8 @@ void VROTSDFVolume::remeshBlock(int bx, int by, int bz) {
         for (int axis = 0; axis < 3; ++axis) {
             cv.crossesAxis[axis] = (sdf[0] < 0.0f) != (sdf[1 << axis] < 0.0f);
         }
-        _cells[key] = cv;
+        if (!owner->surface) owner->surface.reset(new Surface());
+        owner->surface->set(cv);
     }}}
 }
 
@@ -286,59 +467,82 @@ void VROTSDFVolume::extractSurface(std::vector<VROVector3f> *outVertices,
 
     // Only the blocks that moved since the last extraction, not the whole room.
     for (uint64_t key : _dirtyBlocks) {
-        const int bz = (int)((key        ) & ((1ull << 21) - 1)) - (1 << 20);
-        const int by = (int)((key >> 21  ) & ((1ull << 21) - 1)) - (1 << 20);
-        const int bx = (int)((key >> 42  ) & ((1ull << 21) - 1)) - (1 << 20);
+        int bx, by, bz;
+        unpackKey(key, &bx, &by, &bz);
         self->remeshBlock(bx, by, bz);
     }
     self->_dirtyBlocks.clear();
 
-    if (_cells.empty()) return;
-
-    // Index every cached cell, then join them across the edges that change sign.
-    outVertices->reserve(_cells.size());
-    outIndices->reserve(_cells.size() * 6);
-    for (auto &entry : self->_cells) {
-        entry.second.index = (int)outVertices->size();
-        outVertices->push_back(entry.second.position);
-        if (outConfidences) outConfidences->push_back(entry.second.confidence);
+    // Number every cached vertex, then join them across the edges that change sign.
+    size_t count = 0;
+    for (const auto &entry : _blocks) {
+        if (!entry.second->surface) continue;
+        entry.second->surface->firstVertex = (int) count;
+        count += entry.second->surface->vertices.size();
+    }
+    outVertices->reserve(count);
+    if (outConfidences) outConfidences->reserve(count);
+    outIndices->reserve(count * 6);
+    for (const auto &entry : _blocks) {
+        if (!entry.second->surface) continue;
+        for (const CellVertex &vertex : entry.second->surface->vertices) {
+            outVertices->push_back(vertex.position);
+            if (outConfidences) outConfidences->push_back(vertex.confidence);
+        }
     }
 
-    auto vertexOf = [&](int gx, int gy, int gz) -> int {
-        auto it = _cells.find(cellKey(gx, gy, gz));
-        return (it == _cells.end()) ? -1 : it->second.index;
-    };
+    for (const auto &entry : _blocks) {
+        const Surface *surface = entry.second->surface.get();
+        if (!surface || surface->vertices.empty()) continue;
 
-    for (const auto &entry : _cells) {
-        int gx, gy, gz;
-        unpackCell(entry.first, &gx, &gy, &gz);
+        // A quad reaches back one cell along two axes: into this block (1) or the one before it (0).
+        int bx, by, bz;
+        unpackKey(entry.first, &bx, &by, &bz);
+        const Surface *surfaces[2][2][2];
+        for (int i = 0; i < 8; ++i) {
+            const int x = i & 1, y = (i >> 1) & 1, z = i >> 2;
+            auto it = (i == 7) ? _blocks.end() : _blocks.find(blockKey(bx + x - 1, by + y - 1, bz + z - 1));
+            surfaces[z][y][x] = (i == 7) ? surface : (it == _blocks.end()) ? nullptr : it->second->surface.get();
+        }
+        auto vertexOf = [&](int x, int y, int z) -> int {
+            const Surface *owner = surfaces[z >= 0][y >= 0][x >= 0];
+            const int last = kBlockSize - 1;   // -1 wraps to it, in the block before
+            const int slot = owner ? owner->slots[voxelIndex(x & last, y & last, z & last)] : -1;
+            return slot < 0 ? -1 : owner->firstVertex + slot;
+        };
 
-        for (int axis = 0; axis < 3; ++axis) {
-            if (!entry.second.crossesAxis[axis]) continue;
+        for (const CellVertex &vertex : surface->vertices) {
+            const int x = vertex.cell % kBlockSize;
+            const int y = vertex.cell / kBlockSize % kBlockSize;
+            const int z = vertex.cell / (kBlockSize * kBlockSize);
 
-            // The four cells sharing this edge are the ones offset back along the other two axes.
-            const int a = (axis + 1) % 3, b = (axis + 2) % 3;
-            int off[4][3] = {{0,0,0},{0,0,0},{0,0,0},{0,0,0}};
-            off[1][a] = -1;
-            off[2][a] = -1; off[2][b] = -1;
-            off[3][b] = -1;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (!vertex.crossesAxis[axis]) continue;
 
-            int q[4];
-            bool complete = true;
-            for (int i = 0; i < 4; ++i) {
-                q[i] = vertexOf(gx + off[i][0], gy + off[i][1], gz + off[i][2]);
-                if (q[i] < 0) { complete = false; break; }
-            }
-            if (!complete) continue;
+                // The four cells sharing this edge are the ones offset back along the other two axes.
+                const int a = (axis + 1) % 3, b = (axis + 2) % 3;
+                int off[4][3] = {{0,0,0},{0,0,0},{0,0,0},{0,0,0}};
+                off[1][a] = -1;
+                off[2][a] = -1; off[2][b] = -1;
+                off[3][b] = -1;
 
-            // Wind so the normal points away from the surface's inside, which is the side where
-            // the sdf is negative.
-            if (entry.second.cornerInside) {
-                outIndices->push_back(q[0]); outIndices->push_back(q[1]); outIndices->push_back(q[2]);
-                outIndices->push_back(q[0]); outIndices->push_back(q[2]); outIndices->push_back(q[3]);
-            } else {
-                outIndices->push_back(q[0]); outIndices->push_back(q[2]); outIndices->push_back(q[1]);
-                outIndices->push_back(q[0]); outIndices->push_back(q[3]); outIndices->push_back(q[2]);
+                int q[4];
+                bool complete = true;
+                for (int i = 0; i < 4; ++i) {
+                    q[i] = vertexOf(x + off[i][0], y + off[i][1], z + off[i][2]);
+                    if (q[i] < 0) { complete = false; break; }
+                }
+                if (!complete) continue;
+
+                // Wind so the normal points away from the surface's inside, which is the side where
+                // the sdf is negative.
+                if (vertex.cornerInside) {
+                    outIndices->push_back(q[0]); outIndices->push_back(q[1]); outIndices->push_back(q[2]);
+                    outIndices->push_back(q[0]); outIndices->push_back(q[2]); outIndices->push_back(q[3]);
+                } else {
+                    outIndices->push_back(q[0]); outIndices->push_back(q[2]); outIndices->push_back(q[1]);
+                    outIndices->push_back(q[0]); outIndices->push_back(q[3]); outIndices->push_back(q[2]);
+                }
             }
         }
     }
