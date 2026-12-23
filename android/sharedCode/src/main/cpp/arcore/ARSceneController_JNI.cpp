@@ -2411,7 +2411,9 @@ VRO_METHOD(void, nativeSetWorldMeshConfig)(VRO_ARGS
                                       friction, restitution, collisionTag, debugDrawEnabled] {
         std::shared_ptr<VROARScene> scene = scene_w.lock();
         if (scene) {
-            VROWorldMeshConfig config;
+            // Not a default one: the fields missing here belong to nativeSetWorldMeshFusion, and
+            // resetting them for a moment would throw the fused room away.
+            VROWorldMeshConfig config = scene->getWorldMeshConfig();
             config.stride = stride;
             config.minConfidence = minConfidence;
             config.maxDepth = maxDepth;
