@@ -3095,6 +3095,10 @@ std::string VROARSessioniOS::rvGetVPSLocalizationJson() {
         VROMatrix4f renderPose = _vpsLocalizerRV->getRenderPose(cam);
         os << ",\"renderPose\":\"" << rvMatrixToCsv(renderPose) << "\"";
       }
+      VROMatrix4f worldFromMap;
+      if (converged && rvGetVPSWorldFromMap(worldFromMap)) {
+        os << ",\"worldFromMap\":\"" << rvMatrixToCsv(worldFromMap) << "\"";
+      }
       os << "}";
       return os.str();
     }
