@@ -72,12 +72,17 @@ cero), sin cambio de comportamiento visible.
 
 Shadow maps use MRT/depth targets, gated on `_mrtSupported` (GPU is not
 Adreno-330-or-older), independent of `EXT_color_buffer_float`. They are enabled
-in the demo scene and validated visually via a floor plane under the cube.
+for every web scene. A shadow appears only when a light with shadow casting
+enabled has been added.
 
 ## Status (Phase 1, task 4)
 
-- Demo scene (`VROSceneWeb`) now requests **shadows + HDR + bloom + PBR**.
+- `VROSceneWeb` requests **shadows + HDR + bloom + PBR** for every scene. It
+  starts with an empty scene; the cube demo is built only by
+  `viroBuildDemoCube()`.
 - On desktop Safari/Chrome, `EXT_color_buffer_float` is available → the full
-  HDR pipeline runs; the cube casts a shadow on the floor.
+  HDR pipeline runs. The cube demo adds no light, so its floor shows a shadow
+  only after a directional or spot light is added (`viroCreateLight`) with
+  shadow casting enabled (`viroSetLightCastsShadow`).
 - Degradation path is wired but should be validated on a device/browser that
   lacks the extension (rare on modern mobile — most support it).
