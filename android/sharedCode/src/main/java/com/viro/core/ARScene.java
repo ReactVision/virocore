@@ -2680,6 +2680,23 @@ public class ARScene extends Scene {
         return nativeRvSnapshotWorldMesh(mNativeRef, locationTransformCsv);
     }
 
+    /** Receives the serialized world mesh, or null if there is none yet. Called on a background thread. */
+    public interface RvWorldMeshSnapshotCallback {
+        void onSnapshot(byte[] bytes);
+    }
+
+    /**
+     * {@link #rvSnapshotWorldMesh} without blocking the caller. Simplifying a whole room can take
+     * half a second or more.
+     */
+    public void rvSnapshotWorldMeshAsync(String locationTransformCsv, RvWorldMeshSnapshotCallback callback) {
+        if (mNativeRef == 0) {
+            callback.onSnapshot(null);
+            return;
+        }
+        nativeRvSnapshotWorldMeshAsync(mNativeRef, locationTransformCsv, callback);
+    }
+
     /**
      * WS-C: reverse of {@link #rvSnapshotWorldMesh} — load a resolved mesh
      * snapshot and attach it for both physics collision and visual occlusion.
@@ -2904,6 +2921,8 @@ public class ARScene extends Scene {
     private native void nativeSetWorldMeshEnabled(long sceneControllerRef, boolean enabled);
     private native void nativeSetDepthCaptureEnabled(long sceneControllerRef, boolean enabled);
     private native byte[] nativeRvSnapshotWorldMesh(long sceneControllerRef, String locationTransformCsv);
+    private native void nativeRvSnapshotWorldMeshAsync(long sceneControllerRef, String locationTransformCsv,
+                                                       RvWorldMeshSnapshotCallback callback);
     private native boolean nativeRvLoadWorldMesh(long sceneControllerRef, byte[] meshBytes, String resolvedTransformCsv);
     private native void nativeResetWorldMesh(long sceneControllerRef);
     private native void nativeSetWorldMeshFusion(long sceneControllerRef, boolean accumulate, float voxelSize, int maxMemoryMB);

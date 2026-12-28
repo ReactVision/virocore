@@ -588,7 +588,7 @@ private:
      These methods sync Viro anchors (representing ARCore *trackables*) with their corresponding
      ARCore objects. The ARCore objects contain all the updated information.
      */
-    void syncPlaneWithARCore(std::shared_ptr<VROARPlaneAnchor> plane, arcore::Plane *planeAR);
+    void syncPlaneWithARCore(std::shared_ptr<VROARPlaneAnchor> plane, arcore::Plane *planeAR, bool isNew);
     void syncImageAnchorWithARCore(std::shared_ptr<VROARImageAnchor> imageAnchor,
                                    arcore::AugmentedImage *imageAR);
 
@@ -634,7 +634,21 @@ private:
      */
     std::shared_ptr<VROTexture> _depthTexture;
     std::vector<float> _depthFloatBuffer; // Reusable buffer for depth conversion
-    void updateDepthTexture();
+    bool updateDepthTexture();   // false when ARCore has no depth, or gives an image without any
+
+    /*
+     After losing and regaining tracking, ARCore can go on without depth until the session ends.
+     Turning depth off for a while brings it back. Pausing the session does too, but loses tracking.
+     */
+    void checkDepthStall(bool hasDepth);
+    void restartStalledDepth();
+    bool _depthRestartDue = false;
+    bool _depthLost = false;
+    VROVector3f _depthLastPosition;
+    float _depthMoved = 0;
+    double _depthMovedTimeMs = 0;   // when the camera had moved enough to expect depth again
+    int _depthRestarts = 0;         // since the last depth
+    double _depthOnTimeMs = 0;      // when to turn depth on again, 0 if it is on
 
     /*
      Semantic label texture (R8, per-pixel label 0-11).

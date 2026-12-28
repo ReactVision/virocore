@@ -24,6 +24,7 @@ FLAGS=(-std=c++17 -x objective-c++ -Wno-argument-outside-range -I"$RENDERER" -I"
 SOURCES=(
   "$RENDERER/VROARWorldMesh.cpp"
   "$RENDERER/VROTSDFVolume.cpp"
+  "$RENDERER/VROMeshSimplifier.cpp"
   "$RENDERER/VROARDepthMesh.cpp"
   "$RENDERER/VROVector3f.cpp"
   "$RENDERER/VROVector4f.cpp"

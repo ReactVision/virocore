@@ -134,7 +134,9 @@ void VROModelIOUtil::retrieveResourceAsync(std::string resource, VROResourceType
         // DEBUG: BundledResource path retrieval
         bool temp;
         std::string path = VROPlatformCopyResourceToFile(resource, &temp);
-        onSuccess(path, temp);
+        // Every copy of a resource goes to one path, which another load may still be reading, so
+        // it is not the caller's to delete.
+        onSuccess(path, false);
     }
     else if (type == VROResourceType::URL) {
         // DEBUG: URL download starting
@@ -160,7 +162,8 @@ std::string VROModelIOUtil::retrieveResource(std::string resource, VROResourceTy
     *isTemp = false;
     
     if (type == VROResourceType::BundledResource) {
-        path = VROPlatformCopyResourceToFile(resource, isTemp);
+        bool temp;   // see retrieveResourceAsync()
+        path = VROPlatformCopyResourceToFile(resource, &temp);
         *success = true;
     }
     else if (type == VROResourceType::URL) {

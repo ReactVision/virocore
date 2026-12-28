@@ -897,6 +897,19 @@ std::pair<std::string, int> VROPlatformFindFont(std::string typeface, bool isIta
     return std::make_pair(path, index);
 }
 
+// An image of a bitmap that nothing else uses. It is recycled, or its pixels would take up memory
+// beside the image's copy of them until Java collects it.
+static std::shared_ptr<VROImage> VROPlatformTakeBitmap(jobject jbitmap, VROTextureInternalFormat format) {
+    JNIEnv *env;
+    getJNIEnv(&env);
+
+    jobject bitmap = env->NewLocalRef(jbitmap);   // the image deletes the reference it is given
+    std::shared_ptr<VROImage> image = std::make_shared<VROImageAndroid>(jbitmap, format);
+    VROPlatformCallHostFunction(bitmap, "recycle", "()V");
+    env->DeleteLocalRef(bitmap);
+    return image;
+}
+
 std::shared_ptr<VROImage> VROPlatformLoadImageFromFile(std::string filename,
                                                        VROTextureInternalFormat format) {
     jobject bitmap = VROPlatformLoadBitmapFromFile(filename, format);
@@ -904,7 +917,7 @@ std::shared_ptr<VROImage> VROPlatformLoadImageFromFile(std::string filename,
         return {};
     }
 
-    return std::make_shared<VROImageAndroid>(bitmap, format);
+    return VROPlatformTakeBitmap(bitmap, format);
 }
 
 std::shared_ptr<VROImage> VROPlatformLoadImageFromAsset(std::string asset,
@@ -913,7 +926,7 @@ std::shared_ptr<VROImage> VROPlatformLoadImageFromAsset(std::string asset,
     if (bitmap == nullptr) {
         return {};
     }
-    return std::make_shared<VROImageAndroid>(bitmap, format);
+    return VROPlatformTakeBitmap(bitmap, format);
 }
 
 jobject VROPlatformLoadBitmapFromAsset(std::string asset, VROTextureInternalFormat format) {
@@ -982,7 +995,7 @@ std::shared_ptr<VROImage> VROPlatformLoadImageWithBufferedData(const std::vector
         return nullptr;
     }
 
-    return std::make_shared<VROImageAndroid>(jbitmap, format);
+    return VROPlatformTakeBitmap(jbitmap, format);
 }
 
 VROTextureFormat VROPlatformGetBitmapFormat(jobject jbitmap) {

@@ -278,8 +278,6 @@ public class PlatformUtil {
 
     // Accessed by Native code (VROPlatformUtil.cpp)
     public String downloadURLToTempFile(String url) throws IOException {
-        File file = File.createTempFile("Viro", "tmp");
-
         // If the URL begins with file:///android_asset, then copy the asset
         // to file.
         if (url.startsWith(ASSET_URL_PREFIX)) {
@@ -287,8 +285,11 @@ public class PlatformUtil {
             return copyAssetToFile(url.substring(ASSET_URL_PREFIX.length() + 1));
         }
 
+        File file = File.createTempFile("Viro", "tmp");
+        boolean downloaded = false;
         try {
             downloadURLSynchronous(url, file);
+            downloaded = true;
         }catch(UnknownHostException e) {
             Log.w(TAG, "Unknown host at URL [" + url + "], download failed");
             return null;
@@ -301,6 +302,10 @@ public class PlatformUtil {
         }catch(Exception e) {
             Log.w(TAG, "Unknown error downloading file at URL [" + url + "]", e);
             return null;
+        }finally {
+            if (!downloaded) {
+                file.delete();
+            }
         }
 
         return file.getAbsolutePath();
@@ -335,15 +340,22 @@ public class PlatformUtil {
     }
 
     public void writeResourceToFile(String resourceId, File outputFile) throws IOException {
+        // Every load of a resource writes to the same outputFile, which another load may be reading:
+        // the finished copy replaces it in one step, and that reader keeps the one it opened.
+        File copy = File.createTempFile("Viro", "tmp", outputFile.getParentFile());
         InputStream in = null;
         FileOutputStream out = null;
 
         try {
             int id = Integer.valueOf(resourceId);
             in = mContext.getResources().openRawResource(id);
-            out = new FileOutputStream(outputFile);
+            out = new FileOutputStream(copy);
 
             transfer(in, out);
+            out.close();
+            if (!copy.renameTo(outputFile)) {
+                throw new IOException("Failed to move resource " + resourceId + " to " + outputFile);
+            }
         } finally {
             if (in != null) {
                 in.close();
@@ -351,6 +363,7 @@ public class PlatformUtil {
             if (out != null) {
                 out.close();
             }
+            copy.delete();
         }
     }
 
