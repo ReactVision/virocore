@@ -62,38 +62,12 @@ void VROTSDFVolume::unpackCell(uint64_t key, int *gx, int *gy, int *gz) {
     *gx = (int)((key >> 42  ) & mask) - (1 << 20);
 }
 
-VROTSDFVolume::Voxel *VROTSDFVolume::voxelAt(int gx, int gy, int gz, bool create) {
-    const int bx = floorDiv(gx, kBlockSize);
-    const int by = floorDiv(gy, kBlockSize);
-    const int bz = floorDiv(gz, kBlockSize);
-    const uint64_t key = blockKey(bx, by, bz);
-
-    auto it = _blocks.find(key);
-    if (it == _blocks.end()) {
-        if (!create) return nullptr;
-        auto inserted = _blocks.emplace(key, std::unique_ptr<Block>(new Block()));
-        it = inserted.first;
-    }
-    it->second->lastTouched = _frameCounter;
-
-    const int lx = floorMod(gx, kBlockSize);
-    const int ly = floorMod(gy, kBlockSize);
-    const int lz = floorMod(gz, kBlockSize);
-    return &it->second->voxels[(lz * kBlockSize + ly) * kBlockSize + lx];
-}
-
-const VROTSDFVolume::Voxel *VROTSDFVolume::voxelAt(int gx, int gy, int gz) const {
-    const int bx = floorDiv(gx, kBlockSize);
-    const int by = floorDiv(gy, kBlockSize);
-    const int bz = floorDiv(gz, kBlockSize);
-
-    auto it = _blocks.find(blockKey(bx, by, bz));
-    if (it == _blocks.end()) return nullptr;
-
-    const int lx = floorMod(gx, kBlockSize);
-    const int ly = floorMod(gy, kBlockSize);
-    const int lz = floorMod(gz, kBlockSize);
-    return &it->second->voxels[(lz * kBlockSize + ly) * kBlockSize + lx];
+VROTSDFVolume::Block *VROTSDFVolume::touchBlock(uint64_t key) {
+    std::unique_ptr<Block> &block = _blocks[key];
+    if (!block) block.reset(new Block());
+    block->lastTouched = _frameCounter;
+    _dirtyBlocks.insert(key);
+    return block.get();
 }
 
 void VROTSDFVolume::integrate(const std::vector<VROVector3f> &points,
@@ -104,6 +78,10 @@ void VROTSDFVolume::integrate(const std::vector<VROVector3f> &points,
 
     // How far around a sample to touch: the truncation, in voxels.
     const int reach = std::max(1, (int)std::ceil(_truncation / _voxelSize));
+
+    // Consecutive voxels mostly share a block, so the last one is kept rather than looked up again.
+    uint64_t blockInHandKey = 0;
+    Block *blockInHand = nullptr;
 
     for (size_t i = 0; i < points.size(); ++i) {
         const VROVector3f &p = points[i];
@@ -147,11 +125,16 @@ void VROTSDFVolume::integrate(const std::vector<VROVector3f> &points,
                     const VROVector3f onRay = cameraPosition.add(ray.scale(t));
                     if (centre.subtract(onRay).magnitude() > _voxelSize) continue;
 
-                    Voxel *v = voxelAt(gx, gy, gz, true);
-                    if (!v) continue;
-                    _dirtyBlocks.insert(blockKey(floorDiv(gx, kBlockSize),
-                                                 floorDiv(gy, kBlockSize),
-                                                 floorDiv(gz, kBlockSize)));
+                    const uint64_t key = blockKey(floorDiv(gx, kBlockSize),
+                                                  floorDiv(gy, kBlockSize),
+                                                  floorDiv(gz, kBlockSize));
+                    if (!blockInHand || key != blockInHandKey) {
+                        blockInHand = touchBlock(key);
+                        blockInHandKey = key;
+                    }
+                    Voxel *v = &blockInHand->voxels[voxelIndex(floorMod(gx, kBlockSize),
+                                                               floorMod(gy, kBlockSize),
+                                                               floorMod(gz, kBlockSize))];
 
                     const float newWeight = v->weight + w;
                     v->sdf = (v->sdf * v->weight + sdf * w) / newWeight;
@@ -216,6 +199,23 @@ void VROTSDFVolume::remeshBlock(int bx, int by, int bz) {
     const int y0 = by * kBlockSize - 1, y1 = by * kBlockSize + kBlockSize;
     const int z0 = bz * kBlockSize - 1, z1 = bz * kBlockSize + kBlockSize;
 
+    // Those cells read only this block and its neighbours, so look the 27 up once.
+    const Block *blocks[3][3][3];
+    for (int z = 0; z < 3; ++z) {
+    for (int y = 0; y < 3; ++y) {
+    for (int x = 0; x < 3; ++x) {
+        auto it = _blocks.find(blockKey(bx + x - 1, by + y - 1, bz + z - 1));
+        blocks[z][y][x] = (it == _blocks.end()) ? nullptr : it->second.get();
+    }}}
+    auto voxelAt = [&](int gx, int gy, int gz) -> const Voxel * {
+        const int x = gx - (bx - 1) * kBlockSize;
+        const int y = gy - (by - 1) * kBlockSize;
+        const int z = gz - (bz - 1) * kBlockSize;
+        const Block *block = blocks[z / kBlockSize][y / kBlockSize][x / kBlockSize];
+        if (!block) return nullptr;
+        return &block->voxels[voxelIndex(x % kBlockSize, y % kBlockSize, z % kBlockSize)];
+    };
+
     for (int gz = z0; gz < z1; ++gz) {
     for (int gy = y0; gy < y1; ++gy) {
     for (int gx = x0; gx < x1; ++gx) {
@@ -265,6 +265,10 @@ void VROTSDFVolume::remeshBlock(int bx, int by, int bz) {
         // Normalised back out of the weight cap, so it reads like the per-sample confidences the
         // non-fused path produces.
         cv.confidence = std::min(1.0f, confidence / (float)crossings / 8.0f);
+        cv.cornerInside = sdf[0] < 0.0f;
+        for (int axis = 0; axis < 3; ++axis) {
+            cv.crossesAxis[axis] = (sdf[0] < 0.0f) != (sdf[1 << axis] < 0.0f);
+        }
         _cells[key] = cv;
     }}}
 }
@@ -292,34 +296,25 @@ void VROTSDFVolume::extractSurface(std::vector<VROVector3f> *outVertices,
     if (_cells.empty()) return;
 
     // Index every cached cell, then join them across the edges that change sign.
-    std::unordered_map<uint64_t, int> index;
-    index.reserve(_cells.size() * 2);
     outVertices->reserve(_cells.size());
-    for (const auto &entry : _cells) {
-        index[entry.first] = (int)outVertices->size();
+    outIndices->reserve(_cells.size() * 6);
+    for (auto &entry : self->_cells) {
+        entry.second.index = (int)outVertices->size();
         outVertices->push_back(entry.second.position);
         if (outConfidences) outConfidences->push_back(entry.second.confidence);
     }
 
     auto vertexOf = [&](int gx, int gy, int gz) -> int {
-        auto it = index.find(cellKey(gx, gy, gz));
-        return (it == index.end()) ? -1 : it->second;
+        auto it = _cells.find(cellKey(gx, gy, gz));
+        return (it == _cells.end()) ? -1 : it->second.index;
     };
 
     for (const auto &entry : _cells) {
         int gx, gy, gz;
         unpackCell(entry.first, &gx, &gy, &gz);
 
-        const Voxel *v0 = voxelAt(gx, gy, gz);
-        if (!v0 || v0->weight <= 0.0f) continue;
-
         for (int axis = 0; axis < 3; ++axis) {
-            const int nx = gx + (axis == 0 ? 1 : 0);
-            const int ny = gy + (axis == 1 ? 1 : 0);
-            const int nz = gz + (axis == 2 ? 1 : 0);
-            const Voxel *v1 = voxelAt(nx, ny, nz);
-            if (!v1 || v1->weight <= 0.0f) continue;
-            if ((v0->sdf < 0.0f) == (v1->sdf < 0.0f)) continue;
+            if (!entry.second.crossesAxis[axis]) continue;
 
             // The four cells sharing this edge are the ones offset back along the other two axes.
             const int a = (axis + 1) % 3, b = (axis + 2) % 3;
@@ -338,8 +333,7 @@ void VROTSDFVolume::extractSurface(std::vector<VROVector3f> *outVertices,
 
             // Wind so the normal points away from the surface's inside, which is the side where
             // the sdf is negative.
-            const bool flip = (v0->sdf < 0.0f);
-            if (flip) {
+            if (entry.second.cornerInside) {
                 outIndices->push_back(q[0]); outIndices->push_back(q[1]); outIndices->push_back(q[2]);
                 outIndices->push_back(q[0]); outIndices->push_back(q[2]); outIndices->push_back(q[3]);
             } else {

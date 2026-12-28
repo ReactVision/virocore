@@ -30,39 +30,67 @@
 #include "VROMaterial.h"
 
 VROPencil::~VROPencil() {
-    _paths.clear();
 }
 
 void VROPencil::draw(VROVector3f from, VROVector3f to) {
-    std::vector<VROVector3f> pathTot;
-    pathTot.push_back(from);
-    pathTot.push_back(to);
-    _paths.push_back(pathTot);
+    const int first = (int) _points.size();
+    _points.push_back(from);
+    _points.push_back(to);
+    _segments.push_back({ first, first + 1 });
+}
+
+void VROPencil::draw(std::shared_ptr<const VROPolylineSegments> lines) {
+    if (lines) {
+        _lineSets.push_back(lines);
+    }
 }
 
 void VROPencil::clear() {
-    _paths.clear();
+    _points.clear();
+    _segments.clear();
+    _lineSets.clear();
 }
 
 void VROPencil::render(const VRORenderContext &context, std::shared_ptr<VRODriver> &driver) {
-    if (_paths.size() == 0) {
+    if (!_material) {
+        _material = std::make_shared<VROMaterial>();
+        _material->getDiffuse().setColor({1.0, 0, 0, 1.0});
+        _material->setCullMode(VROCullMode::None);
+        _material->setLightingModel(VROLightingModel::Constant);
+        _material->setWritesToDepthBuffer(false);
+        _material->setReadsFromDepthBuffer(_depthTestEnabled);
+    }
+    if (_material->getReadsFromDepthBuffer() != _depthTestEnabled) {
+        _material->setReadsFromDepthBuffer(_depthTestEnabled);
+    }
+
+    std::vector<std::shared_ptr<VROPolyline>> polylines;
+
+    // Swapping the map releases every set that was not drawn this time.
+    std::map<std::shared_ptr<const VROPolylineSegments>, std::shared_ptr<VROPolyline>> lineSetPolylines;
+    for (const std::shared_ptr<const VROPolylineSegments> &lines : _lineSets) {
+        std::shared_ptr<VROPolyline> polyline = _lineSetPolylines[lines];
+        if (!polyline || polyline->getThickness() != _brushThickness) {
+            polyline = VROPolyline::createPolyline(*lines, _brushThickness);
+            polyline->setMaterials({ _material });
+        }
+        lineSetPolylines[lines] = polyline;
+        polylines.push_back(polyline);
+    }
+    _lineSetPolylines.swap(lineSetPolylines);
+
+    if (!_segments.empty()) {
+        polylines.push_back(VROPolyline::createPolyline(VROPolylineSegments(_points, _segments), _brushThickness));
+        polylines.back()->setMaterials({ _material });
+    }
+    if (polylines.empty()) {
         return;
     }
 
-    std::shared_ptr<VROMaterial> pencilMaterial = std::make_shared<VROMaterial>();
-    pencilMaterial->getDiffuse().setColor({1.0, 0, 0, 1.0});
-    pencilMaterial->setCullMode(VROCullMode::None);
-    pencilMaterial->setLightingModel(VROLightingModel::Constant);
-    pencilMaterial->setWritesToDepthBuffer(false);
-    pencilMaterial->setReadsFromDepthBuffer(_depthTestEnabled);
-    pencilMaterial->bindShader(0, {}, context, driver);
-    pencilMaterial->bindProperties(driver);
-
-    std::shared_ptr<VROPolyline> line = VROPolyline::createPolyline(_paths, _brushThickness);
-    line->setMaterials({ pencilMaterial });
-
-    pencilMaterial->bindShader(0, {}, context, driver);
-    pencilMaterial->bindProperties(driver);
-    line->render(0, pencilMaterial, VROMatrix4f::identity(), VROMatrix4f::identity(),
-                 1.0, context, driver);
+    _material->bindShader(0, {}, context, driver);
+    _material->bindProperties(driver);
+    for (const std::shared_ptr<VROPolyline> &polyline : polylines) {
+        polyline->render(0, _material, VROMatrix4f::identity(), VROMatrix4f::identity(),
+                         1.0, context, driver);
+    }
 }

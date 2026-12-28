@@ -10,6 +10,7 @@
 #include "VROMaterial.h"
 #include "VRONode.h"
 #include "VROPencil.h"
+#include "VROPolyline.h"
 #include "VROScene.h"
 #include "VROPhysicsShape.h"
 #include "VROPhysicsWorld.h"
@@ -24,7 +25,8 @@ VROMaterial::VROMaterial() : VROThreadRestricted(VROThreadName::Renderer) {}
 void VROMaterial::updateSubstrate() {}
 VRONode::VRONode() : VROThreadRestricted(VROThreadName::Renderer) {}
 void VRONode::addChildNode(std::shared_ptr<VRONode>) {}
-void VROPencil::draw(VROVector3f, VROVector3f) {}
+void VROPencil::draw(std::shared_ptr<const VROPolylineSegments>) {}
+VROPolylineSegments::VROPolylineSegments(const std::vector<VROVector3f>&, const std::vector<std::pair<int, int>>&) {}
 VROPhysicsShape::VROPhysicsShape(const std::vector<VROVector3f>&, const std::vector<int>&) {}
 btCollisionShape *VROPhysicsShape::getBulletShape() { return nullptr; }
 void VROPhysicsWorld::addRigidBody(btRigidBody*) {}

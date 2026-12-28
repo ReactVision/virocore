@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## Unreleased
+
+### Changed
+
+- **The world mesh's physics body stays in the world until its replacement is built (`VROARWorldMesh`).** It used to be removed as soon as a new mesh arrived, so nothing was there to collide with while the next one was built.
+
+### Fixed
+
+- **The world mesh wireframe no longer slows the camera feed (`VROPencil`, `VROPolyline`, `VROARWorldMesh`).** With `debugDrawEnabled`, the line geometry of up to 6,000 edges was built and uploaded again on every frame, and each new mesh was simplified on the render thread. On a Pixel 6 Pro a room-sized mesh ran at about 5 frames a second. The wireframe is now built on a background thread and stays on the GPU until the mesh changes, and the same mesh runs at the camera's 30. A new mesh's lines show a few frames after the mesh itself. `VROPencil::draw` takes a set of lines (`VROPolylineSegments`) for this; single lines work as before.
+- **Fusing depth into the world mesh takes less time (`VROTSDFVolume`).** Every update put the whole surface together again from hash lookups: on a Pixel 6 Pro, 49 ms for a room of 73,000 vertices, now 16 ms. The mesh that comes out is identical.
+- **The world mesh's physics shape builds faster (`VROPhysicsShape`, `VROARWorldMesh`).** Bullet removed duplicate vertices by comparing each one with every earlier one, which collisions do not need. Simplifying the mesh for physics moves from the render thread to the background build.
+
 ## v3.6.0 — 22 December 2026
 
 ### Added

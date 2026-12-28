@@ -109,8 +109,10 @@ private:
        room, and keeps the hash a single integer. */
     static uint64_t blockKey(int bx, int by, int bz);
 
-    Voxel *voxelAt(int gx, int gy, int gz, bool create);
-    const Voxel *voxelAt(int gx, int gy, int gz) const;
+    static int voxelIndex(int lx, int ly, int lz) { return (lz * kBlockSize + ly) * kBlockSize + lx; }
+
+    /* The block to write into, created if need be and marked as changed this frame. */
+    Block *touchBlock(uint64_t key);
 
     /* Drops the least recently touched blocks until the count is within budget. */
     void evictIfNeeded();
@@ -126,6 +128,9 @@ private:
     struct CellVertex {
         VROVector3f position;
         float confidence = 0.0f;
+        bool cornerInside = false;                          // of the cell's minimum corner
+        bool crossesAxis[3] = { false, false, false };      // on the edges leaving that corner
+        int index = -1;                                     // vertex index, set by each extraction
     };
 
     /* Recomputes the cells that the given block can reach, into _cells. */
