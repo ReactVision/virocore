@@ -486,6 +486,15 @@ public class PlatformUtil {
         mApplicationHandler.post(getTaskRunnable(taskId));
     }
 
+    /**
+     * Native code calls the instance of the newest renderer. This gives the calls back to an older
+     * one that outlives it.
+     */
+    public void makeCurrent() {
+        nativeMakeCurrent();
+    }
+
+    private native void nativeMakeCurrent();
     private static native void runTask(int taskId);
 
     /**

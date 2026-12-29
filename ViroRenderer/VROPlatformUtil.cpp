@@ -616,6 +616,13 @@ void VROPlatformSetEnv(JNIEnv *env, jobject appContext, jobject assetManager, jo
     VROPlatformFlushTaskQueues();
 }
 
+static void VROPlatformSetPlatformUtil(JNIEnv *env, jobject platformUtil) {
+    std::lock_guard<std::mutex> lock(sEnvMutex);
+    if (sPlatformUtil && !env->IsSameObject(sPlatformUtil, platformUtil)) {
+        sPlatformUtil = env->NewGlobalRef(platformUtil);
+    }
+}
+
 void VROPlatformSetEnv(JNIEnv *env) {
     // If the VM was already set, then don't reset it.
     if (!sVM) {
@@ -1498,6 +1505,10 @@ void VROPlatformSetTrackingImageView(std::string filepath) {
 
         env->DeleteLocalRef(cls);
     });
+}
+
+void Java_com_viro_core_internal_PlatformUtil_nativeMakeCurrent(JNIEnv *env, jobject obj) {
+    VROPlatformSetPlatformUtil(env, obj);
 }
 
 void Java_com_viro_core_internal_PlatformUtil_runTask(JNIEnv *env, jclass clazz, VRO_INT taskId) {
