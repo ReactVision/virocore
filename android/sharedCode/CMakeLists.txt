@@ -162,6 +162,7 @@ add_library( # Sets the name of the library.
              ${VIRO_RENDERER_SRC}/VROPlatformUtil.cpp
              ${VIRO_RENDERER_SRC}/VROFBXLoader.cpp
              ${VIRO_RENDERER_SRC}/VROGLTFLoader.cpp
+             ${VIRO_RENDERER_SRC}/VROGLTFDraco.cpp
              ${VIRO_RENDERER_SRC}/VROModelIOUtil.cpp
              ${VIRO_RENDERER_SRC}/VROOBJLoader.cpp
              ${VIRO_RENDERER_SRC}/VROHDRLoader.cpp
@@ -431,6 +432,17 @@ set_target_properties( lib-protobuf
                        PROPERTIES IMPORTED_LOCATION
                        ${VIRO_ANDROID_LIBS}/${ANDROID_ABI}/libprotobuf-lite.a )
 
+# Draco is C++17, and only this file includes it. Built by scripts/build-draco.sh.
+set_source_files_properties( ${VIRO_RENDERER_SRC}/VROGLTFDraco.cpp
+                             PROPERTIES COMPILE_FLAGS
+                             "-std=c++17 -I${VIRO_RENDERER_SRC}/draco/include" )
+add_library( lib-draco
+             STATIC
+             IMPORTED )
+set_target_properties( lib-draco
+                       PROPERTIES IMPORTED_LOCATION
+                       ${VIRO_ANDROID_LIBS}/${ANDROID_ABI}/libdraco.a )
+
 add_library( lib-BulletCollision
              SHARED
              IMPORTED )
@@ -527,6 +539,7 @@ target_link_libraries( # Specifies the target library.
                        lib-gvr-audio
                        lib-freetype
                        lib-protobuf
+                       lib-draco
                        lib-BulletCollision
                        lib-BulletDynamics
                        lib-BulletSoftBody

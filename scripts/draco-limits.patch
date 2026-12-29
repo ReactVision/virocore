@@ -1,0 +1,27 @@
+--- a/src/draco/compression/entropy/rans_symbol_decoder.h
++++ b/src/draco/compression/entropy/rans_symbol_decoder.h
+@@ -82,6 +82,10 @@
+   if (num_symbols_ / 64 > buffer->remaining_size()) {
+     return false;
+   }
++  // Viro: the encoder writes at most 18 bit symbols (kMaxRawEncodingBitLength).
++  if (num_symbols_ > (1 << 18)) {
++    return false;
++  }
+   probability_table_.resize(num_symbols_);
+   if (num_symbols_ == 0) {
+     return true;
+--- a/src/draco/metadata/metadata_decoder.cc
++++ b/src/draco/metadata/metadata_decoder.cc
+@@ -111,6 +111,11 @@
+       // The decoded number of metadata items is unreasonably high.
+       return false;
+     }
++    // Viro: so is that number with the items still to be decoded.
++    if (static_cast<int64_t>(metadata_stack.size()) + num_sub_metadata >
++        buffer_->remaining_size()) {
++      return false;
++    }
+     for (uint32_t i = 0; i < num_sub_metadata; ++i) {
+       metadata_stack.push_back(
+           {metadata, nullptr, mp.parent_metadata ? mp.level + 1 : mp.level});

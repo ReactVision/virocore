@@ -435,7 +435,10 @@ public class Object3D extends Node {
      * @hide
      */
     void nodeDidFailOBJLoad(String error) {
-        if (!mDestroyed && mAsyncListener != null) {
+        if (mDestroyed) {
+            return;
+        }
+        if (mAsyncListener != null) {
             mAsyncListener.onObject3DFailed(error);
         }
 
