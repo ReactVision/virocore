@@ -559,11 +559,18 @@ void VROSceneRendererARCore::onSurfaceDestroyed() {
 
 void VROSceneRendererARCore::onPause() {
     _session->pause();
-    std::shared_ptr<VROSceneRendererARCore> shared = shared_from_this();
+    // onDestroy() may run before the render thread gets here, and resets both.
+    std::weak_ptr<VRORenderer> renderer_w = _renderer;
+    std::weak_ptr<VRODriverOpenGLAndroid> driver_w = _driver;
 
-    VROPlatformDispatchAsyncRenderer([shared] {
-        shared->_renderer->getInputController()->onPause();
-        shared->_driver->pause();
+    VROPlatformDispatchAsyncRenderer([renderer_w, driver_w] {
+        std::shared_ptr<VRORenderer> renderer = renderer_w.lock();
+        std::shared_ptr<VRODriverOpenGLAndroid> driver = driver_w.lock();
+        if (!renderer || !driver) {
+            return;
+        }
+        renderer->getInputController()->onPause();
+        driver->pause();
     });
 }
 
@@ -583,11 +590,18 @@ void VROSceneRendererARCore::onResume() {
         _session->run();
     }
 
-    std::shared_ptr<VROSceneRendererARCore> shared = shared_from_this();
+    // As in onPause(): both may be gone by then.
+    std::weak_ptr<VRORenderer> renderer_w = _renderer;
+    std::weak_ptr<VRODriverOpenGLAndroid> driver_w = _driver;
 
-    VROPlatformDispatchAsyncRenderer([shared] {
-        shared->_renderer->getInputController()->onResume();
-        shared->_driver->resume();
+    VROPlatformDispatchAsyncRenderer([renderer_w, driver_w] {
+        std::shared_ptr<VRORenderer> renderer = renderer_w.lock();
+        std::shared_ptr<VRODriverOpenGLAndroid> driver = driver_w.lock();
+        if (!renderer || !driver) {
+            return;
+        }
+        renderer->getInputController()->onResume();
+        driver->resume();
     });
 }
 
