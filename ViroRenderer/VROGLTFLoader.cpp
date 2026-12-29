@@ -324,6 +324,46 @@ int pointerTargetWidth(GLTFPointerTarget target) {
     }
 }
 
+bool hasAccessor(const tinygltf::Model &gModel, int index) {
+    return index >= 0 && index < (int) gModel.accessors.size();
+}
+
+/*
+ Whether count elements, read from a bufferView at an offset into it, all lie inside the bufferView and
+ its buffer. With wholeStride the last one is read as a full stride too.
+ */
+bool isInBuffer(const tinygltf::Model &gModel, int bufferView, size_t byteOffset, size_t elementSize,
+                size_t count, bool wholeStride = false) {
+    if (bufferView < 0 || bufferView >= (int) gModel.bufferViews.size()) {
+        return false;
+    }
+    const tinygltf::BufferView &view = gModel.bufferViews[bufferView];
+    if (view.buffer < 0 || view.buffer >= (int) gModel.buffers.size()) {
+        return false;
+    }
+    size_t bufferSize = gModel.buffers[view.buffer].data.size();
+    if (view.byteOffset > bufferSize || view.byteLength > bufferSize - view.byteOffset || byteOffset > view.byteLength) {
+        return false;
+    }
+    if (count == 0) {
+        return true;
+    }
+    size_t stride = view.byteStride != 0 ? view.byteStride : elementSize;
+    size_t lastSize = wholeStride ? stride : elementSize;
+    size_t available = view.byteLength - byteOffset;
+    return stride >= elementSize && lastSize <= available && count - 1 <= (available - lastSize) / stride;
+}
+
+// As above for a vertex attribute. A sparse one may have no bufferView; the size of those is capped, as
+// no data in the file backs the count.
+bool isAttributeReadable(const tinygltf::Model &gModel, const tinygltf::Accessor &accessor, size_t elementSize) {
+    const size_t kMaxZeroBytes = 256 * 1024 * 1024;
+    if (accessor.sparse.isSparse && accessor.bufferView < 0) {
+        return accessor.count <= kMaxZeroBytes / elementSize;
+    }
+    return isInBuffer(gModel, accessor.bufferView, accessor.byteOffset, elementSize, accessor.count);
+}
+
 /*
  Read an accessor as floats: float components as they are, normalized integers mapped
  to [0, 1] (or [-1, 1]), other integers as their value (a visibility track is 0 or 1).
@@ -354,20 +394,15 @@ bool readAccessorFloats(const tinygltf::Model &gModel, int accessorIndex, int wi
         case TINYGLTF_COMPONENT_TYPE_FLOAT:          componentSize = 4; break;
         default: return false;
     }
-    if (a.bufferView < 0 || a.bufferView >= (int) gModel.bufferViews.size() || a.sparse.isSparse) {
+    if (a.sparse.isSparse || a.count == 0 ||
+        !isInBuffer(gModel, a.bufferView, a.byteOffset, componentSize * components, a.count)) {
         // Pointer tracks are written dense; a sparse or view-less one is skipped.
         return false;
     }
     const tinygltf::BufferView &view = gModel.bufferViews[a.bufferView];
-    if (view.buffer < 0 || view.buffer >= (int) gModel.buffers.size()) {
-        return false;
-    }
     const tinygltf::Buffer &buffer = gModel.buffers[view.buffer];
     size_t stride = view.byteStride ? view.byteStride : (size_t) (componentSize * components);
     size_t start = view.byteOffset + a.byteOffset;
-    if (a.count == 0 || start + stride * (a.count - 1) + componentSize * components > buffer.data.size()) {
-        return false;
-    }
     out.resize(a.count * components);
     for (size_t i = 0; i < a.count; i++) {
         const unsigned char *element = buffer.data.data() + start + stride * i;
@@ -1004,9 +1039,11 @@ bool VROGLTFLoader::applySparseAccessorData(const tinygltf::Model &gModel,
     // Sparse indices/values bufferViews are required fields whenever sparse.isSparse is true,
     // but bounds-check them anyway rather than trusting the file — an out-of-range index here
     // is the same out-of-bounds vector::operator[] hazard this function exists to avoid.
-    if (sparse.indices.bufferView < 0 || sparse.indices.bufferView >= (int) gModel.bufferViews.size() ||
-        sparse.values.bufferView < 0 || sparse.values.bufferView >= (int) gModel.bufferViews.size()) {
-        perr("Sparse accessor references an out-of-range bufferView");
+    int indexSize = tinygltf::GetComponentSizeInBytes(sparse.indices.componentType);
+    if (indexSize <= 0 ||
+        !isInBuffer(gModel, sparse.indices.bufferView, sparse.indices.byteOffset, indexSize, sparse.count) ||
+        !isInBuffer(gModel, sparse.values.bufferView, sparse.values.byteOffset, elementSize, sparse.count)) {
+        perr("Sparse accessor references data outside its buffer");
         return false;
     }
 
@@ -1070,6 +1107,10 @@ bool VROGLTFLoader::materializeAccessorData(const tinygltf::Model &gModel,
         perr("Invalid element size when materializing GLTF accessor data");
         return false;
     }
+    if (!isAttributeReadable(gModel, accessor, elementSize)) {
+        perr("GLTF accessor references data outside its buffer");
+        return false;
+    }
     outputData.assign(accessor.count * elementSize, 0);
 
     // Copy the base data, if any. Per spec accessor.bufferView is legitimately -1 when the
@@ -1077,15 +1118,7 @@ bool VROGLTFLoader::materializeAccessorData(const tinygltf::Model &gModel,
     // in that case the base is implicitly all-zero, so outputData's zero-fill above is already
     // correct and there's nothing to copy.
     if (accessor.bufferView >= 0) {
-        if (accessor.bufferView >= (int) gModel.bufferViews.size()) {
-            perr("GLTF accessor references an out-of-range bufferView %d", accessor.bufferView);
-            return false;
-        }
         const tinygltf::BufferView &baseBufferView = gModel.bufferViews[accessor.bufferView];
-        if (baseBufferView.buffer < 0 || baseBufferView.buffer >= (int) gModel.buffers.size()) {
-            perr("GLTF bufferView references an out-of-range buffer %d", baseBufferView.buffer);
-            return false;
-        }
         const tinygltf::Buffer &baseBuffer = gModel.buffers[baseBufferView.buffer];
         size_t baseStride = baseBufferView.byteStride != 0 ? baseBufferView.byteStride : elementSize;
         const unsigned char *baseData = baseBuffer.data.data() + baseBufferView.byteOffset + accessor.byteOffset;
@@ -1718,6 +1751,10 @@ bool VROGLTFLoader::processRawChannelData(const tinygltf::Model &gModel,
     if (VROStringUtil::strcmpinsensitive(channelProperty, kVROGLTFInputSamplerKey)) {
         accessorIndex = channelSampler.input;
     }
+    if (!hasAccessor(gModel, accessorIndex)) {
+        pwarn("Animation data references an out-of-range accessor.");
+        return false;
+    }
     const tinygltf::Accessor &gDataAcessor = gModel.accessors[accessorIndex];
     GLTFTypeComponent gTypeComponent;
     GLTFType gType;
@@ -1738,6 +1775,12 @@ bool VROGLTFLoader::processRawChannelData(const tinygltf::Model &gModel,
         
         // Always assume that all primitives have the same amount of targets.
         numberOfMorphTargets = (int) gModel.meshes[meshIndex].primitives.front().targets.size();
+    }
+
+    if (!isInBuffer(gModel, gDataAcessor.bufferView, gDataAcessor.byteOffset,
+                    getTypeSize(gType) * getComponentTypeSize(gTypeComponent), gDataAcessor.count)) {
+        pwarn("Animation data lies outside its buffer.");
+        return false;
     }
 
     // Calculate the byte stride size if none is provided from the BufferView.
@@ -2740,12 +2783,24 @@ bool VROGLTFLoader::processLight(const tinygltf::Model &gModel, std::shared_ptr<
 bool VROGLTFLoader::processSkinnerInverseBindData(const tinygltf::Model &gModel,
                                                   const tinygltf::Skin &skin,
                                                   std::vector<VROMatrix4f> &invBindTransformsOut) {
+    if (!hasAccessor(gModel, skin.inverseBindMatrices)) {
+        pwarn("Inverse bind matrices reference an out-of-range accessor.");
+        return false;
+    }
+
     // Process inverseBind Matrices from the gLTF Accessor
     const tinygltf::Accessor &gDataAcessor = gModel.accessors[skin.inverseBindMatrices];
     GLTFTypeComponent gTypeComponent;
     GLTFType gType;
     if (!getComponentType(gDataAcessor, gTypeComponent) || !getComponent(gDataAcessor, gType)) {
         perr("Invalid Animation channel data provided!");
+        return false;
+    }
+
+    // Sixteen floats are read for each, whatever the accessor's type.
+    if (gType != GLTFType::Mat4 || gTypeComponent != GLTFTypeComponent::Float ||
+        !isInBuffer(gModel, gDataAcessor.bufferView, gDataAcessor.byteOffset, 16 * sizeof(float), gDataAcessor.count)) {
+        pwarn("Inverse bind matrices lie outside their buffer.");
         return false;
     }
 
@@ -2820,15 +2875,14 @@ bool VROGLTFLoader::processMesh(const tinygltf::Model &gModel, std::shared_ptr<V
         }
         bool successAttributes = processVertexAttributes(gModel, gPrimitive.attributes, sources, elements.size() - 1, driver,
                                                          textureTransform.texCoord, occlusionSet);
-        if (successVertex && sBuildingMirroredMesh) {
-            reverseTriangleWinding(elements.back());
-        }
-        processTangent(elements, sources, elements.size() - 1);
-        
         if (!successVertex || !successAttributes) {
             pwarn("Failed to process mesh %s.", gMesh.name.c_str());
             return false;
         }
+        if (sBuildingMirroredMesh) {
+            reverseTriangleWinding(elements.back());
+        }
+        processTangent(elements, sources, elements.size() - 1);
 
         // Grab the material pertaining to this primitive in this mesh.
         int gMatIndex = gPrimitive.material;
@@ -3090,7 +3144,7 @@ bool VROGLTFLoader::processVertexElement(const tinygltf::Model &gModel,
         // No indices provided - generate sequential indices for glDrawArrays equivalent
         // Get vertex count from POSITION attribute
         auto posIt = gPrimitive.attributes.find("POSITION");
-        if (posIt == gPrimitive.attributes.end()) {
+        if (posIt == gPrimitive.attributes.end() || !hasAccessor(gModel, posIt->second)) {
             perr("Non-indexed primitive requires POSITION attribute to determine vertex count");
             return false;
         }
@@ -3100,6 +3154,11 @@ bool VROGLTFLoader::processVertexElement(const tinygltf::Model &gModel,
 
         if (vertexCount == 0) {
             perr("Non-indexed primitive has zero vertices");
+            return false;
+        }
+        int positionSize = tinygltf::GetComponentSizeInBytes(posAccessor.componentType) * tinygltf::GetTypeSizeInBytes(posAccessor.type);
+        if (positionSize <= 0 || !isAttributeReadable(gModel, posAccessor, positionSize)) {
+            perr("The positions of a non-indexed primitive lie outside their buffer");
             return false;
         }
 
@@ -3163,6 +3222,10 @@ bool VROGLTFLoader::processVertexElement(const tinygltf::Model &gModel,
 
     // Grab the accessor that maps to a bufferView through which to view the data buffer
     // representing this geometry's indexed vertices.
+    if (!hasAccessor(gModel, gPrimitiveIndicesIndex)) {
+        pwarn("Vertex indices reference an out-of-range accessor.");
+        return false;
+    }
     const tinygltf::Accessor &gIndicesAccessor = gModel.accessors[gPrimitiveIndicesIndex];
     GLTFTypeComponent gTypeComponent;
     GLTFType gType;
@@ -3172,11 +3235,17 @@ bool VROGLTFLoader::processVertexElement(const tinygltf::Model &gModel,
 
     // Warn here if the indexed vertex data is NOT of the proper type expected by GLTF for vertex indexing.
     if (gType != GLTFType::Scalar
-        && gTypeComponent != GLTFTypeComponent::UnsignedByte
-        && gTypeComponent != GLTFTypeComponent::UnsignedInt
-        && gTypeComponent != GLTFTypeComponent::UnsignedShort
-        && gTypeComponent != GLTFTypeComponent::Short) {
+        || (gTypeComponent != GLTFTypeComponent::UnsignedByte
+            && gTypeComponent != GLTFTypeComponent::UnsignedInt
+            && gTypeComponent != GLTFTypeComponent::UnsignedShort
+            && gTypeComponent != GLTFTypeComponent::Short)) {
         perror("Unsupported primitive type provided for GLTF vertex indexes");
+        return false;
+    }
+
+    if (!isInBuffer(gModel, gIndicesAccessor.bufferView, gIndicesAccessor.byteOffset,
+                    getTypeSize(gType) * getComponentTypeSize(gTypeComponent), gIndicesAccessor.count, true)) {
+        pwarn("Vertex indices lie outside their buffer.");
         return false;
     }
 
@@ -3216,14 +3285,18 @@ bool VROGLTFLoader::processVertexElement(const tinygltf::Model &gModel,
 
     // Handle LINE_LOOP: Convert to Line by appending the first index at the end
     if (gPrimitive.mode == TINYGLTF_MODE_LINE_LOOP) {
+        if (elementCount == 0) {
+            perr("LINE_LOOP has no vertices");
+            return false;
+        }
         size_t newElementCount = elementCount + 1;
         size_t newDataLength = newElementCount * bytesPerIndex;
         unsigned char *convertedData = new unsigned char[newDataLength];
 
         // Copy original indices
-        memcpy(convertedData, srcData, dataLength);
+        memcpy(convertedData, srcData, elementCount * bytesPerIndex);
         // Append first index at end to close the loop
-        memcpy(convertedData + dataLength, srcData, bytesPerIndex);
+        memcpy(convertedData + elementCount * bytesPerIndex, srcData, bytesPerIndex);
 
         int primitiveCount = (int)(newElementCount / 2);
         std::shared_ptr<VROData> data = std::make_shared<VROData>((void *)convertedData,
@@ -3366,6 +3439,10 @@ bool VROGLTFLoader::processVertexAttributes(const tinygltf::Model &gModel,
 
         // Grab the accessor that maps to a bufferView through which to access the data buffer
         // representing this attribute's raw data.
+        if (!hasAccessor(gModel, attributeAccessorIndex)) {
+            pwarn("Attribute %s references an out-of-range accessor.", attributeName.c_str());
+            return false;
+        }
         const tinygltf::Accessor &gAttributeAccesor = gModel.accessors[attributeAccessorIndex];
         GLTFType gType;
         GLTFTypeComponent gTypeComponent;
@@ -3383,7 +3460,7 @@ bool VROGLTFLoader::processVertexAttributes(const tinygltf::Model &gModel,
         // garbage byteOffset/byteLength, which then sizes a vertex-buffer allocation — the
         // "std::length_error: vector" crash on GLB models with sparse morph targets. Materialize
         // those accessors into a dense, tightly-packed buffer instead of treating them as a window.
-        if (gAttributeAccesor.sparse.isSparse || gAttributeAccesor.bufferView < 0) {
+        if (gAttributeAccesor.sparse.isSparse) {
             std::vector<unsigned char> materializedData;
             if (!materializeAccessorData(gModel, gAttributeAccesor, gType, gTypeComponent, materializedData)) {
                 pwarn("Failed to materialize sparse GLTF accessor data for attribute %s.", attributeName.c_str());
@@ -3412,6 +3489,11 @@ bool VROGLTFLoader::processVertexAttributes(const tinygltf::Model &gModel,
                 source = buildBoneWeightSource(gType, gTypeComponent, denseAccessor, denseBufferView, denseBuffer);
             }
         } else {
+            if (!isAttributeReadable(gModel, gAttributeAccesor, getTypeSize(gType) * getComponentTypeSize(gTypeComponent))) {
+                pwarn("The data of attribute %s lies outside its buffer.", attributeName.c_str());
+                return false;
+            }
+
             // Determine the offsets and data sizes representing the 'window of data' for this attribute in the buffer
             const tinygltf::BufferView gIndiceBufferView = gModel.bufferViews[gAttributeAccesor.bufferView];
 
@@ -3542,6 +3624,9 @@ std::string VROGLTFLoader::getMorphTargetName(const tinygltf::Model &gModel,
     if (gAttributes.size() > 0) {
         for (auto const& gAttribute : gAttributes) {
             int attributeAccessorIndex = gAttribute.second;
+            if (!hasAccessor(gModel, attributeAccessorIndex)) {
+                continue;
+            }
             const tinygltf::Accessor &gAttributeAccesor = gModel.accessors[attributeAccessorIndex];
             std::string name = gAttributeAccesor.name;
 

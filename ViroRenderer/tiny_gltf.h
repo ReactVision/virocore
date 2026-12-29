@@ -3405,6 +3405,14 @@ bool TinyGLTF::LoadFromString(Model *model,
           }
 
           const BufferView &bufferView = model->bufferViews[size_t(image.bufferView)];
+          if (size_t(bufferView.buffer) >= model->buffers.size() ||
+              bufferView.byteOffset > model->buffers[size_t(bufferView.buffer)].data.size() ||
+              bufferView.byteLength > model->buffers[size_t(bufferView.buffer)].data.size() - bufferView.byteOffset) {
+            if (err) {
+              (*err) += "The bufferView of an image lies outside its buffer.\n";
+            }
+            return false;
+          }
           const Buffer &gbuffer = model->buffers[size_t(bufferView.buffer)];
           std::vector<unsigned char> bufferData = gbuffer.data;
 
