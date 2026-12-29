@@ -1006,6 +1006,8 @@
 		A517D2DF1F4CB1CA00A22219 /* VROParticleModifier.h in Headers */ = {isa = PBXBuildFile; fileRef = A517D2D61F44AC5E00A22219 /* VROParticleModifier.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		A523E7A820AB469F00D24B42 /* VROGLTFLoader.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A523E7A320AB43E500D24B42 /* VROGLTFLoader.cpp */; };
 		A523E7A920AB46AD00D24B42 /* VROGLTFLoader.h in Headers */ = {isa = PBXBuildFile; fileRef = A523E7A220AB43E400D24B42 /* VROGLTFLoader.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		B41948FDBC2615340F679612 /* VROGLTFDraco.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7B5F630F512BE5CD922BECE2 /* VROGLTFDraco.cpp */; settings = {COMPILER_FLAGS = "-std=c++17 -I$(SRCROOT)/../ViroRenderer/draco/include"; }; };
+		3E8353CD4AD67AEEE77BC115 /* VROGLTFDraco.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7B5F630F512BE5CD922BECE2 /* VROGLTFDraco.cpp */; settings = {COMPILER_FLAGS = "-std=c++17 -I$(SRCROOT)/../ViroRenderer/draco/include"; }; };
 		A526F5B91EFD855E00A8A7A3 /* VROTransformDelegateiOS.h in Headers */ = {isa = PBXBuildFile; fileRef = A526F5B81EFD855E00A8A7A3 /* VROTransformDelegateiOS.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		A526F5C31EFD9B5600A8A7A3 /* VROTransformDelegate.h in Headers */ = {isa = PBXBuildFile; fileRef = A56529A41EFD8051008097D7 /* VROTransformDelegate.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		A52B272B1ED8DAAA0089F9A2 /* VROPhysicsContactResultCallback.h in Headers */ = {isa = PBXBuildFile; fileRef = A52B272A1ED8DA960089F9A2 /* VROPhysicsContactResultCallback.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -2315,6 +2317,8 @@
 		A523E7A120AB43D000D24B42 /* tiny_gltf.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = tiny_gltf.h; sourceTree = "<group>"; };
 		A523E7A220AB43E400D24B42 /* VROGLTFLoader.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = VROGLTFLoader.h; sourceTree = "<group>"; };
 		A523E7A320AB43E500D24B42 /* VROGLTFLoader.cpp */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.objcpp; fileEncoding = 4; path = VROGLTFLoader.cpp; sourceTree = "<group>"; };
+		E2683CBF94CC683846305E4A /* VROGLTFDraco.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = VROGLTFDraco.h; sourceTree = "<group>"; };
+		7B5F630F512BE5CD922BECE2 /* VROGLTFDraco.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = VROGLTFDraco.cpp; sourceTree = "<group>"; };
 		A526F5B81EFD855E00A8A7A3 /* VROTransformDelegateiOS.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = VROTransformDelegateiOS.h; sourceTree = "<group>"; };
 		A52B272A1ED8DA960089F9A2 /* VROPhysicsContactResultCallback.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = VROPhysicsContactResultCallback.h; sourceTree = "<group>"; };
 		A52B7CF0883668E41675E4EF /* VROPhysicsShape.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; name = VROPhysicsShape.cpp; path = ../ViroRenderer/VROPhysicsShape.cpp; sourceTree = "<absolute>"; };
@@ -3507,6 +3511,8 @@
 				8FB535171EB8500000E8E1A6 /* VROFBXLoader.cpp */,
 				A523E7A320AB43E500D24B42 /* VROGLTFLoader.cpp */,
 				A523E7A220AB43E400D24B42 /* VROGLTFLoader.h */,
+				7B5F630F512BE5CD922BECE2 /* VROGLTFDraco.cpp */,
+				E2683CBF94CC683846305E4A /* VROGLTFDraco.h */,
 				8FB535261EB8DDBE00E8E1A6 /* VROModelIOUtil.h */,
 				8FB535251EB8DDBE00E8E1A6 /* VROModelIOUtil.cpp */,
 				8FEACEE520169EA90082D18B /* VROHDRLoader.h */,
@@ -5167,6 +5173,7 @@
 				8FD2A5151F81335C00E831A6 /* VROTestUtil.cpp in Sources */,
 				8F4054191F4FAADC008DCBAD /* VROGaussianBlurRenderPass.cpp in Sources */,
 				A523E7A820AB469F00D24B42 /* VROGLTFLoader.cpp in Sources */,
+				B41948FDBC2615340F679612 /* VROGLTFDraco.cpp in Sources */,
 				8F790CB41F3419C4009A2020 /* VROPortalTraversalListener.cpp in Sources */,
 				8FE572F5246A15C200CD3ED5 /* VROGVRUtil.cpp in Sources */,
 				8FA2E1601C45DD270070DB26 /* VROReticle.cpp in Sources */,
@@ -5508,6 +5515,7 @@
 				5A35A265F9203B47D7CE9408 /* VROConcurrentBuffer.cpp in Sources */,
 				D5278FE4386F7E1BCEBA4881 /* VROFixedParticleEmitter.cpp in Sources */,
 				E5B710137F18CA7B9582EEB7 /* VROGLTFLoader.cpp in Sources */,
+				3E8353CD4AD67AEEE77BC115 /* VROGLTFDraco.cpp in Sources */,
 				403C569DC90FE6F2BC8D058E /* VROGeometrySubstrateMetal.cpp in Sources */,
 				CC52AC3D2BDDD16F96608506 /* VROGlyphAtlasMetal.cpp in Sources */,
 				56F614B6675471133B2EB66F /* VROGlyphMetal.cpp in Sources */,
@@ -5957,6 +5965,7 @@
 					"$(PROJECT_DIR)/Libraries/bullet/armv7_arm64",
 					"$(PROJECT_DIR)/Libraries/harfbuzz/armv7_arm64",
 					"$(PROJECT_DIR)/Libraries/reactvisioncca/arm64",
+					"$(PROJECT_DIR)/Libraries/draco/iphoneos",
 				);
 				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = (
 					"$(PROJECT_DIR)/Libraries/GVRAudioSDK/simulator",
@@ -5966,6 +5975,7 @@
 					"$(PROJECT_DIR)/Libraries/bullet/x86_64",
 					"$(PROJECT_DIR)/Libraries/harfbuzz/x86_64",
 					"$(PROJECT_DIR)/Libraries/reactvisioncca/arm64_simulator",
+					"$(PROJECT_DIR)/Libraries/draco/iphonesimulator",
 				);
 				ONLY_ACTIVE_ARCH = YES;
 				OTHER_CFLAGS = (
@@ -5984,6 +5994,7 @@
 					"-ObjC",
 					"-l\"GVRAudioSDK\"",
 					"-l\"c++\"",
+					"-l\"draco\"",
 					"-l\"z\"",
 					"-framework",
 					"\"AVFoundation\"",
@@ -6063,6 +6074,7 @@
 					"$(PROJECT_DIR)/Libraries/bullet/armv7_arm64",
 					"$(PROJECT_DIR)/Libraries/harfbuzz/armv7_arm64",
 					"$(PROJECT_DIR)/Libraries/reactvisioncca/arm64",
+					"$(PROJECT_DIR)/Libraries/draco/iphoneos",
 				);
 				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = (
 					"$(PROJECT_DIR)/Libraries/GVRAudioSDK/simulator",
@@ -6072,12 +6084,14 @@
 					"$(PROJECT_DIR)/Libraries/bullet/x86_64",
 					"$(PROJECT_DIR)/Libraries/harfbuzz/x86_64",
 					"$(PROJECT_DIR)/Libraries/reactvisioncca/arm64_simulator",
+					"$(PROJECT_DIR)/Libraries/draco/iphonesimulator",
 				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-ObjC",
 					"-l\"GVRAudioSDK\"",
 					"-l\"c++\"",
+					"-l\"draco\"",
 					"-l\"z\"",
 					"-framework",
 					"\"AVFoundation\"",

@@ -33,7 +33,8 @@ INCLUDE_DIRECTORIES(${VIRO_RENDERER_SRC}
                     libs/protobuf/include
                     libs/bullet/include
                     libs/zlib/include
-                    libs/jpeg/include)
+                    libs/jpeg/include
+                    ${VIRO_RENDERER_SRC}/draco/include)
 
 # Core renderer sources shared by the web module and the legacy SDL test exes.
 # The test harness sources (VRO*Test.cpp, TestAPI.cpp) are appended separately
@@ -116,6 +117,7 @@ SET( VIRO_CORE_SRC
      ${VIRO_RENDERER_SRC}/VROTaskQueue.cpp
      ${VIRO_RENDERER_SRC}/VROFBXLoader.cpp
      ${VIRO_RENDERER_SRC}/VROGLTFLoader.cpp
+     ${VIRO_RENDERER_SRC}/VROGLTFDraco.cpp
      ${VIRO_RENDERER_SRC}/VROCompress.cpp
      ${VIRO_RENDERER_SRC}/VROSparseBitSet.cpp
      ${VIRO_RENDERER_SRC}/gzip_stream.cpp
@@ -329,6 +331,8 @@ ADD_SUBDIRECTORY(libs/jpeg/src)
 
 SET (VIRO_LINK_LIBS        protobuf-lite)
 LIST(APPEND VIRO_LINK_LIBS jpeg)
+# Built by scripts/build-draco.sh.
+LIST(APPEND VIRO_LINK_LIBS ${CMAKE_SOURCE_DIR}/libs/draco/libdraco.a)
 LIST(APPEND VIRO_LINK_LIBS bullet_linearmath)
 LIST(APPEND VIRO_LINK_LIBS bullet_softbody)
 LIST(APPEND VIRO_LINK_LIBS bullet_dynamics)

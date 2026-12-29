@@ -251,7 +251,9 @@ public class VideoTexture extends Texture {
      */
     public void setVolume(float volume) {
         mVolume = volume;
-        nativeSetVolume(mNativeRef, volume);
+        if (mNativeRef != 0) {
+            nativeSetVolume(mNativeRef, volume);
+        }
     }
 
     /**
@@ -270,7 +272,9 @@ public class VideoTexture extends Texture {
      */
     public void setMuted(boolean muted) {
         mMuted = muted;
-        nativeSetMuted(mNativeRef, muted);
+        if (mNativeRef != 0) {
+            nativeSetMuted(mNativeRef, muted);
+        }
     }
 
     /**
@@ -289,7 +293,9 @@ public class VideoTexture extends Texture {
      */
     public void setLoop(boolean loop) {
         mLoop = loop;
-        nativeSetLoop(mNativeRef, loop);
+        if (mNativeRef != 0) {
+            nativeSetLoop(mNativeRef, loop);
+        }
     }
 
     /**
@@ -307,7 +313,9 @@ public class VideoTexture extends Texture {
      * @param seconds The seek position in seconds.
      */
     public void seekToTime(float seconds) {
-        nativeSeekToTime(mNativeRef, seconds);
+        if (mNativeRef != 0) {
+            nativeSeekToTime(mNativeRef, seconds);
+        }
     }
 
     /**
