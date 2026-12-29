@@ -5,6 +5,12 @@
 //  Copyright © 2026 ReactVision. All rights reserved.
 //
 
+// Before any include: assert.h, included under the hidden visibility below, would declare the C
+// library's assert handler as hidden, and a debug build would not link.
+#ifndef NDEBUG
+#define NDEBUG
+#endif
+
 // scripts/build-draco.sh builds libdraco.a with its namespace renamed the same way.
 #define draco viro_draco
 
