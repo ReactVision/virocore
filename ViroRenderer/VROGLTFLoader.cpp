@@ -29,6 +29,7 @@
 
 #include "VROGLTFLoader.h"
 #include "tiny_gltf.h"
+#include "VROGLTFDraco.h"
 #include "VROLog.h"
 #include "VROPlatformUtil.h"
 #include "VRONode.h"
@@ -1177,6 +1178,13 @@ void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const
                     std::string version = gModel.asset.version;
                     if (VROStringUtil::toFloat(version) < 2) {
                         pwarn("Error parsing GLTF model: Only GLTF 2.0 models are supported!");
+                        onFinish(nullptr, false);
+                        return;
+                    }
+
+                    std::string dracoError;
+                    if (!decodeDracoMeshes(gModel, dracoError)) {
+                        pwarn("Failed to decode the Draco compressed meshes of a GLTF model: %s", dracoError.c_str());
                         onFinish(nullptr, false);
                         return;
                     }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **glTF `KHR_draco_mesh_compression` (`VROGLTFDraco`, `VROGLTFLoader`, `tiny_gltf.h`).** A model with Draco compressed meshes loads on Android, Quest, iOS, visionOS and the web; it used to fail with "Accessor must have either 'bufferView' or 'sparse' property". Its meshes are decoded on the loading thread, right after the file is parsed. On a Pixel 6 Pro a prop of a few hundred vertices takes 0.1 to 0.4 ms and a skinned character of 34,000 vertices 26 ms. The decoder is Draco 1.5.9 as a static library per platform, built by `scripts/build-draco.sh` with its namespace renamed to `viro_draco`, so an app with its own Draco does not clash. A mesh that would take more than 1 GiB to decode is refused: about 2.4 million triangles with three attributes, 1.4 million with five. It adds 239 KB to `libviro_renderer.so` (arm64) and 144 KB to `viro-web.wasm`.
+
 ### Changed
 
 - **The world mesh's physics body stays in the world until its replacement is built (`VROARWorldMesh`).** It used to be removed as soon as a new mesh arrived, so nothing was there to collide with while the next one was built.

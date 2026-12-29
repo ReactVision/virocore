@@ -62,7 +62,7 @@ namespace stdviro
         return strtod(str, str_end);
     }
 
-    int stoi( const std::string& str, std::size_t* pos = 0, int base = 10 )
+    inline int stoi( const std::string& str, std::size_t* pos = 0, int base = 10 )
     {
         const char* begin = str.c_str() ;
         char* end = nullptr ;
@@ -682,6 +682,7 @@ struct Primitive {
   // where each target is a dict with attribues in ["POSITION, "NORMAL",
   // "TANGENT"] pointing
   // to their corresponding accessors
+  ExtensionMap extensions;
   Value extras;
 
   Primitive() {
@@ -2416,17 +2417,10 @@ static bool ParseAccessor(Accessor *accessor, std::string *err, const json &o) {
     return false;
   }
 
-  // bufferView is optional when sparse is defined (per glTF 2.0 spec)
+  // bufferView is optional: without one the accessor's elements are zeros (per glTF 2.0 spec),
+  // unless sparse data or an extension such as KHR_draco_mesh_compression supplies them.
   double bufferView = -1.0;
-  bool hasBufferView = ParseNumberProperty(&bufferView, err, o, "bufferView", false, "Accessor");
-
-  // Either bufferView or sparse must be present
-  if (!hasBufferView && !accessor->sparse.isSparse) {
-    if (err) {
-      (*err) += "Accessor must have either 'bufferView' or 'sparse' property.\n";
-    }
-    return false;
-  }
+  ParseNumberProperty(&bufferView, err, o, "bufferView", false, "Accessor");
 
   double byteOffset = 0.0;
   ParseNumberProperty(&byteOffset, err, o, "byteOffset", false, "Accessor");
@@ -2550,6 +2544,7 @@ static bool ParsePrimitive(Primitive *primitive, std::string *err,
     }
   }
 
+  ParseExtensionsProperty(&primitive->extensions, err, o);
   ParseExtrasProperty(&(primitive->extras), o);
 
   return true;
