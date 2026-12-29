@@ -192,6 +192,8 @@ VENDORED_LIBS=(
   "bullet/%s/libLinearMath.a"
   "bullet/%s/libBulletCollision.a"
   "bullet/%s/libBulletDynamics.a"
+  # Built by scripts/build-draco.sh.
+  "draco/%s/libdraco.a"
   # Spatial (libreactvisioncca), built by spatial/scripts/build_ios.sh with RVCCA_BUILD_VISIONOS=1.
   # Not optional here the way it is on iOS: VROColocationSession.o lives in this target and is
   # pulled into every link by -ObjC, so without these slices an app fails to link on a symbol
@@ -218,7 +220,7 @@ merge_vendored() {
   xcrun libtool -static -o "$MERGED_DIR/$slice/libViroKitVisionOS.a" "${inputs[@]}" 2>/dev/null
   echo "    $slice: merged $(( ${#inputs[@]} - 1 )) vendored libraries"
   if [ ${#missing[@]} -gt 0 ]; then
-    echo "    $slice: MISSING ${missing[*]} — run build_freetype_visionos.sh / build_bullet_visionos.sh" >&2
+    echo "    $slice: MISSING ${missing[*]} — run build_freetype_visionos.sh / build_bullet_visionos.sh / ../scripts/build-draco.sh" >&2
   fi
 }
 merge_vendored xros        "$CONFIGURATION-xros"

@@ -249,7 +249,9 @@ end
 # Add regular .cpp / .mm source files
 all_sources.each do |f|
   next unless File.exist?(f)
-  add_file(proj, visionos_group, f, target)
+  # The only file that includes Draco, which is C++17.
+  draco_flags = '-std=c++17 -I$(SRCROOT)/../ViroRenderer/draco/include' if File.basename(f) == 'VROGLTFDraco.cpp'
+  add_file(proj, visionos_group, f, target, compiler_flags: draco_flags)
   puts "  + #{File.basename(f)}"
 end
 

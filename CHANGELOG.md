@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **glTF `KHR_draco_mesh_compression` (`VROGLTFDraco`, `VROGLTFLoader`, `tiny_gltf.h`).** A model with Draco compressed meshes loads on Android, Quest, iOS, visionOS and the web; it used to fail with "Accessor must have either 'bufferView' or 'sparse' property". Its meshes are decoded on the loading thread, right after the file is parsed. On a Pixel 6 Pro a prop of a few hundred vertices takes 0.1 to 0.4 ms and a skinned character of 34,000 vertices 26 ms. The decoder is Draco 1.5.9 as a static library per platform, built by `scripts/build-draco.sh` with its namespace renamed to `viro_draco`, so an app with its own Draco does not clash. A mesh that would take more than 1 GiB to decode is refused: about 2.4 million triangles with three attributes, 1.4 million with five. It adds 239 KB to `libviro_renderer.so` (arm64) and 144 KB to `viro-web.wasm`.
+
 ### Changed
 
 - **The world mesh's physics body stays in the world until its replacement is built (`VROARWorldMesh`).** It used to be removed as soon as a new mesh arrived, so nothing was there to collide with while the next one was built.
@@ -26,6 +30,7 @@
 - **Android: a plane's outline and centre match its anchor (`VROARSessionARCore`).** Both were given relative to ARCore's centre of the plane, which slides and turns as the plane grows, while the anchor stayed at its first pose: on a recorded walk the outline was off by 25 cm in the middle case and by up to 1.5 m. They are now relative to the anchor, and the anchor follows its surface's height and tilt as ARCore corrects them, without sliding along it.
 - **A plane's outline can be read while it is updated (`VROARPlaneAnchor`).** The app thread copied the vertices while the render thread replaced them, which could crash.
 - **An empty or cut-off model file reports an error (`tiny_gltf`, `VROGLTFLoader`).** It was read past its end, which crashed the app. It now fails to load like a missing one.
+- **A glTF whose accessors or embedded images point outside their buffer reports an error (`VROGLTFLoader`, `tiny_gltf.h`).** Vertices, indices, animations, skins and embedded images were read without checking their accessor, buffer view and buffer, so a damaged file could crash the app. Indices that glTF does not allow (signed bytes, vectors) and a `byteStride` smaller than its element are refused too.
 - **Android: a picture takes up its memory once while it loads (`VROPlatformUtil`).** The `Bitmap` it was decoded into stayed beside the renderer's copy of it until Java collected it. Loading a GLB with four 4096 px textures now peaks at about 1.0 GB for the whole app instead of 1.25 GB.
 - **Android: several copies of one bundled model can load at once (`PlatformUtil`, `VROModelIOUtil`).** They share one cached file, which each load wrote again while the others read it, and which the first to finish deleted. Eight copies mounted together crashed the app each time.
 - **Android: downloaded models do not stay in the cache (`VROGLTFLoader`, `PlatformUtil`).** The temporary file of every GLB or glTF loaded from a URL was left behind.
