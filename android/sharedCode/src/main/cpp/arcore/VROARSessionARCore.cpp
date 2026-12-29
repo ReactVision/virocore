@@ -212,9 +212,10 @@ VROARSessionARCore::~VROARSessionARCore() {
 
     // Deleting the session could take a few seconds, so to prevent blocking the
     // main thread, they recommend pausing the session, then deleting on a
-    // background thread!
+    // background thread! This object is gone by the time that runs.
     _session->pause();
-    VROPlatformDispatchAsyncBackground([this] { delete (_session); });
+    arcore::Session *session = _session;
+    VROPlatformDispatchAsyncBackground([session] { delete (session); });
 
     if (_currentARCoreImageDatabase != nullptr) {
       delete (_currentARCoreImageDatabase);

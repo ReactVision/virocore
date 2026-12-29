@@ -465,6 +465,11 @@ public class ViroViewARCore extends ViroView {
     private boolean mRequestedCameraPermissions = false;
     private boolean mActivityResumed = false;
 
+    // ARCore crashes when another session opens the camera while it runs, so only the last view in
+    // this list runs. The ones before it are paused until it is disposed. UI thread only.
+    private static final List<WeakReference<ViroViewARCore>> sCameraViews = new ArrayList<>();
+    private boolean mCameraTaken = false;
+
     private boolean mAppRequestedInstall = true;
     private boolean mUserRequestedInstall = false;
 
@@ -686,6 +691,40 @@ public class ViroViewARCore extends ViroView {
         return true;
     }
 
+    private static ViroViewARCore getCameraView() {
+        sCameraViews.removeIf(ref -> {
+            ViroViewARCore view = ref.get();
+            return view == null || view.mDestroyed;
+        });
+        return sCameraViews.isEmpty() ? null : sCameraViews.get(sCameraViews.size() - 1).get();
+    }
+
+    /**
+     * Pauses the view that has the camera. Returns false if this view lost it to a newer one in
+     * the same activity: when the activity resumes, both are told to.
+     */
+    private boolean takeCamera(Activity activity) {
+        ViroViewARCore current = getCameraView();
+        if (current != null && current != this) {
+            if (mCameraTaken && current.mWeakActivity.get() == activity) {
+                return false;
+            }
+            current.mCameraTaken = true;
+            current.pauseRendering();
+        }
+        sCameraViews.removeIf(ref -> ref.get() == this);
+        sCameraViews.add(new WeakReference<>(this));
+        mCameraTaken = false;
+        return true;
+    }
+
+    private static void handBackCamera() {
+        ViroViewARCore view = getCameraView();
+        if (view != null && view.mCameraTaken && view.mActivityResumed) {
+            view.onActivityResumed(view.mWeakActivity.get());
+        }
+    }
+
     /**
      * Initialize this {@link GLSurfaceView}.
      */
@@ -816,7 +855,10 @@ public class ViroViewARCore extends ViroView {
             return;
         }
         mActivityResumed = false;
+        pauseRendering();
+    }
 
+    private void pauseRendering() {
         // Note that the order matters - GLSurfaceView is paused first so that it does not try
         // to query the session. If Session is paused before GLSurfaceView, GLSurfaceView may
         // still call mSession.update() and get a SessionPausedException.
@@ -849,6 +891,11 @@ public class ViroViewARCore extends ViroView {
         if (!hasCameraPermission) {
             mRequestedCameraPermissions = true;
             CameraPermissionHelper.requestCameraPermission(activity, new CameraRequestListener(this));
+            return;
+        }
+
+        // Before the session is created: its first configuration already opens the camera.
+        if (!takeCamera(activity)) {
             return;
         }
 
@@ -896,6 +943,14 @@ public class ViroViewARCore extends ViroView {
         }
 
         super.dispose();
+
+        ViroViewARCore current = getCameraView();
+        if (current != null) {
+            current.mPlatformUtil.makeCurrent();
+        }
+
+        // Posted, since the view that gets the camera back may be disposed in the same pass.
+        new Handler(Looper.getMainLooper()).post(ViroViewARCore::handBackCamera);
 
         // mPlatformUtil.dispose() must come AFTER super.dispose() because super.dispose()
         // calls mNativeRenderer.destroy() which may dispatch tasks to the render queue.
