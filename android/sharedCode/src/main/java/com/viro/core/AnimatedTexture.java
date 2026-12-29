@@ -174,6 +174,9 @@ public class AnimatedTexture extends Texture {
      * @hide
      */
     public void onSourceLoaded(boolean success, String error){
+        if (mNativeRef == 0) {
+            return;
+        }
         mReady = success;
 
         mWidth = nativeGetTextureWidth(mNativeRef);
