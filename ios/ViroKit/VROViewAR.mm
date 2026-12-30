@@ -331,6 +331,17 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 
 #pragma mark Gesture handlers
 
+/*
+ Where a gesture is in this view, in viewport pixels. It must be asked of this view:
+ locationInView:nil answers in the window's base coordinates, which do not turn with the
+ interface and do not start where the view does, so in landscape, or in a view that does not
+ fill the window, the ray went through another point than the finger (viro#518).
+ */
+- (VROVector3f)viewportPositionOf:(UIGestureRecognizer *)recognizer {
+    CGPoint location = [recognizer locationInView:self];
+    return VROVector3f(location.x * self.contentScaleFactor, location.y * self.contentScaleFactor);
+}
+
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     if ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]] || [otherGestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
         return NO;
@@ -342,9 +353,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     if (!_inputController) {
         return;
     }
-    // locationInView was `recognizer.self` but if view is created after app initialization, then it location x and y is 0
-    CGPoint location = [recognizer locationInView:nil];
-    VROVector3f viewportTouchPos = VROVector3f(location.x * self.contentScaleFactor, location.y * self.contentScaleFactor);
+    VROVector3f viewportTouchPos = [self viewportPositionOf:recognizer];
     
     if(recognizer.state == UIGestureRecognizerStateBegan) {
         _inputController->onRotateStart(viewportTouchPos);
@@ -362,9 +371,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     if (!_inputController) {
         return;
     }
-    // locationInView was `recognizer.self` but if view is created after app initialization, then it location x and y is 0
-    CGPoint location = [recognizer locationInView:nil];
-    VROVector3f viewportTouchPos = VROVector3f(location.x * self.contentScaleFactor, location.y * self.contentScaleFactor);
+    VROVector3f viewportTouchPos = [self viewportPositionOf:recognizer];
   
     if(recognizer.state == UIGestureRecognizerStateBegan) {
         _inputController->onPinchStart(viewportTouchPos);
@@ -381,10 +388,8 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     if (!_inputController) {
         return;
     }
-    // locationInView was `recognizer.self` but if view is created after app initialization, then it location x and y is 0
-    CGPoint location = [recognizer locationInView:nil];
     
-    VROVector3f viewportTouchPos = VROVector3f(location.x * self.contentScaleFactor, location.y * self.contentScaleFactor);
+    VROVector3f viewportTouchPos = [self viewportPositionOf:recognizer];
     
     if (recognizer.state == UIGestureRecognizerStateBegan) {
         _inputController->onScreenTouchDown(viewportTouchPos);
@@ -402,10 +407,8 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     if (!_inputController) {
         return;
     }
-    // locationInView was `recognizer.self` but if view is created after app initialization, then it location x and y is 0
-    CGPoint location = [recognizer locationInView:nil];
     
-    VROVector3f viewportTouchPos = VROVector3f(location.x * self.contentScaleFactor, location.y * self.contentScaleFactor);
+    VROVector3f viewportTouchPos = [self viewportPositionOf:recognizer];
     
     if (recognizer.state == UIGestureRecognizerStateRecognized) {
         _inputController->onScreenTouchDown(viewportTouchPos);
