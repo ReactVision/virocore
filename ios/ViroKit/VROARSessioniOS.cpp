@@ -1271,6 +1271,7 @@ std::unique_ptr<VROARFrame> &VROARSessioniOS::updateFrame() {
 #endif
       double iso = currentISO();
       updateCaptureConditions(arFrame, iso);
+      maintainTorch();
       if (_recorder && _recorder->getStatus() == VROARRecordingStatus::Recording) {
         // Tag the next pose line with the latest GPS/heading
         // fix, but only when it is genuinely new (timestamp changed) — a
@@ -3454,7 +3455,8 @@ void VROARSessioniOS::startRecording(const VROARRecordingConfig &config,
     recordingConfig.depth = depthActive;
   }
   if (recordingConfig.maxExposureSeconds > 0 || recordingConfig.torch) {
-    applyCaptureSettings(recordingConfig.maxExposureSeconds, recordingConfig.torch);
+    _recordingTorch = recordingConfig.torch;
+    applyCaptureSettings(recordingConfig.maxExposureSeconds, recordingConfig.torch || _torchRequested);
   }
   _hasLastStill = false;
   _recorder->start(recordingConfig, onSuccess, onFailure);
@@ -3467,8 +3469,10 @@ void VROARSessioniOS::stopRecording(std::function<void(const VROARRecordingResul
   } else {
     result.error = "Not recording";
   }
+  _recordingTorch = false;
   if (_captureSettingsApplied) {
-    applyCaptureSettings(0, false);
+    applyCaptureSettings(0, _torchRequested);
+    _captureSettingsApplied = false;
   }
   if (onStopped) {
     onStopped(result);
@@ -3523,6 +3527,53 @@ void VROARSessioniOS::applyCaptureSettings(double maxExposureSeconds, bool torch
     _captureSettingsApplied = maxExposureSeconds > 0 || torch;
   } else {
     pinfo("VROARSession: exposure cap and torch need iOS 16");
+  }
+}
+
+bool VROARSessioniOS::setTorchEnabled(bool enabled, std::string *outError) {
+  std::string error;
+  if (@available(iOS 16.0, *)) {
+    AVCaptureDevice *device = [_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]
+        ? [ARWorldTrackingConfiguration configurableCaptureDeviceForPrimaryCamera] : nil;
+    if (!device || !device.hasTorch) {
+      error = "This camera has no torch";
+    } else if (enabled && !device.torchAvailable) {
+      error = "The torch is not available now; the phone may be too hot";
+    } else {
+      _torchRequested = enabled;
+      NSError *lockError = nil;
+      if ([device lockForConfiguration:&lockError]) {
+        device.torchMode = enabled || _recordingTorch ? AVCaptureTorchModeOn : AVCaptureTorchModeOff;
+        [device unlockForConfiguration];
+        return true;
+      }
+      _torchRequested = false;
+      error = lockError ? [lockError.localizedDescription UTF8String] : "Could not configure the camera";
+    }
+  } else {
+    error = "The torch needs iOS 16";
+  }
+  if (outError) {
+    *outError = error;
+  }
+  return false;
+}
+
+void VROARSessioniOS::maintainTorch() {
+  if ((!_torchRequested && !_recordingTorch) || ++_torchCheckFrames < 60) {
+    return;
+  }
+  _torchCheckFrames = 0;
+  if (@available(iOS 16.0, *)) {
+    if (![_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
+      return;
+    }
+    AVCaptureDevice *device = [ARWorldTrackingConfiguration configurableCaptureDeviceForPrimaryCamera];
+    if (device && device.torchAvailable && device.torchMode != AVCaptureTorchModeOn &&
+        [device lockForConfiguration:nil]) {
+      device.torchMode = AVCaptureTorchModeOn;
+      [device unlockForConfiguration];
+    }
   }
 }
 

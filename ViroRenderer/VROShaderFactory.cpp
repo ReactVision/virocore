@@ -69,7 +69,7 @@ static thread_local std::shared_ptr<VROShaderModifier> sBloomModifier;
 static thread_local std::shared_ptr<VROShaderModifier> sPostProcesMaskModifier;
 static thread_local std::shared_ptr<VROShaderModifier> sToneMappingMaskModifier;
 
-static thread_local std::map<std::tuple<int, int, int>, std::shared_ptr<VROShaderModifier>> sChromaKeyModifiers;
+static thread_local std::map<std::tuple<int, int, int, int, int>, std::shared_ptr<VROShaderModifier>> sChromaKeyModifiers;
 static thread_local std::map<VROStereoMode, std::shared_ptr<VROShaderModifier>> sStereoscopicTextureModifiers;
 
 // Debugging
@@ -202,7 +202,9 @@ std::shared_ptr<VROShaderProgram> VROShaderFactory::buildShader(VROShaderCapabil
     if (materialCapabilities.chromaKeyFiltering) {
         modifiers.push_back(createChromaKeyModifier(materialCapabilities.chromaKeyRed,
                                                     materialCapabilities.chromaKeyGreen,
-                                                    materialCapabilities.chromaKeyBlue));
+                                                    materialCapabilities.chromaKeyBlue,
+                                                    materialCapabilities.chromaKeyThreshold,
+                                                    materialCapabilities.chromaKeySmoothing));
     }
     
     // Emissive Map. Only the standard fragment shader has an emissive term to scale.
@@ -1092,12 +1094,13 @@ std::shared_ptr<VROShaderModifier> VROShaderFactory::createEmissiveEGLImageModif
     return modifier;
 }
 
-std::shared_ptr<VROShaderModifier> VROShaderFactory::createChromaKeyModifier(int r, int g, int b) {
+std::shared_ptr<VROShaderModifier> VROShaderFactory::createChromaKeyModifier(int r, int g, int b,
+                                                                             int threshold, int smoothing) {
     /*
      Modifier that renders colors 'near' the chromaKey as transparent. This is used for alpha
-     video blending.
+     video blending. threshold and smoothing are in thousandths.
      */
-    std::tuple<int, int, int> key = std::tuple<int, int, int>(r, g, b);
+    std::tuple<int, int, int, int, int> key = std::make_tuple(r, g, b, threshold, smoothing);
     auto it = sChromaKeyModifiers.find(key);
     if (it != sChromaKeyModifiers.end()) {
         return it->second;
@@ -1106,8 +1109,8 @@ std::shared_ptr<VROShaderModifier> VROShaderFactory::createChromaKeyModifier(int
     std::vector<std::string> modifierCode = {
             "uniform highp vec3 color_to_replace;",
 
-            "const highp float chroma_threshold_sensitivity = 0.1;",
-            "const highp float smoothing = 0.1;",
+            "const highp float chroma_threshold_sensitivity = " + std::to_string(threshold) + ".0 / 1000.0;",
+            "const highp float smoothing = " + std::to_string(smoothing) + ".0 / 1000.0;",
             "highp float mask_y = 0.2989 * color_to_replace.r + 0.5866 * color_to_replace.g + 0.1145 * color_to_replace.b;",
             "highp float mask_cr = 0.7132 * (color_to_replace.r - mask_y);",
             "highp float mask_cb = 0.5647 * (color_to_replace.b - mask_y);",

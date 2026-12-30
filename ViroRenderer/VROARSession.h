@@ -1032,6 +1032,20 @@ public:
     // ========================================================================
 
     /*
+     Turns the camera's torch on or off. It stays as set through pauses and
+     reconfigurations of the session, and a recording that asked for the torch
+     (VROARRecordingConfig::torch) leaves it as set here when it stops. Returns
+     false, with the reason in outError, where it cannot be done. Render thread on
+     Android, any thread on iOS.
+     */
+    virtual bool setTorchEnabled(bool enabled, std::string *outError) {
+        if (outError) {
+            *outError = "This AR session cannot use the torch";
+        }
+        return false;
+    }
+
+    /*
      Returns true if this session can record (device + platform support).
      */
     virtual bool isRecordingSupported() const {

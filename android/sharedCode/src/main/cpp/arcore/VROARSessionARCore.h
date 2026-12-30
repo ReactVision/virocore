@@ -316,6 +316,7 @@ public:
     using VROARSession::stopRecording;
     void stopRecording(std::function<void(const VROARRecordingResult &result)> onStopped) override;
     VROARRecordingStatus getRecordingStatus() const override;
+    bool setTorchEnabled(bool enabled, std::string *outError) override;
 
     /*
      Whether the recording started last writes depth: it asked for it and the
@@ -431,10 +432,10 @@ private:
 
     /*
      The torch is on for the running recording (VROARRecordingConfig::torch), and goes
-     off when it stops. _torchEnabled is what the ARCore config asks for.
+     off when it stops unless the app asked for it too (setTorchEnabled()).
      */
     bool _recordingTorch = false;
-    bool _torchEnabled = false;
+    bool _torchRequested = false;
 
     /*
      Capture conditions for the last frame (see VROARCaptureConditions), updated in

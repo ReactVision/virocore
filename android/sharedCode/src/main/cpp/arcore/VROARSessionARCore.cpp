@@ -485,7 +485,7 @@ bool VROARSessionARCore::updateARCoreConfig() {
   arcore::Config *config =
       _session->createConfig(effectiveLightingMode, effectivePlaneFindingMode, _updateMode,
                              effectiveCloudAnchorMode, _focusMode, effectiveDepthMode, effectiveSemanticMode, effectiveGeospatialMode);
-  config->setTorchEnabled(_torchEnabled && !_frontCameraEnabled);
+  config->setTorchEnabled((_torchRequested || _recordingTorch) && !_frontCameraEnabled);
 
   if (getImageTrackingImpl() == VROImageTrackingImpl::ARCore &&
       _currentARCoreImageDatabase) {
@@ -535,7 +535,7 @@ bool VROARSessionARCore::updateARCoreConfig() {
                                _planeFindingMode, _updateMode,
                                arcore::CloudAnchorMode::Disabled, _focusMode, effectiveDepthMode,
                                effectiveSemanticMode, effectiveGeospatialMode);
-    backConfig->setTorchEnabled(_torchEnabled);
+    backConfig->setTorchEnabled(_torchRequested || _recordingTorch);
     status = _session->configure(backConfig);
     delete (backConfig);
     if (status == arcore::ConfigStatus::Success) {
@@ -3200,8 +3200,7 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
     // here, before the first recorded frame. ARCore has no exposure control, so
     // config.maxExposureSeconds is not honoured on Android.
     _recordingTorch = config.torch && !_frontCameraEnabled && _session != nullptr;
-    if (_recordingTorch && !_torchEnabled) {
-        _torchEnabled = true;
+    if (_recordingTorch && !_torchRequested) {
         updateARCoreConfig();
     }
     if (config.maxExposureSeconds > 0) {
@@ -3211,6 +3210,30 @@ void VROARSessionARCore::startRecording(const VROARRecordingConfig &config,
     if (onSuccess) {
         onSuccess();
     }
+}
+
+bool VROARSessionARCore::setTorchEnabled(bool enabled, std::string *outError) {
+    std::string error;
+    if (!_session) {
+        error = "The AR session is not ready";
+    } else if (enabled && _frontCameraEnabled) {
+        error = "The front camera has no torch";
+    } else if (_torchRequested == enabled) {
+        return true;
+    } else {
+        _torchRequested = enabled;
+        // The recording already has it on, and keeps it.
+        if (_recordingTorch || updateARCoreConfig()) {
+            return true;
+        }
+        _torchRequested = !enabled;
+        updateARCoreConfig();
+        error = "ARCore could not change the torch";
+    }
+    if (outError) {
+        *outError = error;
+    }
+    return false;
 }
 
 void VROARSessionARCore::getRecordingImageSize(int *outWidth, int *outHeight) const {
@@ -3236,8 +3259,9 @@ void VROARSessionARCore::stopRecording(std::function<void(const VROARRecordingRe
     setRecordingJavaCallback(nullptr);
     if (_recordingTorch) {
         _recordingTorch = false;
-        _torchEnabled = false;
-        updateARCoreConfig();
+        if (!_torchRequested) {
+            updateARCoreConfig();
+        }
     }
     if (onStopped) {
         VROARRecordingResult result;

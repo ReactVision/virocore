@@ -72,6 +72,7 @@ struct VROMaterialShaderCapabilities {
     bool receivesShadows;
     bool chromaKeyFiltering;
     int chromaKeyRed, chromaKeyGreen, chromaKeyBlue;
+    int chromaKeyThreshold, chromaKeySmoothing; // In thousandths
     std::string additionalModifierKeys;
     
     bool operator< (const VROMaterialShaderCapabilities& r) const {
@@ -80,12 +81,14 @@ struct VROMaterialShaderCapabilities {
                         roughnessMap, metalnessMap, aoMap, textureTransform, emissiveTexture, emissiveEGLModifier, ignoresDiffuseAlpha, aoTexcoord1, bloom, postProcessMask,
                         receivesShadows,
                         chromaKeyFiltering, chromaKeyRed, chromaKeyGreen, chromaKeyBlue,
+                        chromaKeyThreshold, chromaKeySmoothing,
                         additionalModifierKeys) <
                 std::tie(r.lightingModel, r.diffuseTexture, r.diffuseTextureStereoMode,
                          r.diffuseEGLModifier, r.specularTexture, r.normalTexture, r.reflectiveTexture,
                          r.roughnessMap, r.metalnessMap, r.aoMap, r.textureTransform, r.emissiveTexture, r.emissiveEGLModifier, r.ignoresDiffuseAlpha, r.aoTexcoord1, r.bloom, r.postProcessMask,
                          r.receivesShadows,
                          r.chromaKeyFiltering, r.chromaKeyRed, r.chromaKeyGreen, r.chromaKeyBlue,
+                         r.chromaKeyThreshold, r.chromaKeySmoothing,
                          r.additionalModifierKeys);
     }
 };

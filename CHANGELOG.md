@@ -8,6 +8,9 @@
 - **The world mesh wireframe can have any color (`VROWorldMeshConfig::debugDrawColor`, `ARScene.setWorldMeshDebugDrawColor`, `VROPencil::setBrushColor`).** It was always red, which is still the default. Physics debug lines drawn in the same frame take the same color.
 - **The AR camera's focal length can be read (`VROARScene::getCameraIntrinsics`, `ARScene.getCameraIntrinsics`, viro#404).** Focal length and principal point in pixels of the camera image, with the size of that image. `VROARCamera::getIntrinsicsImageSize` gives the size the numbers belong to, which on ARCore is not `getImageSize`.
 
+- **The torch can be turned on in AR (`VROARSession::setTorchEnabled`, `ARScene.setTorchEnabled`, viro#470).** It was only on during a recording that asked for it. iOS 16 and later, and Android. A recording that used the torch leaves it as the app had it.
+- **How much a chroma key removes can be set (`VROMaterial::setChromaKeyFilteringRange`, `Material.setChromaKeyFilteringRange`, `viroSetMaterialChromaKeyRange`, viro#76).** The threshold and the fade were fixed at 0.1, which is still the default.
+
 ### Changed
 
 - **The world mesh's physics body stays in the world until its replacement is built (`VROARWorldMesh`).** It used to be removed as soon as a new mesh arrived, so nothing was there to collide with while the next one was built.

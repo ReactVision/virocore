@@ -674,6 +674,20 @@ VRO_METHOD(void, nativeSetChromaKeyFilteringColor)(VRO_ARGS
     });
 }
 
+VRO_METHOD(void, nativeSetChromaKeyFilteringRange)(VRO_ARGS
+                                                   VRO_REF(VROMaterial) material_j,
+                                                   VRO_FLOAT threshold, VRO_FLOAT smoothing) {
+    std::weak_ptr<VROMaterial> material_w = VRO_REF_GET(VROMaterial, material_j);
+
+    VROPlatformDispatchAsyncRenderer([material_w, threshold, smoothing] {
+        std::shared_ptr<VROMaterial> material = material_w.lock();
+        if (!material) {
+            return;
+        }
+        material->setChromaKeyFilteringRange(threshold, smoothing);
+    });
+}
+
 VRO_METHOD(void, nativeSetColorWriteMask)(VRO_ARGS
                                           VRO_REF(VROMaterial) material_j, VRO_STRING_ARRAY masks_j) {
     VRO_METHOD_PREAMBLE;

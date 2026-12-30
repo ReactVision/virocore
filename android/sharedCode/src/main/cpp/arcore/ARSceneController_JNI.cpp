@@ -846,6 +846,24 @@ VRO_METHOD(void, nativeGetCameraIntrinsics)(VRO_ARGS
     });
 }
 
+VRO_METHOD(void, nativeSetTorchEnabled)(VRO_ARGS
+                                        VRO_REF(VROARSceneController) arSceneControllerPtr,
+                                        jstring key_j, VRO_BOOL enabled) {
+    std::string keyStr = VRO_STRING_STL(key_j);
+    std::weak_ptr<VROARScene> arScene_w = std::dynamic_pointer_cast<VROARScene>(
+        VRO_REF_GET(VROARSceneController, arSceneControllerPtr)->getScene());
+    VRO_WEAK weakObj = VRO_NEW_WEAK_GLOBAL_REF(obj);
+    // ARCore is configured on the renderer thread, between frames.
+    VROPlatformDispatchAsyncRenderer([arScene_w, weakObj, keyStr, enabled] {
+        std::shared_ptr<VROARScene> arScene = arScene_w.lock();
+        std::shared_ptr<VROARSession> session = arScene ? arScene->getARSession() : nullptr;
+        std::string error = "No active AR session";
+        bool success = session && session->setTorchEnabled(enabled, &error);
+        rvFireScanJson(weakObj, keyStr, success ? std::string("{\"success\":true}")
+                                                : "{\"success\":false,\"error\":\"" + error + "\"}");
+    });
+}
+
 VRO_METHOD(void, nativeRvStartScan)(VRO_ARGS
                                     VRO_REF(VROARSceneController) arSceneControllerPtr) {
     std::weak_ptr<VROARScene> arScene_w = std::dynamic_pointer_cast<VROARScene>(

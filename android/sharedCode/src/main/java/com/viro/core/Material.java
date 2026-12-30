@@ -1329,6 +1329,20 @@ public class Material {
     }
 
     /**
+     * Set how much is removed by chroma key filtering. Both values are distances between colors that
+     * leave brightness out, where pure green and gray are about 0.53 apart. Not meant to be animated:
+     * each pair of values compiles its own shader.
+     *
+     * @param threshold Colors closer than this to the filtering color are fully transparent. The
+     *                  default is 0.1.
+     * @param smoothing How much further colors keep fading, from transparent to opaque. The default
+     *                  is 0.1.
+     */
+    public void setChromaKeyFilteringRange(float threshold, float smoothing) {
+        nativeSetChromaKeyFilteringRange(mNativeRef, threshold, smoothing);
+    }
+
+    /**
      * Add a shader modifier with the specified entry point. Shader modifiers allow custom GLSL
      * code to be injected at specific points in the rendering pipeline.
      *
@@ -1536,6 +1550,7 @@ public class Material {
     private native void nativeSetName(long nativeRef, String name);
     private native void nativeSetChromaKeyFilteringEnabled(long nativeRef, boolean enabled);
     private native void nativeSetChromaKeyFilteringColor(long nativeRef, int color);
+    private native void nativeSetChromaKeyFilteringRange(long nativeRef, float threshold, float smoothing);
     private native void nativeSetColorWriteMask(long nativeRef, String[] masks);
     private native void nativeAddShaderModifier(long nativeRef, String entryPoint, String shaderCode);
     private native void nativeAddShaderModifierWithVaryings(long nativeRef, String entryPoint, String shaderCode, String[] varyings, boolean requiresSceneDepth, boolean requiresCameraTexture);
