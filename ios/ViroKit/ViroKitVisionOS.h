@@ -14,11 +14,11 @@
 //    • UIKit / GLKit (not applicable on xros)
 //    • ARKit iOS session / frame types — the AR subsystem is not in this target
 //    • FBX loader (protobuf) — not recompiled for xros
-//    • Audio — no backend on visionOS; VRODriverVisionOS overrides it
-//
-//  Text and physics ARE included: freetype and bullet were built for xros in M5.
 //    • OpenGL / Cardboard / GVR
 //    • iOS-specific platform files (*iOS.h)
+//
+//  Text and physics ARE included: freetype and bullet were built for xros in M5. So is
+//  sound: VRODriverVisionOS makes it; include VROSound.h or VROAudioPlayer.h.
 //
 //  Render driver entry point: VRODriverVisionOS
 
@@ -51,6 +51,7 @@
 #import "VROMaterial.h"
 #import "VROMaterialVisual.h"
 #import "VROTexture.h"
+#import "VROTextureSubstrate.h"
 #import "VROLight.h"
 #import "VROImage.h"
 #import "VROShaderModifier.h"
@@ -150,15 +151,15 @@
 
 // ── FBX loader (fails cleanly here, but declared) ────────────────────────────
 // Same reasoning as VROARShadow below: VRT3DObject calls VROFBXLoader on its .vrx branch,
-// and Viro3DObject works here for GLB/GLTF. The stub in VROVisionOSRenderStubs.cpp reports
+// and Viro3DObject works here for GLB/GLTF. VROMetalUnsupported.cpp reports
 // failure through the callback, so only .vrx sources fail — not the component.
 #import "VROFBXLoader.h"
 
-// ── AR shadow (no-op here, but declared) ──────────────────────────────────────
+// ── AR shadow (unsupported here, but declared) ──────────────────────────────────────
 // The only AR header in this umbrella, and it earns its place: VRTQuad and VRTPolygon call
 // VROARShadow::apply() for the arShadowReceiver property, and both ViroQuad and ViroPolygon
-// work fine on visionOS otherwise. VROVisionOSRenderStubs.cpp gives it a no-op body, so the
-// declaration and the symbol agree — the property simply does nothing here.
+// work fine on visionOS otherwise. VROMetalUnsupported.cpp gives it a body that does nothing
+// but warn, so the declaration and the symbol agree.
 #import "VROARShadow.h"
 
 // ── Image and texture utilities ───────────────────────────────────────────────

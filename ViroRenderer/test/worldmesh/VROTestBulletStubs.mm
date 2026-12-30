@@ -47,3 +47,5 @@ void btCollisionObject::serializeSingleObject(btSerializer *) const {}
 int  btRigidBody::calculateSerializeBufferSize() const { return 0; }
 const char *btRigidBody::serialize(void *, btSerializer *) const { return "btRigidBodyDoubleData"; }
 void btRigidBody::serializeSingleObject(btSerializer *) const {}
+// On Intel, Clang emits the constraint vtable even for the mesh-only test.
+const char *btTypedConstraint::serialize(void *, btSerializer *) const { return btTypedConstraintDataName; }

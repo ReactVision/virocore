@@ -6,6 +6,12 @@ on:
       - main
   pull_request:
 
+# A new push to a pull request supersedes its older run. Without this every push
+# leaves an iosBuild waiting for a scarce macOS runner ahead of the newest one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   androidBuild:
     runs-on: ubuntu-latest
@@ -14,12 +20,28 @@ jobs:
       - name: set up JDK
         uses: actions/setup-java@v4
         with:
-          distribution: "adopt"
+          distribution: "temurin"
           java-version: 17
 
+      - name: Install rive-runtime host build dependencies
+        # build_rive.sh bootstraps premake from source; on Linux that needs libuuid headers.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends uuid-dev ninja-build
       - name: assemble ViroCore
         run: |
           ./gradlew :viroreact:assembleDebug
+        working-directory: ./android
+      - name: JNI exports
+        # Every native method in the debug AAR's classes must be exported by its
+        # .so files; a missing one only fails at runtime with UnsatisfiedLinkError.
+        run: |
+          NDK_VER="$(sed -nE 's/^[[:space:]]*ndkVersion[[:space:]]*=?[[:space:]]*"([0-9.]+)".*/\1/p' viroreact/build.gradle | head -1)"
+          python3 ../scripts/verify-aar-jni.py --ndk "$ANDROID_HOME/ndk/$NDK_VER" viroreact/build/outputs/aar/viroreact-debug.aar
+        working-directory: ./android
+      - name: Minified release build (R8)
+        # openxrtest minifies with the renderer AAR's consumer rules, so R8 fails
+        # here if a JNI-used class is unkept or a missing class is unaccounted for.
+        run: |
+          ./gradlew :openxrtest:assembleRelease
         working-directory: ./android
       - name: Upload result ViroCore
         uses: actions/upload-artifact@v4.6.0
@@ -44,8 +66,40 @@ jobs:
       - name: Install JDK
         uses: actions/setup-java@v4
         with:
-          distribution: "adopt"
+          distribution: "temurin"
           java-version: 17
+      - name: Install rive-runtime host build dependencies
+        # build_rive.sh bootstraps premake from source; on Linux that needs libuuid headers.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends uuid-dev ninja-build
+      - name: OpenXR binding host tests
+        run: |
+          for test in VROOpenXRSimpleControllerBindingsTest; do
+            c++ -std=c++14 -Wall -Wextra -Werror -UNDEBUG \
+              -IsharedCode/src/main/cpp -IsharedCode/src/main/cpp/include \
+              "sharedCode/src/test/cpp/$test.cpp" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+      - name: Hand joints host test
+        # Packs XR_EXT_hand_tracking joints for ViroViewOpenXR's listener,
+        # against a fake xrLocateHandJointsEXT.
+        run: |
+          c++ -std=c++14 -Wall -Wextra -Werror -UNDEBUG \
+            -IsharedCode/src/main/cpp -IsharedCode/src/main/cpp/include \
+            sharedCode/src/test/cpp/VROHandJointsOpenXRTest.cpp \
+            sharedCode/src/main/cpp/VROHandJointsOpenXR.cpp \
+            -o "$RUNNER_TEMP/VROHandJointsOpenXRTest"
+          "$RUNNER_TEMP/VROHandJointsOpenXRTest"
+      - name: Nitro canvas lookup host test
+        # Builds the nitro_canvas_lookup_v2 consumer with a fake producer
+        # export; -rdynamic lets dlsym(RTLD_DEFAULT) see it as on a device.
+        run: |
+          c++ -std=c++14 -Wall -Wextra -Werror -UNDEBUG -rdynamic \
+            -I../ViroRenderer \
+            sharedCode/src/test/cpp/VRONitroCanvasSourceTest.cpp \
+            ../ViroRenderer/VRONitroCanvasLookup.cpp \
+            ../ViroRenderer/VRONitroCanvasSource.cpp \
+            -ldl -o "$RUNNER_TEMP/VRONitroCanvasSourceTest"
+          "$RUNNER_TEMP/VRONitroCanvasSourceTest"
       - name: Code checks
         run: ./gradlew :viroreact:check
       - name: Archive Lint report
@@ -63,11 +117,10 @@ jobs:
       fail-fast: false
       matrix:
         xcode: ["16.4"]
-        macOS: ["macos-15"]
+        # Keep Xcode 16.4 and cross-compile the arm64 slices on the Intel host.
+        macOS: ["macos-15-intel"]
     steps:
       - uses: actions/checkout@v4.2.2
-      - name: Install gpg
-        run: brew install gnupg
       - uses: maxim-lobanov/setup-xcode@v1.6.0
         with:
           xcode-version: ${{ matrix.xcode }}
@@ -79,25 +132,72 @@ jobs:
           cd ios
           pod install --verbose
         shell: bash
-      - name: Xcodebuild iOS Renderer (non-static)
-        run: |
-          cd ios
-           set -o pipefail && xcodebuild \
-            -workspace ViroRenderer.xcworkspace \
-            -scheme ViroKit \
-            -sdk iphoneos \
-            -configuration Release | tee xcodebuild.log | xcpretty
-
-      # xcpretty hides what the compiler said when a step dies without a diagnostic it recognises
-      - name: Upload the raw xcodebuild log
-        if: failure()
-        uses: actions/upload-artifact@v4.6.0
+      - name: Find the Rive runtimes
+        id: rive
+        uses: actions/cache/restore@v4
         with:
-          name: ios_xcodebuild.log
-          path: ./ios/xcodebuild.log
+          path: |
+            apple/rive/out
+            apple/rive/dependencies
+          key: apple-rive-ios-xcode${{ matrix.xcode }}-${{ hashFiles('android/rive/RIVE_RUNTIME_COMMIT', 'apple/rive/premake5.lua', 'scripts/build-rive-runtime-apple.sh') }}
+      - name: Build the Rive runtimes
+        if: steps.rive.outputs.cache-hit != 'true'
+        run: scripts/build-rive-runtime-apple.sh ios-device ios-simulator
+      - name: Keep the Rive runtimes
+        if: steps.rive.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            apple/rive/out
+            apple/rive/dependencies
+          key: ${{ steps.rive.outputs.cache-primary-key }}
+      - name: Build and stage iOS framework
+        run: bash scripts/build_ios_framework.sh
 
       - name: Upload iOS Renderer artifact
         uses: actions/upload-artifact@v4.6.0
         with:
-          name: ios_dist.tgz
+          name: virokit-iphoneos
           path: ./ios/dist/
+          if-no-files-found: error
+
+
+  wasmBuild:
+    name: WebAssembly renderer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Install Emscripten SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git /tmp/emsdk
+          # Pinned: Emscripten 7.0 trims libc++'s transitive includes, and the
+          # vendored protobuf and basisu headers miss <algorithm>/<exception>
+          # under it. 6.0.13 is the last version main built green with.
+          /tmp/emsdk/emsdk install 6.0.13
+          /tmp/emsdk/emsdk activate 6.0.13
+
+      - name: Build Viro WebAssembly renderer
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /tmp/emsdk/emsdk_env.sh
+          cd wasm
+          ./build_web.sh
+          test -s products/build/viro-web.js
+          test -s products/build/viro-web.wasm
+          test -s products/build/viro-web.data
+
+      - name: Upload WASM renderer
+        uses: actions/upload-artifact@v4.6.0
+        with:
+          name: viro-web-renderer
+          path: |
+            wasm/products/build/viro-web.js
+            wasm/products/build/viro-web.wasm
+            wasm/products/build/viro-web.data

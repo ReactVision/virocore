@@ -41,34 +41,41 @@ std::shared_ptr<VROShaderModifier> VROBoneUBOMetal::createSkinningShaderModifier
     return sMetalSkinningModifier;
 }
 
-VROBoneUBOMetal::VROBoneUBOMetal(id<MTLDevice> device) {
-    // Initialise all bone matrices to identity so unskinned indices produce
-    // zero-displacement (same as OpenGL path initializing to identity).
-    VROBonesData data;
+VROBoneUBOMetal::VROBoneUBOMetal(id<MTLDevice> device) :
+    _device(device),
+    _bonesBuffer(nil) {
+    // Identity, so a bone index without a transform leaves its vertices in place.
     VROMatrix4f identity;
     for (int i = 0; i < kMaxBones; i++) {
-        memcpy(&data.bone_transforms[i * kFloatsPerBone], identity.getArray(),
+        memcpy(&_data.bone_transforms[i * kFloatsPerBone], identity.getArray(),
                kFloatsPerBone * sizeof(float));
     }
-    _bonesBuffer = [device newBufferWithBytes:&data
-                                       length:sizeof(VROBonesData)
-                                      options:MTLResourceStorageModeShared];
-    _bonesBuffer.label = @"VROBoneUBOMetal";
+    upload();
 }
 
 VROBoneUBOMetal::~VROBoneUBOMetal() {
-    _bonesBuffer = nil;
+    [_bonesBuffer release];
 }
 
 void VROBoneUBOMetal::update(const std::shared_ptr<VROSkinner> &skinner) {
-    VROBonesData *data = static_cast<VROBonesData *>([_bonesBuffer contents]);
     int numBones = skinner->getSkeleton()->getNumBones();
     for (int i = 0; i < numBones && i < kMaxBones; i++) {
         VROMatrix4f transform = skinner->getModelTransform(i);
-        memcpy(&data->bone_transforms[i * kFloatsPerBone],
+        memcpy(&_data.bone_transforms[i * kFloatsPerBone],
                transform.getArray(),
                kFloatsPerBone * sizeof(float));
     }
+    upload();
+}
+
+void VROBoneUBOMetal::upload() {
+    // A new buffer each time: frames in flight still read the previous one, and their
+    // command buffers keep it alive.
+    [_bonesBuffer release];
+    _bonesBuffer = [_device newBufferWithBytes:&_data
+                                        length:sizeof(_data)
+                                       options:MTLResourceStorageModeShared];
+    _bonesBuffer.label = @"VROBoneUBOMetal";
 }
 
 #endif  // VRO_METAL

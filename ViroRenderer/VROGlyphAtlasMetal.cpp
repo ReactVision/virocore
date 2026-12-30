@@ -38,19 +38,15 @@ static const int kGlyphPadding = 8;
 VROGlyphAtlasMetal::VROGlyphAtlasMetal(bool isOutline) :
     _texture2D(nil) {
     _outline = isOutline;
-    _luminanceAlphaBitmap = (uint8_t *)malloc( sizeof(uint8_t) * 2 *
-                                               kGlyphAtlasTextureSize * kGlyphAtlasTextureSize );
-
-    for (int j = 0; j < kGlyphAtlasTextureSize; j++) {
-        for (int i = 0; i < kGlyphAtlasTextureSize; i++) {
-            _luminanceAlphaBitmap[2 * (i + j * kGlyphAtlasTextureSize)] = 255;
-            _luminanceAlphaBitmap[2 * (i + j * kGlyphAtlasTextureSize) + 1] = 0;
-        }
+    // White everywhere, so that the text's colour comes from the material's diffuse colour.
+    // The alpha of each texel carries the coverage of the glyphs.
+    _bitmap.assign(4 * kGlyphAtlasTextureSize * kGlyphAtlasTextureSize, 255);
+    for (size_t i = 3; i < _bitmap.size(); i += 4) {
+        _bitmap[i] = 0;
     }
 }
 
 VROGlyphAtlasMetal::~VROGlyphAtlasMetal() {
-    free (_luminanceAlphaBitmap);
     [_texture2D release];
 }
 
@@ -109,15 +105,9 @@ void VROGlyphAtlasMetal::write(FT_Bitmap &bitmap, const VROAtlasLocation &locati
     int minU = location.minU;
     int minV = location.minV;
 
-    /*
-     Each pixel is an 8-bit luminance and 8-bit alpha pair. Luminance is held at 255 so
-     RGB sample as 1.0 and the text colour comes entirely from the material's diffuse
-     colour; alpha carries the glyph's coverage.
-     */
     for (int j = 0; j < texHeight; j++) {
         for (int i = 0; i < texWidth; i++) {
-            _luminanceAlphaBitmap[2 * (minU + i + (j + minV) * kGlyphAtlasTextureSize) + 0] = 255;
-            _luminanceAlphaBitmap[2 * (minU + i + (j + minV) * kGlyphAtlasTextureSize) + 1] = bitmap.buffer[i + bitmap.width * j];
+            _bitmap[4 * (minU + i + (j + minV) * kGlyphAtlasTextureSize) + 3] = bitmap.buffer[i + bitmap.width * j];
         }
     }
 }
@@ -136,9 +126,9 @@ void VROGlyphAtlasMetal::refreshTexture(std::shared_ptr<VRODriver> driver) {
     if (isNew) {
         MTLTextureDescriptor *descriptor = [MTLTextureDescriptor new];
         descriptor.textureType = MTLTextureType2D;
-        // RG8Unorm matches the OpenGL path's GL_RG8: R is luminance, G is coverage. The
-        // shader samples it through the same material slot, so the layout has to agree.
-        descriptor.pixelFormat = MTLPixelFormatRG8Unorm;
+        // The OpenGL path uploads two channels and swizzles them into (l, l, l, a). Not
+        // every Mac's GPU can swizzle a texture, so here all four are in the bitmap.
+        descriptor.pixelFormat = MTLPixelFormatRGBA8Unorm;
         descriptor.width  = kGlyphAtlasTextureSize;
         descriptor.height = kGlyphAtlasTextureSize;
         // Text is minified far more often than magnified, so the mip chain matters;
@@ -148,17 +138,9 @@ void VROGlyphAtlasMetal::refreshTexture(std::shared_ptr<VRODriver> driver) {
         while (dimension > 1) { dimension >>= 1; levels++; }
         descriptor.mipmapLevelCount = levels;
         descriptor.usage = MTLTextureUsageShaderRead;
-        // Shared so the CPU can refresh level 0 in place as new glyphs are packed in.
-        descriptor.storageMode = MTLStorageModeShared;
-
-        // Reproduce GL_LUMINANCE_ALPHA sampling. The OpenGL path relies on a two-channel
-        // texture reading back as (l, l, l, a); Metal samples RG8 literally as (r, g, 0, 1),
-        // which paints every glyph on an opaque red block. Swizzling R into RGB and G into
-        // A fixes it in the texture rather than in every shader that samples a glyph.
-        descriptor.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,
-                                                          MTLTextureSwizzleRed,
-                                                          MTLTextureSwizzleRed,
-                                                          MTLTextureSwizzleGreen);
+        // The storage mode stays at its default, which the CPU can write to refresh level 0
+        // in place as new glyphs are packed in: shared, or managed on a Mac with an Intel
+        // processor, where textures cannot be shared.
 
         _texture2D = [device newTextureWithDescriptor:descriptor];
         [descriptor release];
@@ -173,8 +155,8 @@ void VROGlyphAtlasMetal::refreshTexture(std::shared_ptr<VRODriver> driver) {
     MTLRegion region = MTLRegionMake2D(0, 0, kGlyphAtlasTextureSize, kGlyphAtlasTextureSize);
     [_texture2D replaceRegion:region
                   mipmapLevel:0
-                    withBytes:_luminanceAlphaBitmap
-                  bytesPerRow:kGlyphAtlasTextureSize * 2];
+                    withBytes:_bitmap.data()
+                  bytesPerRow:kGlyphAtlasTextureSize * 4];
 
     // Regenerate the mip chain. Unlike glGenerateMipmap this needs a command buffer, and
     // it has to complete before the atlas is sampled — the glyph is typically drawn on the
@@ -193,7 +175,7 @@ void VROGlyphAtlasMetal::refreshTexture(std::shared_ptr<VRODriver> driver) {
         std::unique_ptr<VROTextureSubstrate> substrate =
             std::unique_ptr<VROTextureSubstrateMetal>(new VROTextureSubstrateMetal(_texture2D));
         _texture = std::make_shared<VROTexture>(VROTextureType::Texture2D,
-                                                VROTextureInternalFormat::RG8,
+                                                VROTextureInternalFormat::RGBA8,
                                                 std::move(substrate));
     }
 }

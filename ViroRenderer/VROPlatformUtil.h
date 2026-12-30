@@ -212,7 +212,8 @@ void VROPlatformSetOpenGLContext(NSOpenGLContext *context, VROViewScene *scene);
 
 #endif
 
-#if VRO_PLATFORM_IOS || VRO_PLATFORM_MACOS
+// The visionOS target builds most of its files as plain C++, which cannot import Foundation.
+#if VRO_PLATFORM_IOS || VRO_PLATFORM_MACOS || (VRO_PLATFORM_VISION && defined(__OBJC__))
 #import <Foundation/Foundation.h>
 
 NSURLSessionDataTask *VROPlatformDownloadDataWithURL(NSURL *url, void (^completionBlock)(NSData *data, NSError *error));
@@ -253,6 +254,12 @@ jobject VROPlatformGetClassLoader(JNIEnv *jni, jobject jcontext);
 // This is safe to call from any thread, even those not spawned in Java
 // (i.e. threads created using pthread_create).
 jclass VROPlatformFindClass(JNIEnv *jni, jobject javaObject, const char *className);
+/*
+ Finds an app class (e.g. "com/viro/core/internal/AVPlayer") from any thread.
+ JNI FindClass only sees bootstrap classes on pure-native threads such as the
+ OpenXR render thread; this falls back to the app context's class loader.
+ */
+jclass VROPlatformFindAppClass(JNIEnv *env, const char *className);
 
 /*
  FindClass for a class of the app or of Viro ("com/viro/core/ARHitTestResult"), from any thread.

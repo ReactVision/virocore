@@ -28,7 +28,7 @@ abort "generate_shader_source: #{STRUCTURES} not found" unless File.exist?(STRUC
 # The file is: header comment, #ifndef guard, #if VRO_METAL, <the structures>, #endif,
 # #endif. Keep only the structures, and drop its own includes — Shaders.metal already
 # pulls in simd.
-structures = File.read(STRUCTURES)
+structures = File.read(STRUCTURES, encoding: 'UTF-8')
 metal_start = structures.index('#if VRO_METAL')
 abort 'generate_shader_source: no "#if VRO_METAL" in VROSharedStructures.h' if metal_start.nil?
 
@@ -41,7 +41,7 @@ body = body.strip
 body = body.sub(/^#endif[^\n]*\z/, '').strip while body =~ /^#endif[^\n]*\z/
 
 # ── Inline it into Shaders.metal ────────────────────────────────────────────────
-source = File.read(SHADERS)
+source = File.read(SHADERS, encoding: 'UTF-8')
 
 replaced = source.sub(/^\s*#include\s+"VROSharedStructures\.h"\s*\n/, body + "\n")
 abort 'generate_shader_source: Shaders.metal no longer includes VROSharedStructures.h' if replaced == source

@@ -27,6 +27,7 @@
 #ifndef VROMaterial_h
 #define VROMaterial_h
 
+#include <algorithm>
 #include <memory>
 #include <functional>
 #include <string>

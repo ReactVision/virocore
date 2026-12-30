@@ -23,7 +23,6 @@
 
 package com.viro.core;
 
-import android.opengl.GLSurfaceView;
 import android.util.Log;
 
 import com.viro.core.internal.GLTextureView;
@@ -35,8 +34,7 @@ import javax.microedition.khronos.egl.EGLSurface;
 
 /**
  * Implementation of {@link GLTextureView.EGLWindowSurfaceFactory} that
- * returns a Viro-compatible surface. Currently this means returning an sRGB-enabled
- * surface.
+ * returns an sRGB-enabled surface when the driver accepts it, otherwise a default surface.
  *
  * @hide
  */
@@ -56,6 +54,20 @@ public class ViroEGLTextureWindowSurfaceFactory implements GLTextureView.EGLWind
             };
 
             result = egl.eglCreateWindowSurface(display, config, nativeWindow, surfaceAttribs);
+            if (result == null || result == EGL10.EGL_NO_SURFACE) {
+                final int srgbError = egl.eglGetError();
+                if (srgbError == EGL10.EGL_BAD_ATTRIBUTE) {
+                    // A driver can reject the colorspace attribute even when it otherwise
+                    // supports this window. Viro queries the fallback surface's real colorspace.
+                    Log.i(TAG, "sRGB window surface rejected; retrying without a colorspace attribute");
+                    result = egl.eglCreateWindowSurface(display, config, nativeWindow,
+                            new int[] { EGL10.EGL_NONE });
+                } else {
+                    // eglGetError consumes the original error, so preserve it in the log.
+                    Log.e(TAG, "eglCreateWindowSurface failed: EGL error 0x"
+                            + Integer.toHexString(srgbError));
+                }
+            }
         } catch (IllegalArgumentException e) {
             // This exception indicates that the surface flinger surface
             // is not valid. This can happen if the surface flinger surface has

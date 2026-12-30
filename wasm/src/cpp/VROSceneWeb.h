@@ -54,6 +54,17 @@ public:
     void onPointerHover(bool active, float x, float y);
     void onRotate(int state, float radians, float x, float y);
 
+    // Forward a browser two-pointer pinch into Viro's existing pinch pipeline.
+    // state matches VROEventDelegate::PinchState: 1=start, 2=move, 3=end.
+    void onPinch(float scaleFactor, int state);
+
+    // Forward browser wheel / trackpad deltas to Viro's OnScroll path.
+    void onScroll(float x, float y);
+
+    // Show or hide the gaze reticle. A mouse or touch user aims with the
+    // pointer, so a dot fixed at screen centre only gets in the way there.
+    void setReticleVisible(bool visible);
+
     // Root node of the active scene — the C API attaches bridge-created nodes here.
     std::shared_ptr<VROPortal> getRootNode();
 
@@ -76,6 +87,7 @@ public:
     // camera background are injected from JS (slam-wasm). The scene graph is
     // reused; drawFrame() then drives the camera from the AR pose.
     void initAR();
+    void setFloorVisible(bool visible);
     std::shared_ptr<VROARSessionWeb> getARSession();
 
     // ViroARScene's displayPointCloud: draw the session's feature points as
@@ -128,6 +140,8 @@ private:
 
     // Demo-only: the cube node spun each frame by buildCubeScene().
     std::shared_ptr<VRONode> _boxNode;
+    // Demo floor — hidden in AR (camera passthrough) so the feed shows through.
+    std::shared_ptr<VRONode> _floorNode;
     // Retained because VRONode holds the event delegate only weakly.
     std::shared_ptr<VROEventDelegate> _cubeDelegate;
 

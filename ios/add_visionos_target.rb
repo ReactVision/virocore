@@ -1,10 +1,14 @@
 #!/usr/bin/env ruby
 # add_visionos_target.rb
 #
-# Adds ViroKitVisionOS static-library target to ViroRenderer.xcodeproj.
-# Run from any directory:  ruby ios/add_visionos_target.rb
+# Keeps the ViroKitVisionOS static-library target of ViroRenderer.xcodeproj in line with the
+# sources: creates it if missing, sets its build settings, and adds or removes files so that
+# it compiles exactly the selection below. Run it after adding a file to ViroRenderer/.
 #
-# Prerequisites: gem install xcodeproj  (already present in this workspace)
+#   ruby ios/add_visionos_target.rb          update the project
+#   ruby ios/add_visionos_target.rb --check  fail if it would change the target's files
+#
+# Prerequisites: gem install xcodeproj
 
 require 'xcodeproj'
 require 'pathname'
@@ -15,18 +19,10 @@ IOS_DIR     = File.expand_path('../ios/ViroKit', __dir__)
 
 proj = Xcodeproj::Project.open(PROJ_PATH)
 
-# ── Remove existing target so the script is idempotent ───────────────────────
-existing = proj.targets.find { |t| t.name == 'ViroKitVisionOS' }
-if existing
-  puts "Removing existing ViroKitVisionOS target…"
-  existing.remove_from_project
-  # Also remove the group
-  old_group = proj.main_group.find_subpath('ViroKitVisionOS')
-  old_group&.remove_from_project
-end
+CHECK_ONLY = ARGV.include?('--check')
 
-# ── Create static-library target ─────────────────────────────────────────────
-target = proj.new_target(:static_library, 'ViroKitVisionOS', :visionos, '1.0')
+target = proj.targets.find { |t| t.name == 'ViroKitVisionOS' } ||
+         proj.new_target(:static_library, 'ViroKitVisionOS', :visionos, '1.0')
 target.build_configuration_list.set_setting('SDKROOT', 'xros')
 target.build_configuration_list.set_setting('SUPPORTED_PLATFORMS', 'xros xrsimulator')
 target.build_configuration_list.set_setting('TARGETED_DEVICE_FAMILY', '7')
@@ -37,7 +33,11 @@ target.build_configuration_list.set_setting('IPHONEOS_DEPLOYMENT_TARGET', '')
 target.build_configuration_list.set_setting('GCC_PREPROCESSOR_DEFINITIONS', [
   '$(inherited)',
   'VRO_METAL=1',
+  'VIRO_WITH_RIVE=$(VIRO_WITH_RIVE)',
 ])
+# Rive needs the archives of scripts/build-rive-runtime-apple.sh. build_visionos.sh builds
+# them and passes 1; without them the Rive sources compile to stubs that say so.
+target.build_configuration_list.set_setting('VIRO_WITH_RIVE', '0')
 
 # Header search paths: ViroRenderer + ios/ViroKit (VisionOS subdir)
 header_paths = [
@@ -96,7 +96,6 @@ EXCLUDE_PATTERNS = [
   /VROGlyphAtlasOpenGL/i,
   /VROTextTest/i,          # test harness, not production
   /VRODebugHUD/i,          # debug overlay, not needed on visionOS
-  /VROReticle/i,           # Cardboard-era reticle; visionOS input comes from hands
 
   # FBX loader + protobuf helpers — needs protobuf (M5)
   /FBX/i,
@@ -109,7 +108,6 @@ EXCLUDE_PATTERNS = [
   /AnimBody/i,
   /SkeletonRenderer/i,
   /VROSkeletonRenderer/i,
-  /VROIKRig/i,
   /VROIKTest/i,
   /VROPose/i,              # pose filters for body tracking
   /VROOneEuro/i,           # also used only by body tracking
@@ -119,8 +117,14 @@ EXCLUDE_PATTERNS = [
   /VROInputControllerAR/i,
   /VROARImperative/i,
   /VROARNode/i,
+  /VROImageTrackerORB/i,
+  /VROTSDFVolume/i,
 
-  # GVR / Cardboard / stereoscopic distortion — not used on xros
+  # Basis Universal KTX2 transcoder — viro_basisu is not built for xros
+  /VROKTX2Texture/i,
+
+  # GVR / Cardboard / stereoscopic distortion — not used on xros, except
+  # VROSoundDataGVR.cpp (added below), which has nothing of GVR but the name
   /GVR/i,
   /Cardboard/i,
   /Distortion/i,
@@ -143,7 +147,7 @@ EXCLUDE_PATTERNS = [
   /Test\.cpp$/,            # VROBoxTest.cpp, VROGLTFTest.cpp, etc.
   /VROTestUtil/i,          # test utility that pulls in VRODriverOpenGL + FBX
 
-  # Post-processing passes not needed for M0 frame (shadow, bloom, tone map)
+  # GLSL render passes — VisionOS/VROMetalRenderPasses.cpp has the Metal ones
   /VROBRDFRenderPass/i,
   /VROToneMappingRenderPass/i,
   /VROGaussianBlurRenderPass/i,
@@ -152,16 +156,13 @@ EXCLUDE_PATTERNS = [
   /VROEquirectangularToCubeRenderPass/i,
   /VROIBLPreprocess/i,
 
-  # Portal / stencil rendering — not applicable to full-immersion (M3+)
-  /VROPortal/i,
-
   # Object recognition — CoreML dependency
   /VROObjectRecogniz/i,
 
   # C API
   /capi\//,
 
-  # OpenGL-only utility / UBO files — Metal uses VROConcurrentBuffer, not GL UBOs
+  # OpenGL-only utility / UBO files — Metal has its own
   /VROShaderProgram\.cpp/,
   /VRORenderUtil\.cpp/,
   /VROShaderFactory\.cpp/,
@@ -176,21 +177,25 @@ def excluded?(path)
   EXCLUDE_PATTERNS.any? { |pat| path.to_s.match?(pat) }
 end
 
-# Metal shader
-metal_files = Dir.glob("#{RENDERER_DIR}/*.metal")
-
-# VisionOS-specific sources (driver + linker stubs)
+# VisionOS-specific sources: driver, render targets, sound
 visionos_mm = [
   "#{IOS_DIR}/VisionOS/VRODriverVisionOS.mm",
   "#{IOS_DIR}/VisionOS/VRORenderTargetMetal.mm",
   "#{IOS_DIR}/VisionOS/VROMetalPostProcess.mm",
   "#{IOS_DIR}/VisionOS/VROMetalFrameTimer.mm",
+  "#{IOS_DIR}/VisionOS/VROSoundApple.mm",
+  "#{IOS_DIR}/VisionOS/VROSoundEngineApple.mm",
+  "#{IOS_DIR}/VisionOS/VROSoundFileApple.mm",
+  "#{IOS_DIR}/VisionOS/VROSoundGraphApple.mm",
+  "#{IOS_DIR}/VisionOS/VROSoundRoom.cpp",
+  "#{IOS_DIR}/VisionOS/VROSoundVoice.cpp",
 ]
 
 # .cpp files under VisionOS/ that reach Metal / ObjC headers and so must be compiled as
 # ObjC++ despite the extension.
 visionos_objcpp = [
-  "#{IOS_DIR}/VisionOS/VROVisionOSRenderStubs.cpp",
+  "#{IOS_DIR}/VisionOS/VROMetalRenderPasses.cpp",
+  "#{IOS_DIR}/VisionOS/VROMetalUnsupported.cpp",
 ]
 
 # Files that must be compiled as ObjC++ because they include Metal/ObjC headers.
@@ -201,6 +206,9 @@ OBJCPP_NAMES = %w[
   VROMaterialSubstrateMetal.cpp
   VROVideoTextureCacheMetal.cpp
   VROConcurrentBuffer.cpp
+  VRODriverMetal.cpp
+  VROMetalRasterState.cpp
+  VROMetalShaderTranslator.cpp
   VROPlatformUtil.cpp
   VROBoneUBOMetal.cpp
   VROParticleUBOMetal.cpp
@@ -227,48 +235,97 @@ ios_visionos_cpps = [
   "#{IOS_DIR}/VROImageiOS.cpp",
   # CoreText font lookup, shared with the iOS build; needs ObjC++.
   "#{IOS_DIR}/VROTypefaceiOS.cpp",
-].select { |f| File.exist?(f) }
+  "#{IOS_DIR}/VROAudioPlayeriOS.cpp",
+]
+ios_visionos_mm = [
+  "#{IOS_DIR}/VROAudioPlayerStreamiOS.mm",
+  "#{IOS_DIR}/VROColocationBridge.mm",
+  "#{IOS_DIR}/VROExternalSurfaceTextureImpl.mm",
+  "#{IOS_DIR}/Rive/VRORiveContentMetal.mm",
+]
 
-all_sources    = renderer_cpps + poly2tri_sources + visionos_mm
-objcpp_sources = renderer_objcpp + ios_visionos_cpps + visionos_objcpp
+# Renderer sources that the *.cpp glob or the exclusions above leave out.
+other_sources = [
+  "#{RENDERER_DIR}/VROSoundDataGVR.cpp",
+  "#{RENDERER_DIR}/tiny_obj_loader.cc",
+] + %w[AccessorABI AccessorBackend BackendSelector GeometryABI GeometryBackend].map { |name|
+  "#{RENDERER_DIR}/extension/VROEngine#{name}.cpp"
+}
 
-# ── Add a group for the new target ───────────────────────────────────────────
-visionos_group = proj.main_group.find_subpath('ViroKitVisionOS', true)
-visionos_group.set_source_tree('<group>')
+# These include Rive's headers, so they are compiled the way the Rive archives were
+# (docs/RIVE_APPLE.md).
+rive_sources = [
+  "#{IOS_DIR}/Rive/VRORiveMetalScene.mm",
+  "#{IOS_DIR}/Rive/VRORiveSharedSources.mm",
+]
+RIVE_FLAGS = [
+  '-std=c++17 -fobjc-arc -fno-rtti -fno-exceptions',
+  '-fvisibility=hidden -fvisibility-inlines-hidden',
+  '-I$(SRCROOT)/../apple/rive/include',
+  '-I$(SRCROOT)/../ViroRenderer/rive-runtime/include',
+  '-I$(SRCROOT)/../ViroRenderer/rive-runtime/renderer/include',
+  '-I$(SRCROOT)/../ViroRenderer/rive-runtime/dependencies',
+  '-I$(SRCROOT)/../apple/rive/out/yoga',
+].join(' ')
 
-def add_file(proj, group, abs_path, target, compiler_flags: nil)
-  file_ref = group.new_file(abs_path)
-  file_ref.set_source_tree('<absolute>')
-  build_files = target.add_file_references([file_ref])
-  if compiler_flags && build_files.first
-    build_files.first.settings = { 'COMPILER_FLAGS' => compiler_flags }
+metal_files = Dir.glob("#{RENDERER_DIR}/*.metal")
+
+flags_by_path = {}
+(renderer_cpps + poly2tri_sources + visionos_mm + ios_visionos_mm + other_sources + metal_files)
+  .each { |f| flags_by_path[f] = nil }
+(renderer_objcpp + ios_visionos_cpps + visionos_objcpp).each { |f| flags_by_path[f] = '-x objective-c++' }
+rive_sources.each { |f| flags_by_path[f] = RIVE_FLAGS }
+
+missing = flags_by_path.keys.reject { |f| File.exist?(f) }
+abort "add_visionos_target: no such file:\n  #{missing.join("\n  ")}" unless missing.empty?
+
+# ── Bring the target's files in line ─────────────────────────────────────────
+# The project mixes references relative to ios/ with ones relative to their group, so files
+# are compared by the path they resolve to.
+def resolved_path(file_ref)
+  if file_ref.source_tree == '<absolute>'
+    File.expand_path(file_ref.path, File.dirname(PROJ_PATH))
+  else
+    file_ref.real_path.to_s
   end
-  file_ref
 end
 
-# Add regular .cpp / .mm source files
-all_sources.each do |f|
-  next unless File.exist?(f)
-  add_file(proj, visionos_group, f, target)
-  puts "  + #{File.basename(f)}"
+phase = target.source_build_phase
+present = {}
+changes = []
+phase.files.to_a.each do |build_file|
+  path = build_file.file_ref && resolved_path(build_file.file_ref)
+  if path && flags_by_path.key?(path) && !present.key?(path)
+    present[path] = build_file
+  else
+    changes << "- #{path || 'dangling reference'}"
+    build_file.remove_from_project
+  end
 end
 
-# Add files that need ObjC++ compilation despite .cpp extension
-objcpp_sources.each do |f|
-  next unless File.exist?(f)
-  add_file(proj, visionos_group, f, target, compiler_flags: '-x objective-c++')
-  puts "  + #{File.basename(f)} (forced ObjC++)"
+group = proj.main_group.find_subpath('ViroKitVisionOS', true)
+flags_by_path.sort.each do |path, flags|
+  build_file = present[path]
+  unless build_file
+    changes << "+ #{path}"
+    file_ref = group.files.find { |f| resolved_path(f) == path } || group.new_file(path)
+    build_file = phase.add_file_reference(file_ref)
+  end
+  wanted = flags && { 'COMPILER_FLAGS' => flags }
+  if build_file.settings != wanted
+    changes << "~ #{path}" if present.key?(path)
+    build_file.settings = wanted
+  end
 end
+# References to files that no longer exist.
+group.files.to_a.each { |f| f.remove_from_project unless File.exist?(resolved_path(f)) }
 
-# Add .metal shader (compiled into default.metallib)
-metal_files.each do |f|
-  add_file(proj, visionos_group, f, target)
-  puts "  + #{File.basename(f)} (Metal shader)"
+root = "#{File.expand_path('..', __dir__)}/"
+puts changes.map { |change| change.sub(root, '') }
+if CHECK_ONLY
+  abort 'ViroKitVisionOS is out of date: run ruby ios/add_visionos_target.rb' unless changes.empty?
+  puts "ViroKitVisionOS lists the #{flags_by_path.size} files it should."
+else
+  proj.save
+  puts "ViroKitVisionOS: #{flags_by_path.size} source files."
 end
-
-# ── Save ─────────────────────────────────────────────────────────────────────
-proj.save
-puts "\nSaved. ViroKitVisionOS target added to #{PROJ_PATH}"
-puts "Added #{all_sources.count + objcpp_sources.count + metal_files.count} source files."
-puts "\nNext: open ViroRenderer.xcworkspace and build the ViroKitVisionOS scheme"
-puts "      targeting 'Any visionOS Simulator Device'."

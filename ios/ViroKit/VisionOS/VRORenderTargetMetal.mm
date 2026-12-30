@@ -28,17 +28,14 @@ VRORenderTargetMetal::VRORenderTargetMetal()
     , _encoder(nil)
     , _depthTexture(nil)
     , _passDescriptor(nil)
+    , _displayStencil(nil)
     , _numImages(1)
     , _enableMipmaps(false)
     , _needsDepthStencil(true)
     , _hydrated(true)
-    , _clearColorPending(false)
-    , _clearDepthPending(false)
-    , _clearStencilPending(false)
     , _imageIndex(0)
     , _cubeFace(0)
     , _mipLevel(0)
-    , _invalidated(false)
     , _displayPassStarted(false)
     , _metalViewport({})
     , _viewportSet(false)
@@ -58,17 +55,14 @@ VRORenderTargetMetal::VRORenderTargetMetal(VRORenderTargetType type,
     , _encoder(nil)
     , _depthTexture(nil)
     , _passDescriptor(nil)
+    , _displayStencil(nil)
     , _numImages(numImages < 1 ? 1 : numImages)
     , _enableMipmaps(enableMipmaps)
     , _needsDepthStencil(needsDepthStencil)
     , _hydrated(false)
-    , _clearColorPending(true)
-    , _clearDepthPending(true)
-    , _clearStencilPending(false)
     , _imageIndex(0)
     , _cubeFace(0)
     , _mipLevel(0)
-    , _invalidated(false)
     , _displayPassStarted(false)
     , _metalViewport({})
     , _viewportSet(false)
@@ -81,6 +75,7 @@ VRORenderTargetMetal::~VRORenderTargetMetal() {
         [_passDescriptor release];
         _passDescriptor = nil;
     }
+    [_displayStencil release];
 }
 
 // ── Type → Metal format mapping ──────────────────────────────────────────────
@@ -250,11 +245,58 @@ bool VRORenderTargetMetal::hydrate() {
     }
 
     _hydrated = true;
-    rebuildPassDescriptor();
     return true;
 }
 
-void VRORenderTargetMetal::rebuildPassDescriptor() {
+bool VRORenderTargetMetal::getFormats(VROMetalTargetFormats *outFormats) const {
+    VROMetalTargetFormats formats;
+    if (isDisplay()) {
+        if (!_passDescriptor) {
+            return false;
+        }
+        for (int i = 0; colorAttachment(i).texture; i++) {
+            id <MTLTexture> texture = colorAttachment(i).texture;
+            formats.color = texture.pixelFormat;
+            formats.sampleCount = (int)texture.sampleCount;
+            formats.colorAttachmentCount++;
+        }
+        if (id <MTLTexture> depth = _passDescriptor.depthAttachment.texture) {
+            formats.depth = depth.pixelFormat;
+            formats.sampleCount = (int)depth.sampleCount;
+        }
+        if (id <MTLTexture> stencil = _passDescriptor.stencilAttachment.texture) {
+            formats.stencil = stencil.pixelFormat;
+        }
+    } else {
+        if (_colorTextures.empty() && !_depthTexture) {
+            return false;
+        }
+        formats.colorAttachmentCount = (int)_colorTextures.size();
+        if (!_colorTextures.empty()) {
+            formats.color = _colorTextures[0].pixelFormat;
+        }
+        if (_depthTexture) {
+            formats.depth = _depthTexture.pixelFormat;
+            if (_depthTexture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+                formats.stencil = _depthTexture.pixelFormat;
+            }
+        }
+    }
+    *outFormats = formats;
+    return true;
+}
+
+MTLRenderPassColorAttachmentDescriptor *VRORenderTargetMetal::colorAttachment(int index) const {
+    // Eight is the most any Metal device has.
+    return (_passDescriptor && index < 8) ? _passDescriptor.colorAttachments[index] : nil;
+}
+
+int VRORenderTargetMetal::mipDimension(int size) const {
+    const int scaled = size >> _mipLevel;
+    return scaled > 0 ? scaled : 1;
+}
+
+void VRORenderTargetMetal::rebuildPassDescriptor(MTLLoadAction loadAction) {
     // The display's descriptor is supplied by the render loop, not built here.
     if (isDisplay()) {
         return;
@@ -267,19 +309,17 @@ void VRORenderTargetMetal::rebuildPassDescriptor() {
     // pool, so retain it.
     _passDescriptor = [[MTLRenderPassDescriptor renderPassDescriptor] retain];
 
-    // Binding clears. This matches VRORenderTargetOpenGL::bind(), which issues a
-    // glClear of colour, depth and stencil on every bind — "prevent logical buffer load by
-    // immediately clearing". The renderer relies on that: an offscreen target holds one
-    // frame's work and is fully redrawn the next, so preserving its contents leaves the
-    // previous frame underneath. It shows up as a trail behind anything that moves, and as
-    // a stale depth buffer that silently rejects fragments.
+    // Binding passes Clear, matching the glClear in VRORenderTargetOpenGL::bind(). An
+    // offscreen target holds one frame's work, so preserving it would leave the previous
+    // frame underneath: a trail behind anything that moves, and stale depth that rejects
+    // fragments.
     for (size_t i = 0; i < _colorTextures.size(); i++) {
         MTLRenderPassColorAttachmentDescriptor *attachment = _passDescriptor.colorAttachments[i];
         attachment.texture = _colorTextures[i];
         attachment.level   = _mipLevel;
         attachment.slice   = (metalTextureType() == MTLTextureTypeCube) ? _cubeFace : _imageIndex;
-        attachment.loadAction  = MTLLoadActionClear;
-        attachment.storeAction = _invalidated ? MTLStoreActionDontCare : MTLStoreActionStore;
+        attachment.loadAction  = loadAction;
+        attachment.storeAction = MTLStoreActionStore;
         attachment.clearColor  = MTLClearColorMake(_clearColor.x, _clearColor.y,
                                                   _clearColor.z, _clearColor.w);
     }
@@ -288,7 +328,7 @@ void VRORenderTargetMetal::rebuildPassDescriptor() {
         MTLRenderPassDepthAttachmentDescriptor *depth = _passDescriptor.depthAttachment;
         depth.texture     = _depthTexture;
         depth.slice       = (_type == VRORenderTargetType::DepthTextureArray) ? _imageIndex : 0;
-        depth.loadAction  = MTLLoadActionClear;
+        depth.loadAction  = loadAction;
         depth.storeAction = MTLStoreActionStore;
         depth.clearDepth  = 1.0;
 
@@ -296,7 +336,7 @@ void VRORenderTargetMetal::rebuildPassDescriptor() {
             MTLRenderPassStencilAttachmentDescriptor *stencil = _passDescriptor.stencilAttachment;
             stencil.texture      = _depthTexture;
             stencil.slice        = depth.slice;
-            stencil.loadAction   = MTLLoadActionClear;
+            stencil.loadAction   = loadAction;
             stencil.storeAction  = MTLStoreActionStore;
             stencil.clearStencil = 0;
         }
@@ -378,6 +418,71 @@ void VRORenderTargetMetal::setDisplayPass(MTLRenderPassDescriptor *descriptor) {
     _passDescriptor = [descriptor retain];
     _displayPassStarted = false;
     _encoder = nil;
+    attachDisplayStencil();
+}
+
+// Portals need a stencil buffer, and the drawables have only colour and depth. Its contents
+// are needed for one pass, so on a device it never leaves tile memory.
+void VRORenderTargetMetal::attachDisplayStencil() {
+    id <MTLTexture> depth = _passDescriptor.depthAttachment.texture;
+    if (!depth || !colorAttachment(0).texture || _passDescriptor.stencilAttachment.texture) {
+        return;
+    }
+    if (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+        _passDescriptor.stencilAttachment.texture      = depth;
+        _passDescriptor.stencilAttachment.slice        = _passDescriptor.depthAttachment.slice;
+        _passDescriptor.stencilAttachment.level        = _passDescriptor.depthAttachment.level;
+        _passDescriptor.stencilAttachment.loadAction   = MTLLoadActionClear;
+        _passDescriptor.stencilAttachment.storeAction  = MTLStoreActionDontCare;
+        _passDescriptor.stencilAttachment.clearStencil = 0;
+        return;
+    }
+
+    id <MTLDevice> device = depth.device;
+    if (![device supportsFamily:MTLGPUFamilyApple1]) {
+        // Only Apple GPUs take separate depth and stencil textures.
+        static bool reported = false;
+        if (!reported) {
+            reported = true;
+            pwarn("Portals drawn straight to the display need a stencil buffer, which this GPU cannot add "
+                  "to the drawable's depth texture. Enable HDR to draw them offscreen.");
+        }
+        return;
+    }
+
+    const NSUInteger layers = _passDescriptor.renderTargetArrayLength;
+    const MTLTextureType type = depth.sampleCount > 1
+        ? (layers > 0 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample)
+        : (layers > 0 ? MTLTextureType2DArray : MTLTextureType2D);
+    if (!_displayStencil || _displayStencil.width != depth.width || _displayStencil.height != depth.height ||
+        _displayStencil.textureType != type || _displayStencil.sampleCount != depth.sampleCount ||
+        _displayStencil.arrayLength != MAX(layers, (NSUInteger)1)) {
+
+        MTLTextureDescriptor *descriptor = [MTLTextureDescriptor new];
+        descriptor.textureType = type;
+        descriptor.pixelFormat = MTLPixelFormatStencil8;
+        descriptor.width  = depth.width;
+        descriptor.height = depth.height;
+        descriptor.sampleCount = depth.sampleCount;
+        descriptor.arrayLength = MAX(layers, (NSUInteger)1);
+        descriptor.usage = MTLTextureUsageRenderTarget;
+#if TARGET_OS_SIMULATOR
+        descriptor.storageMode = MTLStorageModePrivate;
+#else
+        descriptor.storageMode = MTLStorageModeMemoryless;
+#endif
+        [_displayStencil release];
+        _displayStencil = [device newTextureWithDescriptor:descriptor];
+        [descriptor release];
+        if (!_displayStencil) {
+            pwarn("Could not allocate the display's stencil buffer (%dx%d)", (int)depth.width, (int)depth.height);
+            return;
+        }
+    }
+    _passDescriptor.stencilAttachment.texture      = _displayStencil;
+    _passDescriptor.stencilAttachment.loadAction   = MTLLoadActionClear;
+    _passDescriptor.stencilAttachment.storeAction  = MTLStoreActionDontCare;
+    _passDescriptor.stencilAttachment.clearStencil = 0;
 }
 
 void VRORenderTargetMetal::endDisplayPass() {
@@ -393,6 +498,19 @@ void VRORenderTargetMetal::endDisplayPass() {
 }
 
 void VRORenderTargetMetal::bind() {
+    beginPass(MTLLoadActionClear);
+}
+
+void VRORenderTargetMetal::resume() {
+    beginPass(MTLLoadActionLoad);
+}
+
+// Attachments that were not stored cannot be read back; they start again from the clear.
+static MTLLoadAction reloadAction(MTLRenderPassAttachmentDescriptor *attachment) {
+    return attachment.storeAction == MTLStoreActionDontCare ? MTLLoadActionClear : MTLLoadActionLoad;
+}
+
+void VRORenderTargetMetal::beginPass(MTLLoadAction loadAction) {
     if (!_host) {
         pinfo("VRORenderTargetMetal: cannot bind — no render-pass host");
         return;
@@ -412,14 +530,19 @@ void VRORenderTargetMetal::bind() {
             // Reopening after an offscreen detour: keep what was already drawn.
             // CompositorServices requires stored depth for late-stage reprojection,
             // so the store actions stay as the render loop set them.
-            _passDescriptor.colorAttachments[0].loadAction = MTLLoadActionLoad;
-            _passDescriptor.depthAttachment.loadAction     = MTLLoadActionLoad;
+            for (int i = 0; colorAttachment(i).texture; i++) {
+                colorAttachment(i).loadAction = MTLLoadActionLoad;
+            }
+            _passDescriptor.depthAttachment.loadAction   = reloadAction(_passDescriptor.depthAttachment);
+            _passDescriptor.stencilAttachment.loadAction = reloadAction(_passDescriptor.stencilAttachment);
         }
     } else {
         if (!_hydrated && !hydrate()) {
+            // What is drawn for this target must not land in the previous one.
+            _host->endActiveEncoder();
             return;
         }
-        rebuildPassDescriptor();
+        rebuildPassDescriptor(loadAction);
     }
 
     // Metal allows one render command encoder per command buffer at a time.
@@ -441,15 +564,37 @@ void VRORenderTargetMetal::bind() {
     if (isDisplay()) {
         _displayPassStarted = true;
     } else {
-        _invalidated              = false;
         _attachmentSelectionDirty = false;
     }
 
     _encoder = encoder;
     if (_viewportSet) {
-        [encoder setViewport:_metalViewport];
+        MTLViewport viewport = _metalViewport;
+        if (_mipLevel > 0) {
+            viewport.width  = mipDimension(_width);
+            viewport.height = mipDimension(_height);
+        }
+        [encoder setViewport:viewport];
     }
     _host->onRenderTargetEncoderBegan(encoder);
+    if (loadAction == MTLLoadActionClear) {
+        resetStateForNewPass();
+    }
+}
+
+// What VRORenderTargetOpenGL::bind() resets, so a pass does not start with the masks or
+// the stencil function that the previous one left behind.
+void VRORenderTargetMetal::resetStateForNewPass() {
+    if (std::shared_ptr<VRODriver> driver = _host->getRenderPassDriver()) {
+        driver->setDepthWritingEnabled(true);
+        driver->setRenderTargetColorWritingMask(VROColorMaskAll);
+    }
+    for (VROMetalStencilFace *face : { &_stencil.front, &_stencil.back }) {
+        face->compare   = MTLCompareFunctionAlways;
+        face->reference = 0xFF;
+        face->readMask  = 0xFF;
+        face->writeMask = 0xFF;
+    }
 }
 
 void VRORenderTargetMetal::bindRead() {
@@ -469,100 +614,98 @@ void VRORenderTargetMetal::invalidate() {
 }
 
 // ── Blits ────────────────────────────────────────────────────────────────────
-
-//  Only blitDepth is exercised by VROChoreographer (the display blit goes through
-//  a post-process instead). All three use a MTLBlitCommandEncoder, which copies
-//  but cannot flip: a flipped blit needs a draw, so flipY is reported rather than
-//  silently ignored.
-
-static void VROBlitMetalTexture(id <MTLCommandBuffer> commandBuffer,
-                                id <MTLTexture> source,
-                                id <MTLTexture> destination) {
-    if (!commandBuffer || !source || !destination) {
-        return;
-    }
-    if (source.pixelFormat != destination.pixelFormat) {
-        // A Metal blit cannot convert formats, and for the scene-depth capture it never will:
-        // the HDR target needs Depth32Float_Stencil8 (260) because portals stencil against it,
-        // while a DepthTextureRaw target is plain Depth32Float (252) so it can be sampled as a
-        // depth texture. The mismatch is structural, not a misconfiguration.
-        //
-        // It also costs nothing today. The only consumer of the captured texture is
-        // VROTextureReference::SceneDepth, which is resolved by VROMaterialShaderBinding — an
-        // OpenGL-only path. VROMaterialSubstrateMetal builds its texture list from material
-        // visuals plus the explicit shadow/IBL slots and never looks at a global texture
-        // reference, so nothing on Metal would sample the copy even if it succeeded. Making the
-        // formats match would buy a per-frame depth copy that no shader reads.
-        //
-        // The real gap is one level up and worth a ticket rather than a format change: a
-        // material declaring requiresSceneDepth (or requiresCameraTexture) is silently inert on
-        // Metal. Fixing that means teaching the Metal substrate to resolve global texture
-        // references; only then does this blit need to work.
-        static bool sReported = false;
-        if (!sReported) {
-            sReported = true;
-            pinfo("VRORenderTargetMetal: blit skipped — pixel formats differ (%lu vs %lu)",
-                  (unsigned long)source.pixelFormat, (unsigned long)destination.pixelFormat);
-        }
-        return;
-    }
-    const NSUInteger width  = source.width  < destination.width  ? source.width  : destination.width;
-    const NSUInteger height = source.height < destination.height ? source.height : destination.height;
-
-    id <MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-    [blit copyFromTexture:source
-              sourceSlice:0
-              sourceLevel:0
-             sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(width, height, 1)
-                toTexture:destination
-         destinationSlice:0
-         destinationLevel:0
-        destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-}
+//
+// Colour and depth are copied by drawing, because a blit encoder can neither flip nor
+// change format, and both are asked of it: recordings are flipped, and the scene depth goes
+// from Depth32Float_Stencil8 into Depth32Float. The pass the renderer had open is reopened
+// afterwards.
 
 void VRORenderTargetMetal::blitColor(std::shared_ptr<VRORenderTarget> destination, bool flipY,
                                      std::shared_ptr<VRODriver> driver) {
-    if (!_host || _colorTextures.empty()) {
+    std::shared_ptr<VRORenderTargetMetal> target = std::dynamic_pointer_cast<VRORenderTargetMetal>(destination);
+    if (!_host || !target || _colorTextures.empty()) {
+        pwarn("blitColor needs an offscreen source and a Metal destination");
         return;
     }
-    std::shared_ptr<VRORenderTargetMetal> target =
-        std::dynamic_pointer_cast<VRORenderTargetMetal>(destination);
-    if (!target) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    if (target->isDisplay()) {
+        pass.colorAttachments[0] = target->colorAttachment(0);
+    } else if (target->hydrate() && !target->_colorTextures.empty()) {
+        pass.colorAttachments[0].texture = target->_colorTextures[0];
+    }
+    if (!pass.colorAttachments[0].texture) {
+        pwarn("blitColor: the destination has no colour attachment");
         return;
     }
-    if (flipY) {
-        pinfo("VRORenderTargetMetal: blitColor(flipY) is not supported — a flip needs a draw pass");
+    pass.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    _host->copyByDrawing(_colorTextures[0], pass, flipY);
+}
+
+void VRORenderTargetMetal::blitDepth(std::shared_ptr<VRORenderTarget> destination) {
+    std::shared_ptr<VRORenderTargetMetal> target = std::dynamic_pointer_cast<VRORenderTargetMetal>(destination);
+    if (!_host || !target || !_depthTexture || target->isDisplay() ||
+        !target->hydrate() || !target->_depthTexture) {
+        pwarn("blitDepth needs offscreen targets with depth attachments");
         return;
     }
-    _host->endActiveEncoder();
-    VROBlitMetalTexture(_host->getFrameCommandBuffer(),
-                        _colorTextures[0], target->getMetalTexture(0));
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture     = target->_depthTexture;
+    pass.depthAttachment.loadAction  = MTLLoadActionDontCare;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    if (target->_depthTexture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+        pass.stencilAttachment.texture     = target->_depthTexture;
+        pass.stencilAttachment.loadAction  = MTLLoadActionLoad;
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+    }
+    _host->copyByDrawing(_depthTexture, pass, false);
 }
 
 void VRORenderTargetMetal::blitStencil(std::shared_ptr<VRORenderTarget> destination, bool flipY,
                                        std::shared_ptr<VRODriver> driver) {
-    // The stencil lives in the combined Depth32Float_Stencil8 texture, so a stencil
-    // blit is a depth blit.
-    blitDepth(destination);
-}
+    std::shared_ptr<VRORenderTargetMetal> target = std::dynamic_pointer_cast<VRORenderTargetMetal>(destination);
+    const MTLPixelFormat combined = MTLPixelFormatDepth32Float_Stencil8;
+    if (!_host || !target || target->isDisplay() || flipY ||
+        !_depthTexture || _depthTexture.pixelFormat != combined ||
+        !target->hydrate() || !target->_depthTexture || target->_depthTexture.pixelFormat != combined ||
+        target->_width != _width || target->_height != _height) {
+        // The display's stencil exists only in tile memory while its pass is open, and a
+        // fragment shader cannot write stencil on every device, so these cannot be done.
+        pwarn("blitStencil supports only unflipped copies between offscreen targets of the same size");
+        return;
+    }
 
-void VRORenderTargetMetal::blitDepth(std::shared_ptr<VRORenderTarget> destination) {
-    if (!_host || !_depthTexture) {
+    // Through a buffer, because a texture-to-texture copy would take the depth along.
+    id <MTLCommandBuffer> commandBuffer = _host->getFrameCommandBuffer();
+    if (!commandBuffer) {
+        pwarn("blitStencil outside a frame");
         return;
     }
-    std::shared_ptr<VRORenderTargetMetal> target =
-        std::dynamic_pointer_cast<VRORenderTargetMetal>(destination);
-    if (!target) {
+    const NSUInteger bytes = (NSUInteger)_width * (NSUInteger)_height;
+    id <MTLBuffer> stencil = [_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!stencil) {
+        pwarn("blitStencil: out of memory");
         return;
     }
-    if (!target->_hydrated) {
-        target->hydrate();
-    }
+    const MTLSize size = MTLSizeMake(_width, _height, 1);
+    const bool interrupted = _host->hasOpenEncoder();
     _host->endActiveEncoder();
-    VROBlitMetalTexture(_host->getFrameCommandBuffer(),
-                        _depthTexture, target->getMetalDepthTexture());
+    id <MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+    [blit copyFromTexture:_depthTexture sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
+                 toBuffer:stencil destinationOffset:0
+   destinationBytesPerRow:_width destinationBytesPerImage:bytes
+                  options:MTLBlitOptionStencilFromDepthStencil];
+    [blit copyFromBuffer:stencil sourceOffset:0
+       sourceBytesPerRow:_width sourceBytesPerImage:bytes sourceSize:size
+               toTexture:target->_depthTexture destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)
+                 options:MTLBlitOptionStencilFromDepthStencil];
+    [blit endEncoding];
+    [stencil release];   // The command buffer keeps it until the copy has run.
+    if (interrupted) {
+        _host->resumeBoundTarget();
+    }
 }
 
 // ── Framebuffer lifecycle ────────────────────────────────────────────────────
@@ -644,8 +787,18 @@ void VRORenderTargetMetal::attachTexture(std::shared_ptr<VROTexture> texture, in
     }
     VROTextureSubstrate *substrate = texture->getSubstrate(0, driver, true);
     VROTextureSubstrateMetal *metalSubstrate = dynamic_cast<VROTextureSubstrateMetal *>(substrate);
-    if (!metalSubstrate) {
-        pinfo("VRORenderTargetMetal: attachTexture ignored — substrate is not Metal-backed");
+    if (!metalSubstrate || !metalSubstrate->getTexture()) {
+        pwarn("VRORenderTargetMetal: attachTexture ignored — the texture has no Metal storage");
+        return;
+    }
+    // Allocate the attachments this texture does not replace, the depth buffer above all.
+    if (!_viewportSet) {
+        _width  = (int)metalSubstrate->getTexture().width;
+        _height = (int)metalSubstrate->getTexture().height;
+        _metalViewport = { 0.0, 0.0, (double)_width, (double)_height, 0.0, 1.0 };
+        _viewportSet = true;
+    }
+    if (!hydrate()) {
         return;
     }
     if ((int)_colorTextures.size() <= attachment) {
@@ -659,8 +812,7 @@ void VRORenderTargetMetal::attachTexture(std::shared_ptr<VROTexture> texture, in
     [_colorTextures[attachment] release];
     _colorTextures[attachment] = [metalSubstrate->getTexture() retain];
     _textureWrappers[attachment] = texture;
-    _hydrated = true;
-    rebuildPassDescriptor();
+    _attachmentSelectionDirty = true;
 }
 
 const std::shared_ptr<VROTexture> VRORenderTargetMetal::getTexture(int attachment) const {
@@ -672,11 +824,7 @@ const std::shared_ptr<VROTexture> VRORenderTargetMetal::getTexture(int attachmen
 
 // ── Clears ───────────────────────────────────────────────────────────────────
 
-// No-ops by design. Binding an offscreen target already clears colour, depth and stencil,
-// which is what these calls are asking for — see rebuildPassDescriptor. Metal cannot clear
-// inside a pass anyway: a clear is a load action, decided when the encoder is created, so a
-// clear requested after bind() could only be honoured by ending the pass and discarding
-// whatever had been drawn into it.
+// Nothing to do: binding already cleared, and Metal cannot clear inside a pass.
 void VRORenderTargetMetal::clearColor() {
 }
 
@@ -690,34 +838,65 @@ void VRORenderTargetMetal::clearDepthAndColor() {
 }
 
 // ── Stencil ──────────────────────────────────────────────────────────────────
+//
+// The same operations and masks as VRORenderTargetOpenGL. Portals use the lower four bits.
+
+static const uint32_t kPortalStencilMask = 0x0F;
+
+static MTLCompareFunction toMetal(VROStencilFunc func) {
+    switch (func) {
+        case VROStencilFunc::Never:          return MTLCompareFunctionNever;
+        case VROStencilFunc::Less:           return MTLCompareFunctionLess;
+        case VROStencilFunc::LessOrEqual:    return MTLCompareFunctionLessEqual;
+        case VROStencilFunc::Greater:        return MTLCompareFunctionGreater;
+        case VROStencilFunc::GreaterOrEqual: return MTLCompareFunctionGreaterEqual;
+        case VROStencilFunc::Equal:          return MTLCompareFunctionEqual;
+        case VROStencilFunc::NotEqual:       return MTLCompareFunctionNotEqual;
+        case VROStencilFunc::Always:         return MTLCompareFunctionAlways;
+    }
+    return MTLCompareFunctionAlways;
+}
+
+template <typename Change>
+void VRORenderTargetMetal::changeStencil(VROFace face, Change change) {
+    if (face != VROFace::Back) {
+        change(_stencil.front);
+    }
+    if (face != VROFace::Front) {
+        change(_stencil.back);
+    }
+    if (std::shared_ptr<VRODriver> driver = _host ? _host->getRenderPassDriver() : nullptr) {
+        driver->setStencilTestEnabled(true);
+    }
+}
 
 void VRORenderTargetMetal::enablePortalStencilWriting(VROFace face) {
-    _stencil.writing = true;
-    _stencil.removal = false;
+    changeStencil(face, [](VROMetalStencilFace &state) {
+        state.passOperation = MTLStencilOperationIncrementClamp;
+        state.writeMask = kPortalStencilMask;
+    });
 }
 
 void VRORenderTargetMetal::enablePortalStencilRemoval(VROFace face) {
-    _stencil.writing = true;
-    _stencil.removal = true;
+    changeStencil(face, [](VROMetalStencilFace &state) {
+        state.passOperation = MTLStencilOperationDecrementClamp;
+        state.writeMask = kPortalStencilMask;
+    });
 }
 
 void VRORenderTargetMetal::disablePortalStencilWriting(VROFace face) {
-    _stencil.writing = false;
-    _stencil.removal = false;
+    changeStencil(face, [](VROMetalStencilFace &state) {
+        state.passOperation = MTLStencilOperationKeep;
+    });
 }
 
 void VRORenderTargetMetal::setPortalStencilPassFunction(VROFace face, VROStencilFunc func, int ref) {
-    switch (func) {
-        case VROStencilFunc::Never:          _stencil.compareFunc = MTLCompareFunctionNever;        break;
-        case VROStencilFunc::Less:           _stencil.compareFunc = MTLCompareFunctionLess;         break;
-        case VROStencilFunc::LessOrEqual:    _stencil.compareFunc = MTLCompareFunctionLessEqual;    break;
-        case VROStencilFunc::Greater:        _stencil.compareFunc = MTLCompareFunctionGreater;      break;
-        case VROStencilFunc::GreaterOrEqual: _stencil.compareFunc = MTLCompareFunctionGreaterEqual; break;
-        case VROStencilFunc::Equal:          _stencil.compareFunc = MTLCompareFunctionEqual;        break;
-        case VROStencilFunc::NotEqual:       _stencil.compareFunc = MTLCompareFunctionNotEqual;     break;
-        case VROStencilFunc::Always:         _stencil.compareFunc = MTLCompareFunctionAlways;       break;
-    }
-    _stencil.reference = ref;
+    changeStencil(face, [func, ref](VROMetalStencilFace &state) {
+        state.compare   = toMetal(func);
+        // The upper bits stay set, as on OpenGL; the read mask leaves them out of the test.
+        state.reference = 0xF0 | (kPortalStencilMask & ref);
+        state.readMask  = kPortalStencilMask;
+    });
 }
 
 #endif  // VRO_METAL

@@ -1,0 +1,7 @@
+// Host-test stand-in for <sys/system_properties.h>: no properties are set.
+#pragma once
+#define PROP_VALUE_MAX 92
+static inline int __system_property_get(const char *, char *value) {
+    value[0] = '\0';
+    return 0;
+}

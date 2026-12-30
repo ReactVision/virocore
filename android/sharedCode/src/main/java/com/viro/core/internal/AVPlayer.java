@@ -31,11 +31,13 @@ import android.util.Log;
 import android.view.Surface;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.OptIn;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
+import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSourceFactory;
@@ -60,6 +62,7 @@ import java.util.concurrent.FutureTask;
 /**
  * Wraps the Android ExoPlayer and can be controlled via JNI.
  */
+@OptIn(markerClass = UnstableApi.class)
 public class AVPlayer {
 
     private static final String TAG = "Viro";

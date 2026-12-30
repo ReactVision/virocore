@@ -1,0 +1,34 @@
+name: Apple Rive runtime
+
+on:
+  pull_request:
+    paths:
+      - "apple/rive/**"
+      - "scripts/build-rive-runtime-apple.sh"
+      - "ViroRenderer/rive-runtime/**"
+      - ".github/workflows/apple-rive-runtime.yml"
+  workflow_dispatch:
+
+# A new push supersedes the older run instead of queueing another macOS job.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-device-runtimes:
+    # Same host as iosBuild: arm64 macOS runners are often unavailable. Xcode 16.4, the
+    # default on this image, includes the iOS and visionOS device SDKs.
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Validate build script syntax
+        run: bash -n scripts/build-rive-runtime-apple.sh
+      - name: Build iOS and visionOS Rive Metal archives
+        run: bash scripts/build-rive-runtime-apple.sh
+      - name: Verify archive outputs
+        run: |
+          test -s apple/rive/out/ios-device/libviro_rive_runtime.a
+          test -s apple/rive/out/visionos-device/libviro_rive_runtime.a

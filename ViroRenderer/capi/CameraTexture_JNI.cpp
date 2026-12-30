@@ -36,6 +36,11 @@
  *     → nativeDispose                : deletes PersistentRef, releasing the shared_ptr
  */
 
+// VRO_PLATFORM_ANDROID comes from VRODefines.h. Testing it before any header
+// defined it compiled this whole file out, so none of the CameraTexture natives
+// were exported and every call threw UnsatisfiedLinkError.
+#include "VRODefines.h"
+
 #if VRO_PLATFORM_ANDROID
 
 #include <memory>

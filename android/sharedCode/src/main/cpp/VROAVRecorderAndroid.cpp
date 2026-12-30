@@ -271,7 +271,12 @@ void VROAVRecorderAndroid::setPassthroughBackground(const uint8_t *y, const uint
     _backgroundUV.assign(uv, uv + (size_t) (width / 2) * (height / 2) * 2);
     _backgroundWidth = width;
     _backgroundHeight = height;
-    memcpy(_backgroundH, H, sizeof(_backgroundH));
+    // The camera supplies rows. GLES only accepts column-major uniforms.
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            _backgroundH[col * 3 + row] = H[row * 3 + col];
+        }
+    }
     _backgroundFresh = true;
     _hasBackground = true;
 }
@@ -374,7 +379,7 @@ void VROAVRecorderAndroid::drawPassthroughBackground(std::shared_ptr<VRODriver> 
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
     glBindVertexArray(0);
     glUseProgram(_backgroundProgram);
-    glUniformMatrix3fv(_backgroundHLoc, 1, GL_TRUE, _backgroundH);   // H is row-major
+    glUniformMatrix3fv(_backgroundHLoc, 1, GL_FALSE, _backgroundH);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, _backgroundYTex);

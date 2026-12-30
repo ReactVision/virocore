@@ -40,6 +40,7 @@
 #include <MetalKit/MetalKit.h>
 
 #include "VROBoneUBOMetal.h"
+#include "VROMetalRasterState.h"
 
 class VROGeometry;
 class VROMaterial;
@@ -49,10 +50,18 @@ class VRORenderContext;
 class VRODriver;
 class VRODriverMetal;
 class VROMaterialSubstrateMetal;
-class VROConcurrentBuffer;
 
+/*
+ The vertices of one geometry element (or of every element, when the geometry does not
+ give each its own), interleaved into a single buffer.
+ */
 struct VROVertexArrayMetal {
-    id <MTLBuffer> buffer;
+    id <MTLBuffer> buffer = nil;
+    MTLVertexDescriptor *descriptor = nil;
+
+    // What the buffer was gathered from, so a dynamic geometry can be gathered again.
+    std::vector<std::shared_ptr<VROGeometrySource>> sources;
+    std::vector<uint64_t> versions;
 };
 
 struct VROGeometryElementMetal {
@@ -60,21 +69,20 @@ struct VROGeometryElementMetal {
     MTLPrimitiveType primitiveType;
     int indexCount;
     MTLIndexType indexType;
-    int indexBufferOffset;
+    // How many indices the buffer holds, the most indexCount can grow to.
+    int indexCapacity;
+    // Index into _vertexArrays.
+    int vertexArray;
 };
 
 /*
  Metal representation of a VROGeometry. 
  
- Each set of VROGeometrySources that share the same underlying data buffer are combined
- together into a single VROGeometrySourceMetal, which contains a single MTLBuffer,
- and single MTLVertexDescriptor that describes the interleaved data between the geometry
- sources. At rendering time, all of these vertex buffers are attached to the render encoder
- in successive indexes, starting at 0, via [renderEncoder setVertexBuffer:offset:atIndex:].
+ The VROGeometrySources of each element are interleaved into one MTLBuffer, described by
+ one MTLVertexDescriptor and bound at vertex buffer index 0.
  
  For each VROGeometryElement, we create a VROGeometryElementMetal, which contains all the
- information necessary for [renderEncoder drawIndexedPrimitives] using the attached 
- vertex buffers.
+ information necessary for [renderEncoder drawIndexedPrimitives] using that buffer.
  */
 class VROGeometrySubstrateMetal : public VROGeometrySubstrate {
     
@@ -84,8 +92,13 @@ public:
                               VRODriverMetal &driver);
     virtual ~VROGeometrySubstrateMetal();
     
+    /*
+     Per-frame upload: bone transforms, and the vertices and primitive counts of dynamic
+     geometry. Each upload goes to a new buffer, because frames in flight still read the
+     previous one.
+     */
     void update(const VROGeometry &geometry,
-                std::shared_ptr<VRODriver> &driver) override {}
+                std::shared_ptr<VRODriver> &driver) override;
 
     void render(const VROGeometry &geometry,
                 int elementIndex,
@@ -116,153 +129,88 @@ public:
                                   std::shared_ptr<VRODriver> &driver) override;
 
 private:
-    
-    MTLVertexDescriptor *_vertexDescriptor;
-    std::vector<VROVertexArrayMetal> _vars;
-    std::vector<VROGeometryElementMetal> _elements;
-    
-    /*
-     Pipeline and depth states for each geometry element. Note that pipeline 
-     state is determined by both the geometry (by way of the _vertexDescriptor) 
-     and the material; this is why it's not a member of the VROMaterialSubstrate.
-     */
-    /*
-     Pipeline states per element, keyed by the attachment configuration of the target
-     being rendered into. A pipeline must declare exactly the attachments its pass has,
-     and the same geometry is drawn into the display (one attachment) and into the HDR
-     target (two to four), so a single pipeline per element is not enough — and the
-     configuration is not knowable when the substrate is constructed.
-     */
-    struct TargetConfig {
-        int colorAttachmentCount = 1;
-        MTLPixelFormat colorFormat   = MTLPixelFormatInvalid;
-        MTLPixelFormat depthFormat   = MTLPixelFormatInvalid;
-        MTLPixelFormat stencilFormat = MTLPixelFormatInvalid;
 
-        uint64_t key() const {
-            return (uint64_t)colorAttachmentCount
-                 | ((uint64_t)colorFormat   << 8)
-                 | ((uint64_t)depthFormat   << 24)
-                 | ((uint64_t)stencilFormat << 40);
-        }
+    /*
+     Everything a pipeline state depends on. The target's attachments, the blend mode and
+     the colour mask are only known when a draw is encoded, so pipelines are built then.
+     The functions are kept alive by VROMaterialSubstrateMetal's pools.
+     */
+    struct PipelineKey {
+        int vertexArray;
+        const void *vertexFunction;
+        const void *fragmentFunction;
+        VROMetalTargetFormats formats;
+        int blendMode;
+        NSUInteger colorWriteMask;
+
+        bool operator<(const PipelineKey &other) const;
     };
 
-    static TargetConfig currentTargetConfig(VRODriverMetal &metal);
-
-    std::vector<std::map<uint64_t, id <MTLRenderPipelineState>>> _elementPipelineStates;
-    std::vector<id <MTLDepthStencilState>> _elementDepthStates;
-
-    id <MTLRenderPipelineState> pipelineStateForElement(int elementIndex,
-                                                        const std::shared_ptr<VROMaterial> &material,
-                                                        VRODriverMetal &metal,
-                                                        const TargetConfig &config);
-    
-    /*
-     Uniforms for the view.
-     */
-    VROConcurrentBuffer *_viewUniformsBuffer;
+    id <MTLDevice> _device;
+    std::vector<VROVertexArrayMetal> _vertexArrays;
+    std::vector<VROGeometryElementMetal> _elements;
+    std::map<PipelineKey, id <MTLRenderPipelineState>> _pipelineStates;
 
     /*
-     Bone transform buffer — non-null when the geometry has a VROSkinner.
-     Updated every draw call before binding at vertex-buffer index 5.
+     Bone transforms, bound at vertex buffer index 5. Null unless the geometry has a
+     VROSkinner.
      */
     std::unique_ptr<VROBoneUBOMetal> _boneUBO;
 
     /*
-     Phong shaders require a per-vertex float4 color at attribute(2).
-     Geometries that lack a Color source (VROBox, VROSphere, VROSurface) get a
-     constant white value injected via a 1-element buffer at vertex slot 1.
+     Attributes the shaders declare and the geometry does not have (a VROBox has no
+     vertex colours) read a constant from this buffer.
      */
-    bool _needsFakeColorBuffer;
-    id <MTLBuffer> _fakeColorBuffer;
-    
-    /*
-     Parse the given geometry elements and populate the _elements vector with the
-     results.
-     */
-    void readGeometryElements(id <MTLDevice> device,
-                              const std::vector<std::shared_ptr<VROGeometryElement>> &elements);
-    
-    /*
-     Parse the given geometry sources and populate the _vars vector with the
-     results.
-     */
-    void readGeometrySources(id <MTLDevice> device,
-                             const std::vector<std::shared_ptr<VROGeometrySource>> &sources);
-    
-    /*
-     Update the render pipeline state and depth-stencil pipeline state in response to materials
-     changing.
-     */
-    void updatePipelineStates(const VROGeometry &geometry,
-                              VRODriverMetal &driver);
-    
-    /*
-     Create a pipeline state from the given material, using the current _vertexDescriptor.
-     */
-    id <MTLRenderPipelineState> createRenderPipelineState(const std::shared_ptr<VROMaterial> &material,
-                                                          const TargetConfig &config,
-                                                          VRODriverMetal &driver);
-    
-    /*
-     Create a depth/stencil state from the given material.
-     */
-    id <MTLDepthStencilState> createDepthStencilState(const std::shared_ptr<VROMaterial> &material,
-                                                      id <MTLDevice> device);
-    
-    /*
-     Parse an MTLVertexFormat from the given geometry source.
-     */
-    MTLVertexFormat parseVertexFormat(std::shared_ptr<VROGeometrySource> &source);
-    
-    /*
-     Parse an MTLPrimitiveType from the given geometry VROGeometryPrimitiveType.
-     */
-    MTLPrimitiveType parsePrimitiveType(VROGeometryPrimitiveType primitive);
-    
-    /*
-     Rendering helper function.
-     */
-    /*
-     Silhouette pipelines, keyed by (skinned, textured, colour format, depth format).
-     A silhouette pass writes depth (and, for portals, stencil) only, so the plain
-     variant has no fragment stage and the textured variant writes nothing.
-     */
-    std::map<uint64_t, id <MTLRenderPipelineState>> _silhouettePipelineStates;
-    std::map<uint64_t, id <MTLRenderPipelineState>> _trackingAreaPipelineStates;
-    id <MTLDepthStencilState> _silhouetteDepthState;
+    id <MTLBuffer> _defaultAttributes;
 
-    id <MTLRenderPipelineState> trackingAreaPipelineState(VRODriverMetal &metal,
-                                                          bool skinned,
-                                                          MTLPixelFormat colorFormat,
-                                                          MTLPixelFormat depthFormat);
+    void readGeometryElements(const std::vector<std::shared_ptr<VROGeometryElement>> &elements);
+    void readGeometrySources(const std::vector<std::shared_ptr<VROGeometrySource>> &sources);
 
-    id <MTLRenderPipelineState> silhouettePipelineState(VRODriverMetal &metal,
-                                                        bool skinned, bool textured);
-    id <MTLDepthStencilState> silhouetteDepthState(VRODriverMetal &metal);
+    static MTLVertexFormat parseVertexFormat(const std::shared_ptr<VROGeometrySource> &source);
+    static MTLPrimitiveType parsePrimitiveType(VROGeometryPrimitiveType primitive);
 
     /*
-     Shared body of renderSilhouette / renderSilhouetteTextured. Passing element < 0
-     draws every element.
+     The pipeline state for drawing the given element with the given functions into the
+     given attachments. Nil, with the reason logged, if Metal rejects it.
      */
-    void drawSilhouette(const VROGeometry &geometry,
-                        int element,
-                        VROMatrix4f transform,
-                        std::shared_ptr<VROMaterial> &material,
-                        bool textured,
-                        const VRORenderContext &context,
-                        std::shared_ptr<VRODriver> &driver);
+    id <MTLRenderPipelineState> pipelineState(const VROGeometryElementMetal &element,
+                                              id <MTLFunction> vertexFunction,
+                                              id <MTLFunction> fragmentFunction,
+                                              const VROMetalTargetFormats &formats,
+                                              VROBlendMode blendMode,
+                                              MTLColorWriteMask colorWriteMask);
 
-    void renderMaterial(VROMaterialSubstrateMetal *material,
-                        VROGeometryElementMetal &element,
-                        id <MTLRenderPipelineState> pipelineState,
-                        id <MTLDepthStencilState> depthStencilState,
-                        id <MTLRenderCommandEncoder> renderEncoder,
-                        float opacity,
-                        const VRORenderContext &renderContext,
-                        std::shared_ptr<VRODriver> &driver,
-                        int instanceCount = 1);
-    
+    /*
+     Bind the view uniforms, bones and vertices an element's vertex stage reads.
+     */
+    void bindVertexStage(const VROGeometry &geometry,
+                         const VROGeometryElementMetal &element,
+                         const VROMatrix4f &transform,
+                         const VROMatrix4f &normalMatrix,
+                         const VRORenderContext &context,
+                         id <MTLRenderCommandEncoder> encoder);
+
+    /*
+     Draw an element with a material's own shaders and textures, using the raster state
+     recorded on the driver.
+     */
+    void drawMaterial(const VROGeometry &geometry,
+                      int elementIndex,
+                      const VROMatrix4f &transform,
+                      const VROMatrix4f &normalMatrix,
+                      float opacity,
+                      const std::shared_ptr<VROMaterial> &material,
+                      const VRORenderContext &context,
+                      std::shared_ptr<VRODriver> &driver);
+
+    void bindTextures(VROMaterialSubstrateMetal *material,
+                      id <MTLRenderCommandEncoder> encoder,
+                      std::shared_ptr<VRODriver> &driver);
+
+    static void drawElement(const VROGeometryElementMetal &element,
+                            id <MTLRenderCommandEncoder> encoder,
+                            int instanceCount = 1);
+
 };
 
 #endif

@@ -2,7 +2,7 @@ apply plugin: 'com.android.library'
 apply plugin: 'maven-publish'
 
 android {
-    compileSdkVersion 33
+    compileSdkVersion 37
     namespace "com.viro.ar"
 
     compileOptions {
@@ -12,7 +12,7 @@ android {
 
     defaultConfig {
         minSdkVersion 24
-        targetSdkVersion 33
+        targetSdkVersion 36
         ndkVersion = "27.1.12297006"
 
         ndk {
@@ -34,40 +34,36 @@ android {
     externalNativeBuild {
         cmake {
             path "CMakeLists.txt"
+            // Android SDK CMake package; AGP otherwise picks 3.22.1.
+            version "4.1.2"
         }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
 }
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
-    implementation "androidx.appcompat:appcompat:1.0.0"
+    implementation "androidx.appcompat:appcompat:1.8.0"
 }
 
-// Extract the .so files (libviro_arcore.so) for each architecture and place them in the build/natives
-// directory
-task extractNativeLibraries() {
-    doFirst {
-        copy {
-            from zipTree('build/outputs/aar/viroar-release.aar')
-            into('build/natives')
+// Extract libviro_arcore.so (and the ARCore stub next to it) from each variant's
+// AAR into build/natives/<variant>/jni. viroreact and virocore add that folder to
+// the matching variant's jniLibs and make their jni merge depend on it, so a
+// debug renderer AAR carries a debug libviro_arcore.so instead of none at all.
+['Debug', 'Release'].each { variant ->
+    def lower = variant.toLowerCase()
+    tasks.register("extract${variant}NativeLibraries", Sync) {
+        dependsOn "bundle${variant}Aar"
+        from({ zipTree(file("build/outputs/aar/viroar-${lower}.aar")) }) {
             include 'jni/**/*'
         }
-    }
-}
-
-// We have to add dependencies to Android tasks in this deferred way because these tasks
-// are dynamically generated.
-tasks.whenTaskAdded { task ->
-    if (task.name == 'assembleRelease') {
-        //task.dependsOn ':sharedCode:assembleRelease'
-        task.finalizedBy 'extractNativeLibraries'
+        into "build/natives/${lower}"
     }
 }
 

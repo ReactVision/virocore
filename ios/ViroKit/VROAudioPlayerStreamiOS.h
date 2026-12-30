@@ -71,6 +71,14 @@ public:
     size_t pushSamples(const float *data, size_t count) override;
     bool isStreaming() const override { return _streaming; }
 
+protected:
+
+    /*
+     Called with the engine before anything is connected to it. A test overrides this to
+     put the engine in manual rendering mode; returning false fails beginStreaming().
+     */
+    virtual bool prepareEngine(AVAudioEngine *engine) { return true; }
+
 private:
 
     void teardown();

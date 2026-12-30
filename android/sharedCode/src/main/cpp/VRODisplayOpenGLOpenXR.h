@@ -85,8 +85,13 @@ public:
         if (status != GL_FRAMEBUFFER_COMPLETE) {
             XRELOG("OpenXR: FBO still incomplete after retry, status=0x%x  tex=%u  %dx%d",
                    status, colorTex, (int)width, (int)height);
-            // Do NOT abort — log and continue so we can see the status code on device
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &_fbo);
+            _framebuffers.pop_back();
+            _fbo = 0;
+            return;  // leave no entry, so the next frame retries cleanly
         }
+
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 

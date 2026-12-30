@@ -31,6 +31,7 @@
 
 #include <memory>
 #include <Metal/Metal.h>
+#include "VROBoneUBO.h"  // VROBonesData
 
 class VROSkinner;
 class VROShaderModifier;
@@ -62,7 +63,11 @@ public:
 
 private:
 
+    void upload();
+
+    id<MTLDevice> _device;
     id<MTLBuffer> _bonesBuffer;
+    VROBonesData _data;
 };
 
 #endif  // VRO_METAL

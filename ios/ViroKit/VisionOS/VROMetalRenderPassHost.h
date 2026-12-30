@@ -60,6 +60,23 @@ public:
     virtual void endActiveEncoder() = 0;
 
     /*
+     True while an encoder is in flight.
+     */
+    virtual bool hasOpenEncoder() const = 0;
+
+    /*
+     Reopen the encoder of the bound render target, keeping what it holds.
+     */
+    virtual void resumeBoundTarget() = 0;
+
+    /*
+     Fill the pass's first colour attachment, or its depth attachment if it has no colour,
+     with the given texture, converting format and size as needed. An encoder that was in
+     flight is ended first and reopened afterwards.
+     */
+    virtual void copyByDrawing(id <MTLTexture> source, MTLRenderPassDescriptor *pass, bool flipY) = 0;
+
+    /*
      The frame timer, or null when frame timing is off. Render targets register their pass
      with it so the report can attribute GPU time per pass rather than only per frame.
      */

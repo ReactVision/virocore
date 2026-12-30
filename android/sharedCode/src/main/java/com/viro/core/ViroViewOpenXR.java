@@ -49,7 +49,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * ViroViewOpenXR is a {@link ViroView} for rendering content in stereo VR on Meta Quest
- * headsets using the Khronos OpenXR API. Supports Quest 2, Quest 3, Quest 3S, and Quest Pro.
+ * headsets using the Khronos OpenXR API. Used by Meta Horizon devices (Quest and VR Glasses) and PICO.
  *
  * Unlike other ViroViews there is no Android Surface or SurfaceView — OpenXR owns the
  * display compositor and manages its own EGL context and swapchain.
@@ -127,6 +127,8 @@ public class ViroViewOpenXR extends ViroView {
     private StartupListener mStartupListener;
     private volatile InputFocusListener mInputFocusListener;
     private volatile RoomMoveListener mRoomMoveListener;
+    private volatile HandJointsListener mHandJointsListener;
+    private volatile SpatialStylusListener mSpatialStylusListener;
     private volatile HandUpdateListener mHandUpdateListener;
     private Application mApplication; // for unregistering ActivityLifecycleCallbacks
     private boolean mResumed = false;  // tracks renderer.onResume / onPause balance
@@ -142,6 +144,16 @@ public class ViroViewOpenXR extends ViroView {
     private boolean mHandUpdateEnabled = false;
     // {opacity, edgeR, edgeG, edgeB, edgeA} or null if never set.
     private float[] mPendingPassthroughStyle = null;
+    // Tracking origin (true = floor). Same deferral: a value set before the
+    // native Renderer exists must survive to initRenderer(). null = never set.
+    private Boolean mPendingTrackingOrigin = null;
+    // Foveation {level, dynamic?1:0} or null. Deferred like the props above;
+    // without this a level set before renderer creation was silently dropped.
+    private int[] mPendingFoveationLevel = null;
+    // Startup render quality set through setRenderQuality(). null = use the
+    // manifest meta-data (OpenXRRenderQualityManifest), which itself defaults
+    // to OpenXRRenderQuality.DEFAULT. Read once, in initRenderer().
+    private OpenXRRenderQuality mRenderQuality = null;
     private Boolean mPendingHandOcclusionEnabled = null;
     private Boolean mPendingHandOutlineEnabled = null;
     private Boolean mPendingHandOcclusionUseMesh = null;
@@ -243,6 +255,9 @@ public class ViroViewOpenXR extends ViroView {
 
         // `this` is passed so C++ can call back onDrawFrame() each frame to drain
         // the Java render-thread queue (FrameListeners, PlatformUtil callbacks).
+        final OpenXRRenderQuality renderQuality = getRenderQuality();
+        android.util.Log.i("VRORendererOpenXR", "Startup render quality: " + renderQuality
+                + (mRenderQuality != null ? " (setRenderQuality)" : " (manifest/default)"));
         mNativeRenderer = new Renderer(
                 getClass().getClassLoader(),
                 activity.getApplicationContext(),
@@ -250,13 +265,14 @@ public class ViroViewOpenXR extends ViroView {
                 activity,
                 mAssetManager,
                 mPlatformUtil,
-                mRendererConfig);
+                mRendererConfig,
+                renderQuality);
 
         mNativeViroContext = new ViroContext(mNativeRenderer.mNativeRef);
 
         // If a Scene was set before the renderer was ready, apply it now.
         if (mCurrentScene != null) {
-            mNativeRenderer.setSceneController(mCurrentScene.mNativeRef, 0.5f);
+            attachScene(mCurrentScene);
         }
 
         // Re-apply passthrough / hand-tracking props that were set before the
@@ -267,12 +283,21 @@ public class ViroViewOpenXR extends ViroView {
         if (mPendingHandTrackingEnabled != null) {
             mNativeRenderer.setHandTrackingEnabled(mPendingHandTrackingEnabled);
         }
+        mNativeRenderer.setHandJointsEnabled(mHandJointsListener != null);
+        mNativeRenderer.setSpatialStylusEnabled(mSpatialStylusListener != null);
         if (mHandUpdateEnabled) {
             mNativeRenderer.setHandUpdateEnabled(true);
         }
         if (mPendingPassthroughStyle != null) {
             float[] s = mPendingPassthroughStyle;
             mNativeRenderer.setPassthroughStyle(s[0], s[1], s[2], s[3], s[4]);
+        }
+        if (mPendingTrackingOrigin != null) {
+            mNativeRenderer.setTrackingOrigin(mPendingTrackingOrigin);
+        }
+        if (mPendingFoveationLevel != null) {
+            mNativeRenderer.setFoveationLevel(mPendingFoveationLevel[0],
+                                              mPendingFoveationLevel[1] != 0);
         }
         if (mPendingHandOcclusionUseMesh != null) {
             mNativeRenderer.setHandOcclusionMode(mPendingHandOcclusionUseMesh);
@@ -515,6 +540,24 @@ public class ViroViewOpenXR extends ViroView {
      * [0,1]; {@code edge*} is the edge-highlight colour (alpha 0 disables the edge).
      * Cached and re-applied if the renderer isn't ready yet.
      */
+    /**
+     * Fire a controller haptic pulse. hand: 0 = left, 1 = right, 2 = both,
+     * -1 = unspecified.
+     * <p>
+     * The renderer does not track which controller last pressed its trigger, so
+     * -1 maps to the right hand.
+     *
+     * <p>Does nothing when no immersive session exists yet, or when the runtime
+     * bound no haptic output path for that hand. Both are ordinary on a device
+     * whose controllers are asleep, so neither throws.
+     */
+    public void triggerHaptic(int hand, float amplitude, float durationSec) {
+        if (mNativeRenderer == null) {
+            return;
+        }
+        mNativeRenderer.triggerHaptic(hand < 0 ? 1 : hand, amplitude, durationSec);
+    }
+
     public void setPassthroughStyle(float opacity, float edgeR, float edgeG,
                                     float edgeB, float edgeA) {
         mPendingPassthroughStyle = new float[]{ opacity, edgeR, edgeG, edgeB, edgeA };
@@ -627,6 +670,104 @@ public class ViroViewOpenXR extends ViroView {
     }
 
     /**
+     * Select the vertical tracking origin: {@code false} = eye-level,
+     * {@code true} = floor-level. Without a call, PICO and Meta runtimes start
+     * floor-level and other runtimes eye-level. Cached and re-applied if the renderer isn't
+     * ready yet, so an initial trackingOrigin prop set during mount survives.
+     * No-op on non-OpenXR backends.
+     */
+    public void setTrackingOrigin(boolean floor) {
+        mPendingTrackingOrigin = floor;
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setTrackingOrigin(floor);
+        }
+    }
+
+    /**
+     * Apply a fixed-foveation level (XR_FB_foveation): 0=OFF, 1=LOW, 2=MEDIUM,
+     * 3=HIGH. dynamic lets the runtime scale the level with GPU load. No-op when
+     * the runtime lacks foveation. High-value on high-PPD panels (PICO 4 Ultra /
+     * Swan). (expo-pico fork.)
+     */
+    public void setFoveationLevel(int level, boolean dynamic) {
+        mPendingFoveationLevel = new int[]{ level, dynamic ? 1 : 0 };
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setFoveationLevel(level, dynamic);
+        }
+    }
+
+    /**
+     * Set the startup render quality: the eye-buffer scale, the foveation
+     * level the OpenXR session starts with, and the optional display refresh
+     * rate request ({@link OpenXRDisplayRefreshRate}). Overrides the manifest meta-data
+     * read by {@link OpenXRRenderQualityManifest}.
+     *
+     * <p>Startup-only. The eye swapchains are created once, when this view
+     * creates its native renderer (on the first resume of the Activity that
+     * hosts it), and are never recreated for the life of the view. Call this
+     * before the view is attached. To change foveation while the session runs,
+     * use {@link #setFoveationLevel(int, boolean)}; a level set that way before
+     * startup is applied after, and wins over, the startup level here.
+     *
+     * @throws IllegalStateException when the native renderer already exists, so
+     *                               the swapchains are already sized.
+     */
+    public void setRenderQuality(@NonNull OpenXRRenderQuality renderQuality) {
+        if (renderQuality == null) {
+            throw new NullPointerException("renderQuality");
+        }
+        if (mNativeRenderer != null) {
+            throw new IllegalStateException(
+                    "setRenderQuality() is startup-only: the OpenXR session already created its "
+                            + "eye swapchains. Call it before the view attaches, or set "
+                            + OpenXRRenderQualityManifest.KEY_EYE_BUFFER_SCALE
+                            + " in the manifest. For foveation, setFoveationLevel() works at runtime.");
+        }
+        mRenderQuality = renderQuality;
+    }
+
+    /**
+     * The startup render quality this view uses or will use: the value passed to
+     * {@link #setRenderQuality}, else the manifest meta-data, else
+     * {@link OpenXRRenderQuality#DEFAULT}. Reports the request; the per-axis
+     * clamp the renderer applies is in the {@code Eye N:} log line.
+     */
+    @NonNull
+    public OpenXRRenderQuality getRenderQuality() {
+        if (mRenderQuality != null) {
+            return mRenderQuality;
+        }
+        return OpenXRRenderQualityManifest.read(getContext());
+    }
+
+    /** -1: session pending; 0: no initialized plane source; 1: initialized source. */
+    public int getPlaneDetectionStatus() {
+        return mNativeRenderer != null ? mNativeRenderer.getPlaneDetectionStatus() : -1;
+    }
+
+    /**
+     * Negotiated OpenXR runtime facts (runtime name, API version, vendor,
+     * extension flags) as a String[10], or null when no immersive instance has
+     * been created. (expo-pico fork.)
+     *
+     * <p>No caller today. This was documented as being read reflectively by
+     * expo-pico-core's runtime probe; no such probe exists — grepping either
+     * expo-pico or the JS fork for getRuntimeInfo returns nothing. Kept because
+     * these facts are otherwise unreachable from Java, but it is unexercised.
+     */
+    public String[] getRuntimeInfo() {
+        return mNativeRenderer != null ? mNativeRenderer.getRuntimeInfo() : null;
+    }
+
+    /**
+     * Negotiated OpenXR capabilities. Kept separate from getRuntimeInfo() so
+     * the existing expo-pico runtime probe remains ABI-compatible.
+     */
+    public String[] getRuntimeCapabilities() {
+        return mNativeRenderer != null ? mNativeRenderer.getRuntimeCapabilities() : null;
+    }
+
+    /**
      * Recorder for capturing the rendered scene. Created on first use, because the
      * XR session has to exist before its swapchains have a size to record at.
      *
@@ -672,15 +813,30 @@ public class ViroViewOpenXR extends ViroView {
         if (scene == mCurrentScene) {
             return;
         }
+        if (mCurrentScene instanceof ARScene) {
+            ((ARScene) mCurrentScene).setHeadsetContext(null);
+        }
         super.setScene(scene);
         if (scene instanceof ARScene) {
-            // Image targets and recording read the passthrough camera, which needs a context.
             ((ARScene) scene).setHeadsetContext(getContext());
         }
         // If the renderer is not yet initialized (waiting for host Activity to
         // resume), the scene is applied later inside initRenderer().
         if (mNativeRenderer != null) {
-            mNativeRenderer.setSceneController(scene.mNativeRef, 0.5f);
+            attachScene(scene);
+        }
+    }
+
+    private void attachScene(Scene scene) {
+        mNativeRenderer.setSceneController(scene.mNativeRef, 0.5f);
+        if (scene instanceof ARScene) {
+            // PlatformUtil enqueues the native session attachment on this same FIFO.
+            // Return to the UI thread before checking targets or opening the camera.
+            mRenderQueue.queueEvent(() -> post(() -> {
+                if (!mDestroyed && mCurrentScene == scene) {
+                    ((ARScene) scene).onHeadsetSessionAttached();
+                }
+            }));
         }
     }
 
@@ -837,6 +993,9 @@ public class ViroViewOpenXR extends ViroView {
             mApplication.unregisterActivityLifecycleCallbacks(this);
             mApplication = null;
         }
+        if (mCurrentScene instanceof ARScene) {
+            ((ARScene) mCurrentScene).setHeadsetContext(null);
+        }
         super.dispose();
         // Destroying the renderer answers a request the session was waiting on.
         // One still queued for the renderer thread never reached the session, so
@@ -945,6 +1104,122 @@ public class ViroViewOpenXR extends ViroView {
 
     public void setRoomMoveListener(RoomMoveListener listener) {
         mRoomMoveListener = listener;
+    }
+
+    /**
+     * Layout of the array a {@link HandJointsListener} receives. It mirrors
+     * VROHandJointsOpenXR.h. Each hand takes {@link #FLOATS_PER_HAND} floats,
+     * left hand at {@link #LEFT_HAND_OFFSET}, right at {@link #RIGHT_HAND_OFFSET}:
+     * <ul>
+     *   <li>{@code [hand + ACTIVE]}: 1 while the runtime tracks the hand
+     *       ({@code XrHandJointLocationsEXT.isActive}), else 0 and every joint is 0.</li>
+     *   <li>{@code [jointOffset(hand, j) + POSITION_X .. POSITION_Z]}: position in
+     *       metres, in scene (world) coordinates.</li>
+     *   <li>{@code [jointOffset(hand, j) + ORIENTATION_X .. ORIENTATION_W]}: orientation quaternion.</li>
+     *   <li>{@code [jointOffset(hand, j) + RADIUS]}: joint radius in metres.</li>
+     *   <li>{@code [jointOffset(hand, j) + FLAGS]}: the joint's {@code XrSpaceLocationFlags};
+     *       {@link #FLAG_POSITION_VALID} is set when the position can be used.</li>
+     * </ul>
+     * Joint indices {@code j} follow {@code XrHandJointEXT} (XR_EXT_hand_tracking,
+     * XR_HAND_JOINT_SET_DEFAULT_EXT): {@link #JOINT_PALM} 0, {@link #JOINT_WRIST} 1,
+     * then thumb metacarpal, proximal, distal, tip (2-5), index metacarpal,
+     * proximal, intermediate, distal, tip (6-10), middle (11-15), ring (16-20)
+     * and little (21-25).
+     */
+    public static final class HandJoints {
+        private HandJoints() {}
+
+        public static final int JOINT_COUNT     = 26;
+        public static final int FLOATS_PER_JOINT = 9;
+        public static final int FLOATS_PER_HAND = 1 + JOINT_COUNT * FLOATS_PER_JOINT;
+        public static final int FLOAT_COUNT     = 2 * FLOATS_PER_HAND;
+        public static final int LEFT_HAND_OFFSET  = 0;
+        public static final int RIGHT_HAND_OFFSET = FLOATS_PER_HAND;
+
+        public static final int ACTIVE        = 0;
+        public static final int POSITION_X    = 0;
+        public static final int POSITION_Y    = 1;
+        public static final int POSITION_Z    = 2;
+        public static final int ORIENTATION_X = 3;
+        public static final int ORIENTATION_Y = 4;
+        public static final int ORIENTATION_Z = 5;
+        public static final int ORIENTATION_W = 6;
+        public static final int RADIUS        = 7;
+        public static final int FLAGS         = 8;
+
+        public static final int FLAG_ORIENTATION_VALID   = 0x1;
+        public static final int FLAG_POSITION_VALID      = 0x2;
+        public static final int FLAG_ORIENTATION_TRACKED = 0x4;
+        public static final int FLAG_POSITION_TRACKED    = 0x8;
+
+        public static final int JOINT_PALM  = 0;
+        public static final int JOINT_WRIST = 1;
+
+        /** Index of joint {@code joint}'s first float for the hand starting at {@code handOffset}. */
+        public static int jointOffset(int handOffset, int joint) {
+            return handOffset + 1 + joint * FLOATS_PER_JOINT;
+        }
+    }
+
+    /**
+     * Receives both hands' joints once per rendered frame while hand tracking is
+     * on, on the render thread. Frames where neither hand is tracked are not
+     * delivered, except the first one after tracking is lost, so a listener can
+     * clear its hands. {@code joints} is laid out as {@link HandJoints} describes.
+     * The array is reused for every frame: read it during the call, and copy
+     * what must outlive it. Keep the callback short; it delays the frame.
+     */
+    public interface HandJointsListener {
+        void onHandJoints(float[] joints);
+    }
+
+    /**
+     * Receives the active Logitech MX Ink sample on the render thread. Layout:
+     * active, tracked, hand, tipForce, middleForce, frontClick, frontDoubleTap,
+     * backClick, backDoubleTap, systemClick, docked, tip xyz+quat, aim xyz+quat,
+     * grip xyz+quat, then the pose time as whole seconds and the milliseconds
+     * within that second. The array is reused; copy values that outlive the
+     * callback and keep work short.
+     */
+    public interface SpatialStylusListener {
+        void onSpatialStylus(float[] sample);
+    }
+
+    public void setSpatialStylusListener(SpatialStylusListener listener) {
+        mSpatialStylusListener = listener;
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setSpatialStylusEnabled(listener != null);
+        }
+    }
+
+    /** Called by native code on the render thread with the reused sample array. */
+    void onNativeSpatialStylus(float[] sample) {
+        SpatialStylusListener listener = mSpatialStylusListener;
+        if (listener != null) listener.onSpatialStylus(sample);
+    }
+
+    /**
+     * Set the hand joints listener, or {@code null} to stop the reports. With no
+     * listener the renderer does no per-frame joint work for it. Quest only; a
+     * runtime without XR_EXT_hand_tracking never calls the listener.
+     */
+    public void setHandJointsListener(HandJointsListener listener) {
+        mHandJointsListener = listener;
+        if (mNativeRenderer != null) {
+            mNativeRenderer.setHandJointsEnabled(listener != null);
+        }
+    }
+
+    /**
+     * Called by native code on the render thread with the reused joints array.
+     *
+     * @hide
+     */
+    void onNativeHandJoints(float[] joints) {
+        HandJointsListener listener = mHandJointsListener;
+        if (listener != null) {
+            listener.onHandJoints(joints);
+        }
     }
 
     /**

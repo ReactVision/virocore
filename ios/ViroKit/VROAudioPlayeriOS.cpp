@@ -31,6 +31,13 @@
 #include "VROMath.h"
 #include "VROStringUtil.h"
 
+// The iOS framework builds this file with ARC, the visionOS and macOS targets without.
+#if __has_feature(objc_arc)
+#define VRO_RELEASE(object) object = nil
+#else
+#define VRO_RELEASE(object) do { [object release]; object = nil; } while (0)
+#endif
+
 VROAudioPlayeriOS::VROAudioPlayeriOS(std::string url, bool isLocalUrl) :
     _playVolume(1.0),
     _muted(false),
@@ -127,8 +134,11 @@ void VROAudioPlayeriOS::setup() {
 
 VROAudioPlayeriOS::~VROAudioPlayeriOS() {
     if (_player) {
+        _player.delegate = nil;
         [_player stop];
     }
+    VRO_RELEASE(_player);
+    VRO_RELEASE(_audioDelegate);
 }
 
 void VROAudioPlayeriOS::updatePlayerProperties() {
@@ -145,7 +155,7 @@ void VROAudioPlayeriOS::setLoop(bool loop, int numberOfLoops) {
     }
 
     _loop = loop;
-    _numberOfLoops = numberOfLoops;
+    _numberOfLoops = loop ? numberOfLoops : 0;
     if (_player) {
         [_player setNumberOfLoops:_numberOfLoops];
         
@@ -174,7 +184,7 @@ void VROAudioPlayeriOS::seekToTime(float seconds) {
 void VROAudioPlayeriOS::setVolume(float volume) {
     _playVolume = volume;
     if (_player) {
-        _player.volume = volume;
+        _player.volume = _muted ? 0 : volume;
     }
 }
 

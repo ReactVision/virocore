@@ -30,24 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <jni.h>
-#include <openxr/openxr.h>
-
-/*
- One frame of both hands' joints, filled by VROInputControllerOpenXR on the
- render thread.
- */
-struct VROHandJointsFrame {
-    // XR_HAND_JOINT_WRIST_EXT through XR_HAND_JOINT_LITTLE_TIP_EXT.
-    static constexpr int kJointCount     = XR_HAND_JOINT_COUNT_EXT - 1;
-    static constexpr int kFloatsPerJoint = 4;  // x, y, z, radius
-    static constexpr int kFloatsPerHand  = kJointCount * kFloatsPerJoint;
-
-    bool  tracked[2] = { false, false };       // 0 = left, 1 = right
-    float joints[2][kFloatsPerHand] = {};
-
-    void clear() { tracked[0] = tracked[1] = false; }
-    void setHand(int hand, const XrHandJointLocationEXT *locations);
-};
+#include "VROHandJointsFrame.h"
 
 class VROHandUpdateOpenXR : public std::enable_shared_from_this<VROHandUpdateOpenXR> {
 public:

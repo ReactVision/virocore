@@ -1,5 +1,9 @@
 # Release Notes
 
+## v3.6.0-moyo.0
+
+ReactVision 3.5.1 and 3.6.0 merged into the fork. The OpenXR and PICO input, hand joints, Eskiu, Nitro canvas, Rive and Android XR work is unchanged. ViroKit advertises 3.6.0, build 3600, and Android reads `3.6.0-moyo.0` from `VERSION`.
+
 ## v3.6.0
 
 **Android records AR sessions and feeds camera listeners without costing camera frames, VPS localisation reports the location's frame for co-location across device families, the phone auto-locks again after a Viro view closes on iOS, and Android 17 reports a camera refused for good.**

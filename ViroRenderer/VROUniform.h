@@ -140,6 +140,8 @@ public:
         }
 #if !VRO_METAL
         GL( glUniform1i(_location, value) );
+#else
+        set(&value);
 #endif
     }
     

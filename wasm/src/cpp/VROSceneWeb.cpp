@@ -23,6 +23,7 @@
 #include "VRODriverOpenGLWasm.h"
 #include "VROInputControllerWasm.h"
 #include "VROInputControllerBase.h"
+#include "VROInputType.h"
 #include "VROThreadRestricted.h"
 #include "VROEye.h"
 #include "VROPlatformUtil.h"
@@ -204,8 +205,18 @@ VROSceneWeb::VROSceneWeb(std::string canvasSelector, int width, int height) :
 }
 
 VROSceneWeb::~VROSceneWeb() {
+    // The constructor started the global emscripten main loop and created the
+    // WebGL context; both are process-global and outlive this object unless
+    // released here. Without the cancel, destroying a scene leaves the loop
+    // firing drawFrame() forever (the sInstance guard only stops the draw, not
+    // the rAF churn), and a re-init would stack a second loop on top.
     if (sInstance == this) {
         sInstance = nullptr;
+    }
+    emscripten_cancel_main_loop();
+    if (_context > 0) {
+        emscripten_webgl_destroy_context(_context);
+        _context = 0;
     }
 }
 
@@ -259,16 +270,44 @@ void VROSceneWeb::initAR() {
     _lastARRotation = VROMatrix4f::identity();
 }
 
+void VROSceneWeb::setFloorVisible(bool visible) {
+    if (_floorNode) {
+        _floorNode->setPosition({0, visible ? -2.0f : -1000.0f, -5});
+    }
+}
+
 std::shared_ptr<VROARSessionWeb> VROSceneWeb::getARSession() {
     return _arSession;
 }
 
 void VROSceneWeb::buildCubeScene() {
-    // Reuse the empty scene's root/camera/lights, then add demo geometry.
+    // Reuse the empty scene's root/camera, then add demo geometry and lights.
+    // buildEmptyScene intentionally creates no lights (bridge parity), so a
+    // Blinn/Lambert demo must supply its own or it renders black. Three-point
+    // setup mirrors feat-web-platform's 6c9d3eb9: bright enough that faces
+    // crossing the material's bloom threshold also exercise the bloom pass.
     std::shared_ptr<VROPortal> rootNode = getRootNode();
     if (!rootNode) {
         return;
     }
+
+    std::shared_ptr<VROLight> ambient = std::make_shared<VROLight>(VROLightType::Ambient);
+    ambient->setColor({1.0f, 1.0f, 1.0f});
+    ambient->setIntensity(350);
+    rootNode->addLight(ambient);
+
+    std::shared_ptr<VROLight> key = std::make_shared<VROLight>(VROLightType::Directional);
+    key->setColor({1.0f, 1.0f, 1.0f});
+    key->setIntensity(1000);
+    key->setDirection({-0.4f, -1.0f, -0.6f}); // above-front-left key
+    key->setCastsShadow(true);
+    rootNode->addLight(key);
+
+    std::shared_ptr<VROLight> fill = std::make_shared<VROLight>(VROLightType::Omni);
+    fill->setColor({0.6f, 0.75f, 1.0f});
+    fill->setIntensity(600);
+    fill->setPosition({3.0f, 1.0f, -2.0f}); // cool rim from the right
+    rootNode->addLight(fill);
 
     std::shared_ptr<VROBox> box = VROBox::createBox(2, 2, 2);
     box->setName("Cube");
@@ -290,11 +329,11 @@ void VROSceneWeb::buildCubeScene() {
     floorMaterial->setLightingModel(VROLightingModel::Lambert);
     floorMaterial->getDiffuse().setColor({0.5, 0.5, 0.5, 1.0});
 
-    std::shared_ptr<VRONode> floorNode = std::make_shared<VRONode>();
-    floorNode->setGeometry(floor);
-    floorNode->setPosition({0, -2, -5});
-    floorNode->setRotationEuler({-(float) M_PI_2, 0, 0});
-    rootNode->addChildNode(floorNode);
+    _floorNode = std::make_shared<VRONode>();
+    _floorNode->setGeometry(floor);
+    _floorNode->setPosition({0, -2, -5});
+    _floorNode->setRotationEuler({-(float) M_PI_2, 0, 0});
+    rootNode->addChildNode(_floorNode);
 
     // Make the cube tappable: toggle its color on click (demo feedback).
     _cubeDelegate = std::make_shared<CubeClickDelegate>(material);
@@ -477,6 +516,35 @@ void VROSceneWeb::onTouch(int action, float x, float y) {
     }
 }
 
+void VROSceneWeb::onPinch(float scaleFactor, int state) {
+    if (!_inputController || state < (int) VROEventDelegate::PinchState::PinchStart ||
+        state > (int) VROEventDelegate::PinchState::PinchEnd) {
+        return;
+    }
+    // Qualified: VROInputControllerWasm::onPinch(state, scale, x, y) hides the
+    // base overload.
+    _inputController->VROInputControllerBase::onPinch(
+        ViroCardBoard::InputSource::Controller,
+        scaleFactor,
+        static_cast<VROEventDelegate::PinchState>(state));
+}
+
+void VROSceneWeb::onScroll(float x, float y) {
+    if (_inputController) {
+        _inputController->onScroll(ViroCardBoard::InputSource::Controller, x, y);
+    }
+}
+
+void VROSceneWeb::setReticleVisible(bool visible) {
+    if (!_inputController) return;
+    std::shared_ptr<VROInputPresenter> presenter = _inputController->getPresenter();
+    if (!presenter) return;
+    std::shared_ptr<VROReticle> reticle = presenter->getReticle();
+    if (reticle) {
+        reticle->setEnabled(visible);
+    }
+}
+
 void VROSceneWeb::onPointerHover(bool active, float x, float y) {
     if (!_inputController) {
         return;
@@ -506,7 +574,15 @@ void VROSceneWeb::onRotate(int state, float radians, float x, float y) {
 // once the canvas exists, then the emscripten main loop drives drawFrame().
 static std::shared_ptr<VROSceneWeb> sScene;
 
+// Defined below the C API registries it clears; declared here so initViroScene
+// can re-init cleanly.
+static void destroyViroScene();
+
 static void initViroScene(std::string canvasSelector, int width, int height) {
+    // A second init must not stack another main loop on the first scene.
+    if (sScene) {
+        destroyViroScene();
+    }
     sScene = std::make_shared<VROSceneWeb>(canvasSelector, width, height);
 }
 
@@ -625,6 +701,24 @@ static void viroOnRotate(int state, float radians, float x, float y) {
     }
 }
 
+static void viroOnPinch(float scaleFactor, int state) {
+    if (sScene) {
+        sScene->onPinch(scaleFactor, state);
+    }
+}
+
+static void viroOnScroll(float x, float y) {
+    if (sScene) {
+        sScene->onScroll(x, y);
+    }
+}
+
+static void viroSetReticleVisible(bool visible) {
+    if (sScene) {
+        sScene->setReticleVisible(visible);
+    }
+}
+
 static void viroBuildDemoCube() {
     if (sScene) {
         sScene->buildCubeScene();
@@ -690,8 +784,11 @@ static std::unordered_map<int, std::shared_ptr<WebAnimState>> sNodeAnimations;
 // posCount is how many of x, y, z the event carried: a click on the background
 // has no position, which the zeros alone cannot say. nodeHandle 0 is the
 // ViroController delegate (node handles start at 1).
-// eventAction matches VROEventDelegate::EventAction (1=Hover, 2=Click). intArg
-// carries ClickState for clicks (1=down,2=up,3=clicked) or isHovering (0/1).
+// eventAction matches VROEventDelegate::EventAction: 1=Hover, 2=Click,
+// 7=Scroll, 8=Drag, 10=Pinch, plus Rotate and Fuse. intArg carries ClickState
+// for clicks (1=down,2=up,3=clicked), isHovering (0/1), or the gesture state.
+// For scroll, x/y are the deltas; for drag, x/y/z are the new world position;
+// for pinch and rotate, x carries the scale or the radians.
 static emscripten::val sEventCallback = emscripten::val::undefined();
 
 // Per-node event delegate that forwards to sEventCallback tagged with the node's
@@ -708,6 +805,15 @@ public:
     virtual void onHover(int source, std::shared_ptr<VRONode> node,
                          bool isHovering, std::vector<float> position) {
         emit(EventAction::OnHover, source, isHovering ? 1 : 0, position);
+    }
+    virtual void onScroll(int source, std::shared_ptr<VRONode> node,
+                          float x, float y) {
+        emit(EventAction::OnScroll, source, 0, { x, y, 0.0f });
+    }
+    virtual void onDrag(int source, std::shared_ptr<VRONode> node,
+                        VROVector3f newPosition) {
+        emit(EventAction::OnDrag, source, 0,
+             { newPosition.x, newPosition.y, newPosition.z });
     }
     // intArg is the gesture state; x carries the scale, or the radians.
     virtual void onPinch(int source, std::shared_ptr<VRONode> node,
@@ -1036,6 +1142,28 @@ static void viroSetControllerEventEnabled(int eventAction, bool enabled) {
     }
     presenter->setEventDelegate(sControllerDelegate);
     sControllerDelegate->setEnabledEvent(static_cast<VROEventDelegate::EventAction>(eventAction), enabled);
+}
+
+// Configure the native Viro drag solver for a web node.
+// dragType: 0=FixedDistance, 1=FixedDistanceOrigin, 2=FixedToPlane, 3=FixedToWorld.
+static void viroSetNodeDragConfig(int nodeHandle, int dragType,
+                                  float pointX, float pointY, float pointZ,
+                                  float normalX, float normalY, float normalZ,
+                                  float maxDistance) {
+    auto node = getNode(nodeHandle);
+    if (!node) return;
+
+    VRODragType type = VRODragType::FixedDistance;
+    switch (dragType) {
+        case 1: type = VRODragType::FixedDistanceOrigin; break;
+        case 2: type = VRODragType::FixedToPlane; break;
+        case 3: type = VRODragType::FixedToWorld; break;
+        default: type = VRODragType::FixedDistance; break;
+    }
+    node->setDragType(type);
+    node->setDragPlanePoint({ pointX, pointY, pointZ });
+    node->setDragPlaneNormal({ normalX, normalY, normalZ });
+    node->setDragMaxDistance(maxDistance);
 }
 
 // --- Geometries ---
@@ -3283,6 +3411,12 @@ static void viroInitAR() {
     if (sScene) sScene->initAR();
 }
 
+// Hide/show the demo floor. In AR (camera passthrough) the big grey floor
+// otherwise fills the view and hides the feed — move it far away to hide it.
+static void viroSetFloorVisible(bool visible) {
+    if (sScene) sScene->setFloorVisible(visible);
+}
+
 // Inject a camera pose from JS (slam-wasm), already converted to virocore's
 // Y-up/GL convention. Rotation as a quaternion (x,y,z,w); position in meters.
 // trackingState: 1 = Unavailable, 2 = Limited, 3 = Normal.
@@ -3359,8 +3493,38 @@ static void viroARSetCameraIntrinsics(float fx, float fy, float cx, float cy,
     if (session) session->setCameraIntrinsics(fx, fy, cx, cy, width, height);
 }
 
+// Tear the scene down completely: cancel the main loop, release every handle
+// the C API issued, and destroy the GL context. Without this a JS-side unmount
+// (or a second initViroScene) leaks the scene, the loop keeps running against
+// dead state, and all handle tables keep their stale entries.
+static void destroyViroScene() {
+    // Handles reference scene-owned objects; drop them while the scene is
+    // still alive so destructors run against a valid graph.
+    sNodes.clear();
+    sGeometries.clear();
+    sMaterials.clear();
+    sShaderOverrideBaselines.clear();
+    sBillboards.clear();
+    sNodeAnimations.clear();
+    sNodeDelegates.clear();
+    sPhysicsBodies.clear();
+    sPhysicsDelegates.clear();
+    sLights.clear();
+    sTextures.clear();
+    sNextHandle = 1;
+    sRootHandle = 0;
+    sPhysicsEnabled = false;
+    sEventCallback = emscripten::val::undefined();
+    sCollisionCallback = emscripten::val::undefined();
+    sModelLoadCallback = emscripten::val::undefined();
+    sAnimationCallback = emscripten::val::undefined();
+
+    sScene.reset();
+}
+
 EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("initViroScene", &initViroScene);
+    emscripten::function("destroyViroScene", &destroyViroScene);
     emscripten::function("setViroSceneSize", &setViroSceneSize);
     emscripten::function("viroSetHDREnabled", &viroSetHDREnabled);
     emscripten::function("viroSetBloomEnabled", &viroSetBloomEnabled);
@@ -3386,7 +3550,13 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroOnTouch", &viroOnTouch);
     emscripten::function("viroStopMainLoop", &viroStopMainLoop);
     emscripten::function("viroSetMaxFrameRate", &viroSetMaxFrameRate);
-    emscripten::function("viroOnPinch", &viroOnPinch);
+    // Two overloads, told apart by embind by argument count: (state, scale, x, y)
+    // hit-tests at the two fingers' midpoint (viro-web-renderer 1.4.0); the
+    // older (scale, state) form pinches whatever is already hit.
+    emscripten::function("viroOnPinch", emscripten::select_overload<void(int, float, float, float)>(&viroOnPinch));
+    emscripten::function("viroOnPinch", emscripten::select_overload<void(float, int)>(&viroOnPinch));
+    emscripten::function("viroOnScroll", &viroOnScroll);
+    emscripten::function("viroSetReticleVisible", &viroSetReticleVisible);
     emscripten::function("viroOnPointerHover", &viroOnPointerHover);
     emscripten::function("viroOnRotate", &viroOnRotate);
     emscripten::function("viroBuildDemoCube", &viroBuildDemoCube);
@@ -3500,6 +3670,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
 
     emscripten::function("viroSetEventCallback", &viroSetEventCallback);
     emscripten::function("viroSetNodeEventEnabled", &viroSetNodeEventEnabled);
+    emscripten::function("viroSetNodeDragConfig", &viroSetNodeDragConfig);
 
     emscripten::function("viroCreateLight", &viroCreateLight);
     emscripten::function("viroSetLightColor", &viroSetLightColor);
@@ -3542,6 +3713,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroCommitAnimation", &viroCommitAnimation);
 
     emscripten::function("viroInitAR", &viroInitAR);
+    emscripten::function("viroSetFloorVisible", &viroSetFloorVisible);
     emscripten::function("viroARSetPose", &viroARSetPose);
     emscripten::function("viroARSetCameraBackground", &viroARSetCameraBackground);
     emscripten::function("viroARSetPointCloud", &viroARSetPointCloud);

@@ -1,0 +1,46 @@
+name: Controller ink sampling
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sample-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify sub-millimetre sampling and ordinary drag throttling
+        run: |
+          c++ -std=c++14 -Wall -Wextra -Werror tests/drag_sample_policy_test.cpp -o /tmp/drag-sample-test
+          /tmp/drag-sample-test
+      - name: Verify Logitech MX Ink OpenXR profile bindings
+        run: |
+          c++ -std=c++14 -Wall -Wextra -Werror \
+            -I android/sharedCode/src/main/cpp \
+            -I android/sharedCode/src/main/cpp/include \
+            android/sharedCode/src/test/cpp/VROOpenXRLogitechStylusBindingsTest.cpp \
+            -o /tmp/mx-ink-bindings-test
+          /tmp/mx-ink-bindings-test
+  renderer-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify runner Android SDK
+        run: |
+          test -d "$ANDROID_HOME"
+          test -d "$ANDROID_HOME/platforms"
+      - name: Install rive-runtime host build dependencies
+        # build_rive.sh bootstraps premake from source; on Linux that needs libuuid headers.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends uuid-dev ninja-build
+      - name: Build and verify the actual controller renderer
+        run: bash scripts/build-pico-aar.sh --out "$RUNNER_TEMP/controller-aar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: controller-renderer-release
+          path: ${{ runner.temp }}/controller-aar/viro_renderer-release.aar
+          if-no-files-found: error

@@ -1,5 +1,4 @@
 apply plugin: 'com.android.library'
-apply plugin: 'kotlin-android'
 apply plugin: 'maven-publish'
 
 // This module is not used to build ViroReact or ViroCore, nor is it used as any dependency.
@@ -13,12 +12,19 @@ android {
     buildFeatures {
         buildConfig = true
     }
-    compileSdkVersion 33
+    compileSdkVersion 37
 
     defaultConfig {
         minSdkVersion 24
-        targetSdkVersion 33
-        ndkVersion = "27.1.12297006"
+        targetSdkVersion 36
+        // NDK r27+ ships a 16KB-page-aligned libc++_shared.so. r25 (previous pin)
+        // produces a 4KB-aligned STL that fails Android 15 / SDK 35 alignment
+        // checks regardless of linker flags (cf. ReactVision/viro#485). r27 is the
+        // first NDK with 16KB STL binaries; libviro_renderer.so itself is already
+        // 16KB-aligned via -Wl,-z,max-page-size=16384 in CMakeLists.txt.
+        // Upstream pins 27.1.12297006; 27.2.12479018 is the newer r27 patch and
+        // satisfies the same 16KB requirement, so keep the higher one.
+        ndkVersion = "27.2.12479018"
 
         ndk {
             // Specifies the ABI configurations of your native
@@ -30,7 +36,7 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         debug {
             minifyEnabled false
@@ -40,17 +46,16 @@ android {
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
-    implementation "androidx.appcompat:appcompat:1.0.0"
-    implementation "androidx.activity:activity:1.7.0"
-    implementation 'androidx.media3:media3-exoplayer:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-dash:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-hls:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-smoothstreaming:1.1.1'
+    implementation "androidx.appcompat:appcompat:1.8.0"
+    implementation "androidx.activity:activity:1.13.1"
+    implementation 'androidx.media3:media3-exoplayer:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-dash:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-smoothstreaming:1.11.1'
     implementation project(':libs:gvr')
-    implementation 'com.google.ar:core:1.51.0'
+    implementation 'com.google.ar:core:1.57.0'
     implementation 'com.google.protobuf.nano:protobuf-javanano:3.0.0-alpha-7'
-    implementation "androidx.core:core-ktx:1.8.0"
-    implementation "org.jetbrains.kotlin:kotlin-stdlib:2.0.0"
+    implementation "androidx.core:core-ktx:1.19.1"
 }
 
 // project.afterEvaluate {

@@ -6,16 +6,15 @@
 //
 //  Full-screen post-process pass for Metal.
 //
-//  The OpenGL post-process assembles a GLSL fragment shader at runtime from string
-//  fragments supplied by each render pass (see VROToneMappingRenderPass). MSL cannot
-//  be assembled that way at acceptable cost, so on Metal each effect is a named
-//  fragment function in Shaders.metal and a post-process is built by naming it.
+//  An effect is a fragment function. Those of the renderer's own passes are in
+//  Shaders.metal; the image effects that shared code writes in GLSL are translated and
+//  compiled by VRODriverVisionOS::newImagePostProcess.
 //
-//  A pass supplies its parameters as one opaque uniform block bound at fragment
-//  buffer index 0. Input textures land on texture slots 0..N in the order given to
-//  blit(), matching the OpenGL contract.
+//  The effect's parameters are one uniform block at fragment buffer index 0. Input
+//  textures land on texture slots 0..N in the order given to blit(), matching the
+//  OpenGL contract.
 //
-//  Pipeline states are cached per destination pixel format, because the same effect
+//  Pipeline states are cached per set of destination attachments, because the same effect
 //  is blitted into RGBA16Float offscreen targets and into the drawable's own format
 //  within a single frame.
 
@@ -26,7 +25,9 @@
 #if VRO_METAL
 
 #include "VROImagePostProcess.h"
-#include "VROMetalRenderPassHost.h"
+#include "VROMaterial.h" // VROBlendMode
+#include "VROMetalRasterState.h"
+#include "VROMetalShaderTranslator.h"
 #include <Metal/Metal.h>
 #include <string>
 #include <vector>
@@ -37,14 +38,16 @@ class VROMetalPostProcess : public VROImagePostProcess {
 public:
 
     /*
-     fragmentFunction must name a fragment function in the driver's MTLLibrary whose
-     signature is (VROPostProcessVertexOut [[stage_in]], constant void *uniforms
-     [[buffer(0)]], texture2d<float> ... [[texture(0..N)]]).
+     The fragment function's signature is (VROPostProcessVertexOut [[stage_in]],
+     constant <block> & [[buffer(0)]], texture2d<float> ... [[texture(0..N)]]).
+
+     With a translator, the uniform block is filled from its modifiers before each blit;
+     otherwise it is what setUniforms() gives. Both functions are retained.
      */
     VROMetalPostProcess(id <MTLDevice> device,
-                        id <MTLLibrary> library,
-                        const std::string &fragmentFunction,
-                        VROMetalRenderPassHost *host);
+                        id <MTLFunction> vertexFunction,
+                        id <MTLFunction> fragmentFunction,
+                        std::shared_ptr<VROMetalShaderTranslator> translator = nullptr);
     virtual ~VROMetalPostProcess();
 
     /*
@@ -53,11 +56,25 @@ public:
      */
     void setUniforms(const void *bytes, size_t length);
 
-    bool isValid() const { return _fragmentFunction != nil; }
+    bool isValid() const { return _vertexFunction != nil && _fragmentFunction != nil; }
+
+    /*
+     Draw the effect with the given encoder into attachments of the given formats. The
+     encoder keeps its depth-stencil state, which blit() sets and this does not.
+     */
+    void encode(const std::vector<id <MTLTexture>> &textures, const VROMetalTargetFormats &formats,
+                id <MTLRenderCommandEncoder> encoder);
 
     // ── VROImagePostProcess ──────────────────────────────────────────────────
 
     void setVerticalFlip(bool flip) override { _verticalFlip = flip; }
+    /*
+     Recorded only. Every Metal blit overwrites its whole target with blending
+     off (see pipelineState), so the source, premultiplied or not,
+     lands unchanged; that is what PremultiplyAlpha over a cleared target
+     produces, the one mode the shared passes request.
+     */
+    void setBlendMode(VROBlendMode mode) override { _blendMode = mode; }
 
     void blit(std::vector<std::shared_ptr<VROTexture>> textures,
               std::shared_ptr<VRODriver> &driver) override;
@@ -68,23 +85,19 @@ public:
 
 private:
 
-    id <MTLRenderPipelineState> pipelineStateForFormat(MTLPixelFormat format);
+    id <MTLRenderPipelineState> pipelineState(const VROMetalTargetFormats &formats);
     void draw(std::vector<std::shared_ptr<VROTexture>> &textures,
               std::shared_ptr<VRODriver> &driver);
 
     id <MTLDevice>   _device;
-    id <MTLLibrary>  _library;
     id <MTLFunction> _vertexFunction;
     id <MTLFunction> _fragmentFunction;
-    id <MTLSamplerState> _sampler;
-    id <MTLDepthStencilState> _depthStencilState;
+    std::map<VROMetalTargetFormats, id <MTLRenderPipelineState>> _pipelineStates;
 
-    // Keyed by destination colour pixel format.
-    std::map<MTLPixelFormat, id <MTLRenderPipelineState>> _pipelineStates;
-
-    VROMetalRenderPassHost *_host;
+    std::shared_ptr<VROMetalShaderTranslator> _translator;
     std::vector<uint8_t> _uniforms;
     bool _verticalFlip;
+    VROBlendMode _blendMode = VROBlendMode::Alpha;
 };
 
 #endif  // VRO_METAL

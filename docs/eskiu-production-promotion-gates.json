@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "phase": "phase-3-ready",
+  "repositoryProgram": "complete",
+  "productionDefaultBackend": "cpp",
+  "autoPolicy": "cpp-until-domain-promotion",
+  "gates": [
+    "native-mcp-module-map",
+    "cpp-device-baseline",
+    "eskiu-device-baseline",
+    "correctness-parity",
+    "memory-or-allocation-win",
+    "frame-or-latency-non-regression",
+    "target-platform-matrix",
+    "feature-flagged-soak",
+    "rollback-retained"
+  ],
+  "domains": {
+    "input": {
+      "status": "blocked-on-evidence",
+      "shadowParity": true
+    },
+    "geometry": {
+      "status": "blocked-on-evidence",
+      "shadowParity": true
+    },
+    "worldMesh": {
+      "status": "blocked-on-evidence",
+      "shadowParity": true
+    },
+    "surface": {
+      "status": "blocked-on-evidence",
+      "shadowParity": true
+    },
+    "media": {
+      "status": "blocked-on-evidence",
+      "shadowParity": true
+    },
+    "assetLoading": {
+      "status": "blocked-on-evidence",
+      "shadowParity": true,
+      "contract": true,
+      "cppProductionAdapter": true,
+      "note": "glTF base accessor materialization is routed through the C++ engine contract; Eskiu remains shadow-only until device A/B promotion."
+    },
+    "spatial": {
+      "status": "contract-ready",
+      "shadowParity": false
+    }
+  },
+  "lastRepositoryMilestone": "gltf-accessor-contract-shadow-adapter-landed"
+}

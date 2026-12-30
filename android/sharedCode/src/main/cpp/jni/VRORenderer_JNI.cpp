@@ -49,6 +49,8 @@
 #include "Camera_JNI.h"
 #include "VRORenderer.h"
 #include "VROChoreographer.h"
+#include "VROEngineABI.h"
+#include "VROEngineBackendSelector.h"
 #include "ViroUtils_JNI.h"
 
 #if VRO_PLATFORM_ANDROID
@@ -58,6 +60,41 @@
 #endif
 
 extern "C" {
+
+VRO_METHOD(jint, nativeSetEngineBackendPreference)(VRO_ARGS jint domain, jint preference) {
+    return static_cast<jint>(viro_engine_backend_preference_set(
+        static_cast<VROEngineDomain>(domain),
+        static_cast<VROEngineBackendPreference>(preference)));
+}
+
+VRO_METHOD(jint, nativeGetEngineBackendPreference)(VRO_ARGS jint domain) {
+    return static_cast<jint>(viro_engine_backend_preference_get(
+        static_cast<VROEngineDomain>(domain)));
+}
+
+VRO_METHOD(jintArray, nativeQueryEngineAbi)(VRO_NO_ARGS) {
+    VROEngineAbiInfo info{};
+    info.struct_size = static_cast<uint32_t>(sizeof(info));
+    if (viro_engine_query_abi(&info) != VRO_ENGINE_STATUS_OK) {
+        return nullptr;
+    }
+
+    const jint values[6] = {
+        static_cast<jint>(info.struct_size),
+        static_cast<jint>(info.abi_major),
+        static_cast<jint>(info.abi_minor),
+        static_cast<jint>(info.backend_kind),
+        static_cast<jint>(info.capabilities & UINT64_C(0xffffffff)),
+        static_cast<jint>((info.capabilities >> 32u) & UINT64_C(0xffffffff)),
+    };
+
+    jintArray result = env->NewIntArray(6);
+    if (result == nullptr) {
+        return nullptr;
+    }
+    env->SetIntArrayRegion(result, 0, 6, values);
+    return result;
+}
 
 // The renderer test runs VROSample.cpp, for fast prototyping when working
 // on renderer features (no bridge integration).
@@ -122,7 +159,12 @@ VRO_METHOD(jlong, nativeCreateRendererOpenXR)(VRO_ARGS
                                               jboolean enableShadows,
                                               jboolean enableHDR,
                                               jboolean enablePBR,
-                                              jboolean enableBloom) {
+                                              jboolean enableBloom,
+                                              jfloat eyeBufferScale,
+                                              jint foveationLevel,
+                                              jboolean foveationDynamic,
+                                              jint displayRefreshRateMode,
+                                              jfloat displayRefreshRateHz) {
     VROPlatformSetType(VROPlatformType::AndroidOpenXR);
     VROPlatformSetEnv(env, android_context, asset_mgr, platform_util);
 
@@ -136,8 +178,26 @@ VRO_METHOD(jlong, nativeCreateRendererOpenXR)(VRO_ARGS
     std::shared_ptr<gvr::AudioApi> gvrAudio = std::make_shared<gvr::AudioApi>();
     gvrAudio->Init(env, android_context, class_loader, GVR_AUDIO_RENDERING_BINAURAL_HIGH_QUALITY);
 
+    // Startup render quality. Java has already validated these; a non-finite
+    // scale still falls back to the default inside VROResolveEyeBufferSize,
+    // and an out-of-range foveation code keeps the default level.
+    VROOpenXRRenderQuality renderQuality;
+    renderQuality.eyeBufferScale = (float) eyeBufferScale;
+    if (!VROFoveationLevelFromCode((int) foveationLevel, &renderQuality.foveationLevel)) {
+        pwarn("Ignoring foveation level code %d (valid: 0..3); keeping LOW", (int) foveationLevel);
+    }
+    renderQuality.foveationDynamic = (bool) foveationDynamic;
+    // An unknown mode code keeps the default: no refresh-rate request.
+    if (!VRODisplayRefreshRateRequestFromCode((int) displayRefreshRateMode,
+                                              (float) displayRefreshRateHz,
+                                              &renderQuality.displayRefreshRate)) {
+        pwarn("Ignoring display refresh rate mode %d (valid: 0..2); making no request",
+              (int) displayRefreshRateMode);
+    }
+
     std::shared_ptr<VROSceneRenderer> renderer
-            = std::make_shared<VROSceneRendererOpenXR>(config, gvrAudio, view, activity, env);
+            = std::make_shared<VROSceneRendererOpenXR>(config, gvrAudio, view, activity, env,
+                                                       renderQuality);
     return Renderer::jptr(renderer);
 }
 
@@ -148,6 +208,22 @@ VRO_METHOD(void, nativeSetPassthroughEnabled)(VRO_ARGS
     auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
     if (xrRenderer) {
         xrRenderer->setPassthroughEnabled((bool)enabled);
+    }
+}
+
+// PICO support (expo-pico fork): vibrate one controller. hand 0 = left,
+// 1 = right; amplitude 0..1; duration in seconds. Silently does nothing when
+// no immersive session exists or the runtime bound no haptic output for that
+// hand — both are ordinary states, not errors.
+VRO_METHOD(void, nativeTriggerHaptic)(VRO_ARGS
+                                      jlong rendererRef,
+                                      jint hand,
+                                      jfloat amplitude,
+                                      jfloat durationSec) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (xrRenderer) {
+        xrRenderer->triggerHaptic((int)hand, (float)amplitude, (float)durationSec);
     }
 }
 
@@ -172,6 +248,175 @@ VRO_METHOD(void, nativeSetHandTrackingEnabled)(VRO_ARGS
     if (xrRenderer) {
         xrRenderer->setHandTrackingEnabled((bool)enabled);
     }
+}
+
+VRO_METHOD(void, nativeSetHandJointsEnabled)(VRO_ARGS
+                                             jlong rendererRef,
+                                             jboolean enabled) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (xrRenderer) {
+        xrRenderer->setHandJointsEnabled((bool)enabled);
+    }
+}
+
+VRO_METHOD(void, nativeSetSpatialStylusEnabled)(VRO_ARGS
+                                                jlong rendererRef,
+                                                jboolean enabled) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (xrRenderer) {
+        xrRenderer->setSpatialStylusEnabled((bool)enabled);
+    }
+}
+
+VRO_METHOD(void, nativeSetTrackingOrigin)(VRO_ARGS
+                                          jlong rendererRef,
+                                          jboolean floor) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (xrRenderer) {
+        xrRenderer->setTrackingOrigin(
+            floor ? VROSceneRendererOpenXR::VROTrackingOrigin::Floor
+                  : VROSceneRendererOpenXR::VROTrackingOrigin::Eye);
+    }
+}
+
+// PICO support (expo-pico fork): apply a fixed-foveation level. level maps to
+// VROFoveationLevel (0=OFF,1=LOW,2=MEDIUM,3=HIGH). No-op on non-foveation runtimes.
+VRO_METHOD(void, nativeSetFoveationLevel)(VRO_ARGS
+                                          jlong rendererRef,
+                                          jint level,
+                                          jboolean dynamic) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (xrRenderer) {
+        xrRenderer->setFoveationLevel(
+            (VROSceneRendererOpenXR::VROFoveationLevel)(int)level, (bool)dynamic);
+    }
+}
+
+VRO_METHOD(jint, nativeGetPlaneDetectionStatus)(VRO_ARGS jlong rendererRef) {
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(Renderer::native(rendererRef));
+    return xrRenderer ? xrRenderer->getPlaneDetectionStatus() : -1;
+}
+
+// PICO support (expo-pico fork): negotiated OpenXR runtime facts as a String[10],
+// or null when no immersive instance exists. Indices:
+//   [0]=runtimeName [1..3]=major/minor/patch [4]=vendorOrdinal
+//   [5]=androidCI [6]=passthrough [7]=refreshRate [8]=handTracking [9]=handAim
+// Booleans encoded "0"/"1".
+//
+// No caller today. A comment here used to claim expo-pico-core read this
+// reflectively; it does not, and neither does the JS fork — grepping either
+// repo for getRuntimeInfo returns nothing. Kept because the facts it reports
+// are otherwise unreachable from Java, but treat it as unexercised.
+VRO_METHOD(jobjectArray, nativeGetRuntimeInfo)(VRO_ARGS
+                                               jlong rendererRef) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (!xrRenderer) return nullptr;
+    const auto &info = xrRenderer->getRuntimeInfo();
+    if (!info.valid) return nullptr;
+
+    auto boolStr = [](bool b) { return b ? "1" : "0"; };
+    char major[8], minor[8], patch[16], vendor[4];
+    snprintf(major,  sizeof(major),  "%u", info.apiMajor);
+    snprintf(minor,  sizeof(minor),  "%u", info.apiMinor);
+    snprintf(patch,  sizeof(patch),  "%u", info.apiPatch);
+    snprintf(vendor, sizeof(vendor), "%d", (int)info.vendor);
+
+    const char *vals[10] = {
+        info.runtimeName, major, minor, patch, vendor,
+        boolStr(info.androidCreateInstanceEnabled),
+        boolStr(info.passthroughAvailable),
+        boolStr(info.displayRefreshRateAvailable),
+        boolStr(info.handTrackingAvailable),
+        boolStr(info.handAimExtAvailable),
+    };
+    // VRO_ARGS already supplies env for this call's thread; looking one up
+    // again through VROPlatformGetJNIEnv() was redundant.
+    jclass strClass = env->FindClass("java/lang/String");
+    if (strClass == nullptr) return nullptr;
+    jobjectArray arr = env->NewObjectArray(10, strClass, nullptr);
+    // The class reference is a local ref like any other. Released as soon as
+    // the array is built rather than left to accumulate against the frame's
+    // local-reference capacity.
+    env->DeleteLocalRef(strClass);
+    if (arr == nullptr) return nullptr;
+    for (int i = 0; i < 10; ++i) {
+        jstring s = env->NewStringUTF(vals[i]);
+        if (s == nullptr) return nullptr;
+        env->SetObjectArrayElement(arr, i, s);
+        env->DeleteLocalRef(s);
+    }
+    return arr;
+}
+
+// Additional OpenXR capability facts. Kept separate from nativeGetRuntimeInfo
+// so expo-pico's established String[10] probe ABI remains unchanged.
+// Indices:
+// [0]=eyeGazeExtension [1]=eyeGazeSupported [2]=handTracking [3]=handAim
+// [4]=passthrough [5]=planeDetection [6]=sceneUnderstanding [7]=foveation
+// [8]=eyeTrackedFoveation [9]=localFloor
+VRO_METHOD(jobjectArray, nativeGetRuntimeCapabilities)(VRO_ARGS
+                                                       jlong rendererRef) {
+    auto base = Renderer::native(rendererRef);
+    auto xrRenderer = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(base);
+    if (!xrRenderer) return nullptr;
+    const auto &info = xrRenderer->getRuntimeInfo();
+    if (!info.valid) return nullptr;
+
+    auto boolStr = [](bool b) { return b ? "1" : "0"; };
+    const char *vals[10] = {
+        boolStr(info.eyeGazeExtensionAvailable),
+        boolStr(info.eyeGazeSupported),
+        boolStr(info.handTrackingAvailable),
+        boolStr(info.handAimExtAvailable),
+        boolStr(info.passthroughAvailable),
+        boolStr(info.planeDetectionAvailable),
+        boolStr(info.sceneUnderstandingAvailable),
+        boolStr(info.foveationAvailable),
+        boolStr(info.eyeTrackedFoveationAvailable),
+        boolStr(info.localFloorAvailable),
+    };
+
+    // Same JNI handling as nativeGetRuntimeInfo: use the caller's env, check
+    // each allocation, and release the class reference once the array exists.
+    jclass strClass = env->FindClass("java/lang/String");
+    if (strClass == nullptr) return nullptr;
+    jobjectArray arr = env->NewObjectArray(10, strClass, nullptr);
+    env->DeleteLocalRef(strClass);
+    if (arr == nullptr) return nullptr;
+    for (int i = 0; i < 10; ++i) {
+        jstring s = env->NewStringUTF(vals[i]);
+        if (s == nullptr) return nullptr;
+        env->SetObjectArrayElement(arr, i, s);
+        env->DeleteLocalRef(s);
+    }
+    return arr;
+}
+
+// Return a PersistentRef<VROChoreographer> as jlong. The caller (Java)
+// holds this handle until release. Used by extension passes
+// (@viro-external/splat-pass) to attach a custom VRORenderPass via
+// VROChoreographer::setCustomPostOpaquePass.
+VRO_METHOD(jlong, nativeGetChoreographerRef)(VRO_ARGS jlong rendererRef) {
+    auto sceneRenderer = Renderer::native(rendererRef);
+    if (!sceneRenderer) return 0;
+    auto vroRenderer = sceneRenderer->getRenderer();
+    if (!vroRenderer) return 0;
+    auto choreographer = vroRenderer->getChoreographer();
+    if (!choreographer) return 0;
+    auto *persisted = new PersistentRef<VROChoreographer>(
+        std::const_pointer_cast<VROChoreographer>(choreographer));
+    return reinterpret_cast<intptr_t>(persisted);
+}
+
+VRO_METHOD(void, nativeReleaseChoreographerRef)(VRO_ARGS jlong choreographerRef) {
+    if (choreographerRef == 0) return;
+    auto *persisted = reinterpret_cast<PersistentRef<VROChoreographer> *>(choreographerRef);
+    delete persisted;
 }
 
 VRO_METHOD(void, nativeSetHandUpdateEnabled)(VRO_ARGS
@@ -343,7 +588,12 @@ VRO_METHOD(jlong, nativeCreateRendererSceneView)(VRO_ARGS
 
 VRO_METHOD(void, nativeDestroyRenderer)(VRO_ARGS
                                         jlong native_renderer) {
-    Renderer::native(native_renderer)->onDestroy();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (!renderer) {
+        return;
+    }
+    renderer->onDestroy();
+    renderer.reset();
     VROThreadRestricted::unsetThread();
 
     delete reinterpret_cast<PersistentRef<VROSceneRenderer> *>(native_renderer);
@@ -359,9 +609,14 @@ VRO_METHOD(void, nativeInitializeGL)(VRO_ARGS
 
     VROThreadRestricted::setThread(VROThreadName::Renderer);
     std::shared_ptr<VROSceneRenderer> sceneRenderer = Renderer::native(native_renderer);
+    if (!sceneRenderer) {
+        return;
+    }
 
     std::shared_ptr<VRODriverOpenGLAndroid> driver = std::dynamic_pointer_cast<VRODriverOpenGLAndroid>(sceneRenderer->getDriver());
-    driver->setSRGBFramebuffer(sRGBFramebuffer);
+    if (driver) {
+        driver->setSRGBFramebuffer(sRGBFramebuffer);
+    }
 
     kRunRendererTest = testingMode;
     if (kRunRendererTest) {
@@ -380,7 +635,10 @@ VRO_METHOD(void, nativeInitializeGL)(VRO_ARGS
 
 VRO_METHOD(void, nativeDrawFrame)(VRO_ARGS
                                   jlong native_renderer) {
-    Renderer::native(native_renderer)->onDrawFrame();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (renderer) {
+        renderer->onDrawFrame();
+    }
 }
 
 VRO_METHOD (void, nativeOnKeyEvent)(VRO_ARGS
@@ -458,22 +716,34 @@ VRO_METHOD(void, nativeSetVRModeEnabled)(VRO_ARGS
 
 VRO_METHOD(void, nativeOnStart)(VRO_ARGS
                                 jlong native_renderer) {
-        Renderer::native(native_renderer)->onStart();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (renderer) {
+        renderer->onStart();
+    }
 }
 
 VRO_METHOD(void, nativeOnPause)(VRO_ARGS
                                 jlong native_renderer) {
-        Renderer::native(native_renderer)->onPause();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (renderer) {
+        renderer->onPause();
+    }
 }
 
 VRO_METHOD(void, nativeOnResume)(VRO_ARGS
                                  jlong native_renderer) {
-        Renderer::native(native_renderer)->onResume();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (renderer) {
+        renderer->onResume();
+    }
 }
 
 VRO_METHOD(void, nativeOnStop)(VRO_ARGS
                                jlong native_renderer) {
-        Renderer::native(native_renderer)->onStop();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (renderer) {
+        renderer->onStop();
+    }
 }
 
 VRO_METHOD(void, nativeSetSceneController)(VRO_ARGS
@@ -551,7 +821,10 @@ VRO_METHOD(void, nativeOnSurfaceCreated)(VRO_ARGS
                                          jobject surface,
                                          jlong native_renderer) {
 
-    Renderer::native(native_renderer)->onSurfaceCreated(surface);
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (renderer) {
+        renderer->onSurfaceCreated(surface);
+    }
 }
 
 VRO_METHOD(void, nativeOnSurfaceChanged)(VRO_ARGS
@@ -559,23 +832,39 @@ VRO_METHOD(void, nativeOnSurfaceChanged)(VRO_ARGS
                                          VRO_INT width,
                                          VRO_INT height,
                                          jlong native_renderer) {
-    Renderer::native(native_renderer)->onSurfaceChanged(surface, width, height);
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (renderer) {
+        renderer->onSurfaceChanged(surface, width, height);
+    }
 }
 
 VRO_METHOD(void, nativeOnSurfaceDestroyed)(VRO_ARGS
                                            jlong native_renderer) {
-    Renderer::native(native_renderer)->onSurfaceDestroyed();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (renderer) {
+        renderer->onSurfaceDestroyed();
+    }
 }
 
 VRO_METHOD(VRO_STRING, nativeGetHeadset)(VRO_ARGS
                                          jlong nativeRenderer) {
-    std::string headset = Renderer::native(nativeRenderer)->getRenderer()->getInputController()->getHeadset();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(nativeRenderer);
+    if (!renderer) {
+        // Java callers treat this as a plain String and compare it against known
+        // headset names; an empty name matches none of them, a null would NPE.
+        return VRO_NEW_STRING("");
+    }
+    std::string headset = renderer->getRenderer()->getInputController()->getHeadset();
     return VRO_NEW_STRING(headset.c_str());
 }
 
 VRO_METHOD(VRO_STRING, nativeGetController)(VRO_ARGS
                                             jlong nativeRenderer) {
-    std::string controller = Renderer::native(nativeRenderer)->getRenderer()->getInputController()->getController();
+    std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(nativeRenderer);
+    if (!renderer) {
+        return VRO_NEW_STRING("");
+    }
+    std::string controller = renderer->getRenderer()->getInputController()->getController();
     return VRO_NEW_STRING(controller.c_str());
 }
 
@@ -583,7 +872,9 @@ VRO_METHOD(void, nativeSetDebugHUDEnabled)(VRO_ARGS
                                            jlong native_renderer,
                                            jboolean enabled) {
     std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
-    renderer->getRenderer()->setDebugHUDEnabled(enabled);
+    if (renderer) {
+        renderer->getRenderer()->setDebugHUDEnabled(enabled);
+    }
 }
 
 // VR-only (OpenXR / Quest). The legacy OVR (VrApi) path was removed in 2.57.3.
@@ -640,14 +931,24 @@ VRO_METHOD(void, nativeRequestSpaceSetup)(VRO_ARGS
 VRO_METHOD(VRO_FLOAT_ARRAY, nativeProjectPoint)(VRO_ARGS
                                                 jlong renderer_j,
                                                 VRO_FLOAT x, VRO_FLOAT y, VRO_FLOAT z) {
-    std::shared_ptr<VRORenderer> renderer = Renderer::native(renderer_j)->getRenderer();
+    std::shared_ptr<VROSceneRenderer> sceneRenderer = Renderer::native(renderer_j);
+    if (!sceneRenderer) {
+        // Renderer.projectPoint() already maps a null array to a null Vector.
+        return nullptr;
+    }
+    std::shared_ptr<VRORenderer> renderer = sceneRenderer->getRenderer();
     return ARUtilsCreateFloatArrayFromVector3f(renderer->projectPoint({ x, y, z }));
 }
 
 VRO_METHOD(VRO_FLOAT_ARRAY, nativeUnprojectPoint)(VRO_ARGS
                                                   jlong renderer_j,
                                                   VRO_FLOAT x, VRO_FLOAT y, VRO_FLOAT z) {
-    std::shared_ptr<VRORenderer> renderer = Renderer::native(renderer_j)->getRenderer();
+    std::shared_ptr<VROSceneRenderer> sceneRenderer = Renderer::native(renderer_j);
+    if (!sceneRenderer) {
+        // Renderer.unprojectPoint() already maps a null array to a null Vector.
+        return nullptr;
+    }
+    std::shared_ptr<VRORenderer> renderer = sceneRenderer->getRenderer();
     return ARUtilsCreateFloatArrayFromVector3f(renderer->unprojectPoint({ x, y, z }));
 }
 
@@ -725,30 +1026,50 @@ VRO_METHOD(void, nativeRemoveFrameListener)(VRO_ARGS
 VRO_METHOD(jboolean, nativeIsReticlePointerFixed)(VRO_ARGS
                                                   jlong native_renderer) {
     std::shared_ptr<VROSceneRenderer> sceneRenderer = Renderer::native(native_renderer);
+    if (!sceneRenderer) {
+        // No renderer, no reticle: report "not headlocked" rather than crash.
+        return false;
+    }
     return sceneRenderer->getRenderer()->getInputController()->getPresenter()->getReticle()->isHeadlocked();
 }
 
 VRO_METHOD(VRO_FLOAT_ARRAY, nativeGetCameraPositionRealtime)(VRO_ARGS
                                                              jlong native_renderer) {
     std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (!renderer) {
+        // Renderer.getLastCameraPositionRealtime() feeds this straight into
+        // new Vector(float[]), which indexes the array — a null would NPE, so
+        // return the zero vector.
+        return ARUtilsCreateFloatArrayFromVector3f({ 0, 0, 0 });
+    }
     return ARUtilsCreateFloatArrayFromVector3f(renderer->getRenderer()->getCameraPositionRealTime());
 }
 
 VRO_METHOD(VRO_FLOAT_ARRAY, nativeGetCameraRotationRealtime)(VRO_ARGS
                                                              jlong native_renderer) {
     std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (!renderer) {
+        return ARUtilsCreateFloatArrayFromVector3f({ 0, 0, 0 });
+    }
     return ARUtilsCreateFloatArrayFromVector3f(renderer->getRenderer()->getCameraRotationRealTime());
 }
 
 VRO_METHOD(VRO_FLOAT_ARRAY, nativeGetCameraForwardRealtime)(VRO_ARGS
                                                             jlong native_renderer) {
     std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (!renderer) {
+        return ARUtilsCreateFloatArrayFromVector3f({ 0, 0, 0 });
+    }
     return ARUtilsCreateFloatArrayFromVector3f(renderer->getRenderer()->getCameraForwardRealTime());
 }
 
 VRO_METHOD(VRO_FLOAT, nativeGetFieldOfView)(VRO_ARGS
                                             jlong native_ref) {
     std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_ref);
+    if (!renderer) {
+        // 0 degrees is the natural "no active camera" answer for a float FOV.
+        return 0;
+    }
     return renderer->getRenderer()->getActiveFieldOfView();
 }
 
@@ -756,6 +1077,9 @@ VRO_METHOD(void, nativeSetCameraListener)(VRO_ARGS
                                           jlong native_renderer,
                                           jboolean enabled) {
     std::shared_ptr<VROSceneRenderer> renderer = Renderer::native(native_renderer);
+    if (!renderer) {
+        return;
+    }
     if (enabled) {
         std::shared_ptr<CameraDelegateJNI> listener = std::make_shared<CameraDelegateJNI>(obj);
         renderer->getRenderer()->setCameraDelegate(listener);

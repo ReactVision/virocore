@@ -19,6 +19,13 @@
 #include "VROAudioPlayerStreamiOS.h"
 #include "VROLog.h"
 
+// The iOS framework builds this file with ARC, the visionOS and macOS targets without.
+#if __has_feature(objc_arc)
+#define VRO_RELEASE(object) object = nil
+#else
+#define VRO_RELEASE(object) do { [object release]; object = nil; } while (0)
+#endif
+
 VROAudioPlayerStreamiOS::VROAudioPlayerStreamiOS() {
     _ring = std::make_shared<VROPCMRingBuffer>(16384);  // ~185 ms at 44.1 kHz stereo
 }
@@ -106,17 +113,34 @@ void VROAudioPlayerStreamiOS::beginStreaming(int sampleRate, int channels) {
     _sourceNode = node;
 
     AVAudioEngine *engine = [[AVAudioEngine alloc] init];
-    [engine attachNode:node];
-    [engine connect:node to:engine.mainMixerNode format:fmt];
+    _engine = engine;
 
-    NSError *error = nil;
-    [engine prepare];
-    if (![engine startAndReturnError:&error]) {
-        pinfo("VROAudioPlayerStreamiOS: failed to start AVAudioEngine: %s",
-              error.localizedDescription.UTF8String);
+    // Without an output device AVAudioEngine can raise an exception instead of
+    // returning an error.
+    NSString *failure = nil;
+    @try {
+        NSError *error = nil;
+        if (!prepareEngine(engine)) {
+            failure = @"the engine could not be prepared";
+        } else {
+            [engine attachNode:node];
+            [engine connect:node to:engine.mainMixerNode format:fmt];
+            [engine prepare];
+            if (![engine startAndReturnError:&error]) {
+                failure = error ? error.localizedDescription : @"unknown error";
+            }
+        }
+    } @catch (NSException *exception) {
+        failure = exception.reason ? exception.reason : exception.name;
+    }
+    if (failure) {
+        pinfo("VROAudioPlayerStreamiOS: failed to start AVAudioEngine: %s", failure.UTF8String);
+        if (_delegate) {
+            _delegate->soundDidFail("Failed to start the audio engine for streaming");
+        }
+        teardown();
         return;
     }
-    _engine = engine;
     _streaming = true;
 
     if (_delegate) {
@@ -154,8 +178,8 @@ void VROAudioPlayerStreamiOS::teardown() {
     _streaming = false;
     if (_engine) {
         [_engine stop];
-        _engine = nil;
     }
-    _sourceNode = nil;
-    _format = nil;
+    VRO_RELEASE(_engine);
+    VRO_RELEASE(_sourceNode);
+    VRO_RELEASE(_format);
 }

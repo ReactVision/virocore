@@ -171,6 +171,10 @@ private:
     static std::shared_ptr<VROTexture> getTexture(const  tinygltf::Model &gModel, std::map<std::string, tinygltf::Parameter> gPropMap,
                                                   std::string targetedTextureName, bool srgb);
     static std::shared_ptr<VROTexture> getTexture(const tinygltf::Model &gModel, const tinygltf::Texture &texture, bool srgb);
+    static std::shared_ptr<VROTexture> getKTX2Texture(const tinygltf::Model &gModel, const tinygltf::Texture &texture,
+                                                      int imageIndex, bool srgb, bool hasFallback);
+    static void applySampler(const tinygltf::Model &gModel, const tinygltf::Texture &texture,
+                             std::shared_ptr<VROTexture> &vroTexture);
     static void processPBR(const tinygltf::Model &gModel, std::shared_ptr<VROMaterial> &texture, const tinygltf::Material &gMat);
 
     // Conversion of GLTF Semantics to VRO Semantics
@@ -181,11 +185,6 @@ private:
     static VROFilterMode getFilterMode(int mode);
     static VROFilterMode getMipFilterMode(int mode);
     static VROWrapMode getWrappingMode(int mode);
-
-    // Sparse accessor support
-    static bool applySparseAccessorData(const tinygltf::Model &gModel,
-                                        const tinygltf::Accessor &accessor,
-                                        std::vector<unsigned char> &outputData);
 
     // Materializes an accessor into a dense, tightly-packed buffer of exactly accessor.count
     // elements. Needed whenever the accessor isn't one contiguous memory window: sparse

@@ -9,47 +9,21 @@
 #if VRO_METAL
 
 #include "VRODriverMetal.h"
-#include "VRORenderTargetMetal.h"
 #include "VROTexture.h"
 #include "VROTextureSubstrateMetal.h"
 #include "VROLog.h"
 
-static const int kVROPostProcessMaxTextures = 8;
+static const size_t kVROPostProcessMaxTextures = 8;
 
 VROMetalPostProcess::VROMetalPostProcess(id <MTLDevice> device,
-                                         id <MTLLibrary> library,
-                                         const std::string &fragmentFunction,
-                                         VROMetalRenderPassHost *host)
+                                         id <MTLFunction> vertexFunction,
+                                         id <MTLFunction> fragmentFunction,
+                                         std::shared_ptr<VROMetalShaderTranslator> translator)
     : _device(device)
-    , _library(library)
-    , _vertexFunction(nil)
-    , _fragmentFunction(nil)
-    , _sampler(nil)
-    , _depthStencilState(nil)
-    , _host(host)
+    , _vertexFunction([vertexFunction retain])
+    , _fragmentFunction([fragmentFunction retain])
+    , _translator(translator)
     , _verticalFlip(false) {
-
-    if (!_library) {
-        pinfo("VROMetalPostProcess: no Metal library — cannot build '%s'", fragmentFunction.c_str());
-        return;
-    }
-    _vertexFunction   = [_library newFunctionWithName:@"post_process_vertex"];
-    _fragmentFunction = [_library newFunctionWithName:
-                            [NSString stringWithUTF8String:fragmentFunction.c_str()]];
-    if (!_vertexFunction || !_fragmentFunction) {
-        pinfo("VROMetalPostProcess: missing shader function (vertex=%s fragment=%s '%s')",
-              _vertexFunction ? "ok" : "nil",
-              _fragmentFunction ? "ok" : "nil",
-              fragmentFunction.c_str());
-        return;
-    }
-
-    // A post-process covers the whole target and must neither test nor write depth.
-    MTLDepthStencilDescriptor *depthDescriptor = [MTLDepthStencilDescriptor new];
-    depthDescriptor.depthCompareFunction = MTLCompareFunctionAlways;
-    depthDescriptor.depthWriteEnabled    = NO;
-    _depthStencilState = [_device newDepthStencilStateWithDescriptor:depthDescriptor];
-    [depthDescriptor release];
 }
 
 VROMetalPostProcess::~VROMetalPostProcess() {
@@ -59,8 +33,6 @@ VROMetalPostProcess::~VROMetalPostProcess() {
     _pipelineStates.clear();
     [_vertexFunction release];
     [_fragmentFunction release];
-    [_depthStencilState release];
-    [_sampler release];
 }
 
 void VROMetalPostProcess::setUniforms(const void *bytes, size_t length) {
@@ -73,8 +45,8 @@ void VROMetalPostProcess::setUniforms(const void *bytes, size_t length) {
 
 // ── Pipeline states ──────────────────────────────────────────────────────────
 
-id <MTLRenderPipelineState> VROMetalPostProcess::pipelineStateForFormat(MTLPixelFormat format) {
-    auto it = _pipelineStates.find(format);
+id <MTLRenderPipelineState> VROMetalPostProcess::pipelineState(const VROMetalTargetFormats &formats) {
+    auto it = _pipelineStates.find(formats);
     if (it != _pipelineStates.end()) {
         return it->second;
     }
@@ -82,12 +54,15 @@ id <MTLRenderPipelineState> VROMetalPostProcess::pipelineStateForFormat(MTLPixel
     MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
     descriptor.vertexFunction   = _vertexFunction;
     descriptor.fragmentFunction = _fragmentFunction;
-    descriptor.colorAttachments[0].pixelFormat = format;
-    // The destination is fully overwritten, so no blending is needed. The OpenGL path
-    // additively blends bloom back in via a blend mode; here post_additive_blend reads
-    // both inputs and does the add in-shader instead, which keeps this state simple.
-    descriptor.colorAttachments[0].blendingEnabled = NO;
-    descriptor.sampleCount = 1;
+    for (int i = 0; i < formats.colorAttachmentCount; i++) {
+        descriptor.colorAttachments[i].pixelFormat = formats.color;
+        // The effect writes the first attachment only, and overwrites it. OpenGL adds bloom
+        // back in with a blend mode; here that effect reads both inputs.
+        descriptor.colorAttachments[i].writeMask = i == 0 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+    }
+    descriptor.depthAttachmentPixelFormat   = formats.depth;
+    descriptor.stencilAttachmentPixelFormat = formats.stencil;
+    descriptor.rasterSampleCount = formats.sampleCount;
 
     NSError *error = nil;
     id <MTLRenderPipelineState> state =
@@ -95,12 +70,12 @@ id <MTLRenderPipelineState> VROMetalPostProcess::pipelineStateForFormat(MTLPixel
     [descriptor release];
 
     if (!state) {
-        pinfo("VROMetalPostProcess: pipeline state failed for format %lu: %s",
-              (unsigned long)format,
+        perr("VROMetalPostProcess: pipeline state failed for format %lu: %s",
+              (unsigned long)formats.color,
               error ? [[error localizedDescription] UTF8String] : "unknown");
-        return nil;
     }
-    _pipelineStates[format] = state;
+    // Remembered when it failed too, so the error is not repeated every frame.
+    _pipelineStates[formats] = state;
     return state;
 }
 
@@ -108,61 +83,52 @@ id <MTLRenderPipelineState> VROMetalPostProcess::pipelineStateForFormat(MTLPixel
 
 void VROMetalPostProcess::draw(std::vector<std::shared_ptr<VROTexture>> &textures,
                                std::shared_ptr<VRODriver> &driver) {
-    if (!isValid()) {
-        return;
-    }
     VRODriverMetal *metal = dynamic_cast<VRODriverMetal *>(driver.get());
-    if (!metal) {
+    if (!isValid() || !metal) {
         return;
     }
     id <MTLRenderCommandEncoder> encoder = metal->getActiveEncoder();
     if (!encoder) {
-        pinfo("VROMetalPostProcess: blit with no active encoder — is a render target bound?");
+        pwarn("VROMetalPostProcess: blit with no active encoder — is a render target bound?");
         return;
     }
 
-    // The pipeline's colour format must match whatever is currently bound. Within one
-    // frame the same effect can be blitted into an RGBA16Float offscreen target and
-    // into the drawable's own format, hence the per-format cache.
-    MTLPixelFormat format = metal->getColorPixelFormat();
-    std::shared_ptr<VRORenderTargetMetal> target =
-        std::dynamic_pointer_cast<VRORenderTargetMetal>(driver->getRenderTarget());
-    if (target && !target->isDisplay()) {
-        id <MTLTexture> colorTexture = target->getMetalTexture(0);
-        if (colorTexture) {
-            format = colorTexture.pixelFormat;
-        }
+    std::vector<id <MTLTexture>> inputs;
+    for (const std::shared_ptr<VROTexture> &texture : textures) {
+        VROTextureSubstrateMetal *substrate = texture
+            ? dynamic_cast<VROTextureSubstrateMetal *>(texture->getSubstrate(0, driver, true)) : nullptr;
+        inputs.push_back(substrate ? substrate->getTexture() : nil);
     }
 
-    id <MTLRenderPipelineState> state = pipelineStateForFormat(format);
+    if (_translator) {
+        _uniforms.resize(VROMetalShaderTranslator::kUniformSlots * 4 * sizeof(float));
+        _translator->writeUniforms((float *)_uniforms.data(), nullptr, nullptr);
+    }
+
+    // A post-process covers the whole target and neither tests nor writes depth.
+    [encoder setDepthStencilState:metal->getDepthStencilState(false, false)];
+    encode(inputs, metal->getTargetFormats(), encoder);
+}
+
+void VROMetalPostProcess::encode(const std::vector<id <MTLTexture>> &textures,
+                                 const VROMetalTargetFormats &formats,
+                                 id <MTLRenderCommandEncoder> encoder) {
+    id <MTLRenderPipelineState> state = pipelineState(formats);
     if (!state) {
         return;
     }
-
     [encoder setRenderPipelineState:state];
-    [encoder setDepthStencilState:_depthStencilState];
     [encoder setCullMode:MTLCullModeNone];
 
     const float flipY = _verticalFlip ? 1.0f : 0.0f;
     [encoder setVertexBytes:&flipY length:sizeof(flipY) atIndex:0];
-
     if (!_uniforms.empty()) {
         [encoder setFragmentBytes:_uniforms.data() length:_uniforms.size() atIndex:0];
     }
-
-    const int count = (int)textures.size() < kVROPostProcessMaxTextures
-                          ? (int)textures.size() : kVROPostProcessMaxTextures;
-    for (int i = 0; i < count; i++) {
-        if (!textures[i]) {
-            continue;
+    for (size_t i = 0; i < textures.size() && i < kVROPostProcessMaxTextures; i++) {
+        if (textures[i]) {
+            [encoder setFragmentTexture:textures[i] atIndex:i];
         }
-        VROTextureSubstrate *substrate = textures[i]->getSubstrate(0, driver, true);
-        VROTextureSubstrateMetal *metalSubstrate =
-            dynamic_cast<VROTextureSubstrateMetal *>(substrate);
-        if (!metalSubstrate) {
-            continue;
-        }
-        [encoder setFragmentTexture:metalSubstrate->getTexture() atIndex:i];
     }
 
     // Full-screen quad straight from vertex_id; no vertex buffer.

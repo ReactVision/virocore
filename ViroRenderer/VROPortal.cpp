@@ -396,8 +396,10 @@ void VROPortal::setBackgroundSphere(std::shared_ptr<VROTexture> textureSphere) {
 void VROPortal::setBackground(std::shared_ptr<VROGeometry> background) {
     passert_thread(__func__);
     _background = background;
-    
-    installBackgroundShaderModifier();
+
+    if (_background) {
+        installBackgroundShaderModifier();
+    }
 }
 
 void VROPortal::setBackgroundTransform(VROMatrix4f transform) {
@@ -411,7 +413,18 @@ void VROPortal::setBackgroundRotation(VROQuaternion rotation) {
 
 void VROPortal::removeBackground() {
     passert_thread(__func__);
-    _background->getMaterials().front()->removeShaderModifier(sBackgroundShaderModifier);
+    // Called when a background view goes away, whether or not it had set one.
+    if (!_background) {
+        return;
+    }
+    const std::shared_ptr<VROMaterial> &material = _background->getMaterials().front();
+    for (const std::shared_ptr<VROShaderModifier> &modifier : { sBackgroundShaderModifier,
+                                                                sPortalBackgroundShaderModifier,
+                                                                sRootBackgroundShaderModifier }) {
+        if (modifier) {
+            material->removeShaderModifier(modifier);
+        }
+    }
     _background.reset();
 }
 
@@ -419,6 +432,18 @@ void VROPortal::removeBackground() {
 
 void VROPortal::setSkyEffectBackground(std::shared_ptr<VROTexture> texture) {
     passert_thread(__func__);
+
+#if VRO_METAL
+    // The mask of sky pixels comes from ARCore or ARKit scene semantics, which the Metal
+    // platforms do not have. Show the whole sphere rather than nothing.
+    static bool warned = false;
+    if (!warned) {
+        pwarn("skyEffect needs scene semantics, which this platform does not have; showing a plain background");
+        warned = true;
+    }
+    setBackgroundSphere(texture);
+    return;
+#endif
 
     // Remove previous sky effect node if present
     if (_skyEffectNode) {

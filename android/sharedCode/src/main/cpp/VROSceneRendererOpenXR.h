@@ -25,7 +25,9 @@
 
 #include "VROSceneRenderer.h"
 #include "VROARHitTestResult.h"
+#include <map>
 #include <memory>
+#include <string>
 #include <thread>
 #include <atomic>
 #include <vector>
@@ -37,7 +39,9 @@
 // (XrSwapchainImageOpenGLESKHR, XrGraphicsBindingOpenGLESAndroidKHR, etc.)
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #define XR_USE_PLATFORM_ANDROID
+#ifndef XR_USE_TIMESPEC
 #define XR_USE_TIMESPEC   // xrConvertTimespecTimeToTimeKHR, for camera frame timestamps
+#endif
 #include <time.h>
 
 #include <EGL/egl.h>
@@ -46,7 +50,11 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include "VROOpenXRBoundaryVisibility.h"
+#include "VROOpenXRPanelCompositor.h"
+#include "VROOpenXRRenderQuality.h"
+#include "VRORivePanel.h"
 #include "VROHandOcclusionOpenXR.h"
+#include "VROHandJointsOpenXR.h"
 #include "VROHandUpdateOpenXR.h"
 
 class VRORendererConfiguration;
@@ -54,8 +62,11 @@ class VRODriverOpenGLAndroidOpenXR;
 class VROInputControllerOpenXR;
 class VRODisplayOpenGLOpenXR;
 class VROARSessionOpenXR;
+class VROARScene;
 class VROSceneController;
 class VRONode;
+class VROTexture;
+struct __attribute__((visibility("hidden"))) VRORiveCompositorLink;
 
 namespace gvr { class AudioApi; }
 
@@ -67,12 +78,30 @@ struct VROOpenXRSwapchain {
     std::vector<XrSwapchainImageOpenGLESKHR> images;
 };
 
-class VROSceneRendererOpenXR : public VROSceneRenderer {
+// What the current session can do with compositor panels. Facts from the
+// runtime, read on the XR render thread.
+struct VROOpenXRCompositorPanelCapabilities {
+    // A session exists and its compositor accepts panels.
+    bool sessionReady = false;
+    // XR_KHR_composition_layer_cylinder was enabled at instance creation.
+    bool cylinder = false;
+    // Runtime maxLayerCount minus the projection and passthrough slots.
+    uint32_t maxPanels = 0;
+    // rive-runtime is linked into this ABI (VRORivePanel::isAvailable()).
+    bool rive = false;
+};
+
+class VROSceneRendererOpenXR : public VROSceneRenderer,
+                               public std::enable_shared_from_this<VROSceneRendererOpenXR> {
 public:
 
+    // renderQuality is read while the constructor creates the session: the
+    // eye-buffer scale sizes the swapchains, which live for the whole session,
+    // so it cannot change afterwards. See docs/API_RENDER_QUALITY.md.
     VROSceneRendererOpenXR(VRORendererConfiguration config,
                            std::shared_ptr<gvr::AudioApi> gvrAudio,
-                           jobject view, jobject activity, JNIEnv *env);
+                           jobject view, jobject activity, JNIEnv *env,
+                           VROOpenXRRenderQuality renderQuality = VROOpenXRRenderQuality());
     virtual ~VROSceneRendererOpenXR();
 
     // ── VROSceneRenderer interface ────────────────────────────────────────────
@@ -115,7 +144,78 @@ public:
      * disables the edge effect). No-op if passthrough is unavailable.
      */
     void setPassthroughStyle(float opacity, float edgeR, float edgeG, float edgeB, float edgeA);
+
+    /**
+     * Vibrate a controller. hand: 0 = left, 1 = right, 2 = both. amplitude is
+     * 0..1, duration is in seconds.
+     *
+     * The renderer owns both halves the input controller needs — the XrSession
+     * and the controller itself — so it is the only place the two meet. No-op
+     * when there is no session yet, or when the runtime never bound a haptic
+     * output path for that hand.
+     */
+    void triggerHaptic(int hand, float amplitude, float durationSec);
     void setHandTrackingEnabled(bool enabled);
+    /*
+     Report hand joints to ViroViewOpenXR.onNativeHandJoints(float[]) once per
+     rendered frame while hand tracking is on. Off by default, so frames do no
+     joint work until a listener is attached. Callable from any thread.
+     */
+    void setHandJointsEnabled(bool enabled) { _handJointsEnabled = enabled; }
+    void setSpatialStylusEnabled(bool enabled) { _spatialStylusEnabled = enabled; }
+
+    // Render-thread API: native producers can promote a textured panel into a
+    // compositor-managed quad/cylinder layer, instead of the scene projection.
+    // The producer callback must submit content for every acquired image.
+    // Returns SessionUnavailable before the session exists or after teardown.
+    VROOpenXRPanelError addCompositorPanel(const VROOpenXRPanelDesc &desc,
+                                           VROOpenXRPanelProducer producer);
+    bool updateCompositorPanelPose(const std::string &id, const XrPosef &pose);
+    bool setCompositorPanelVisible(const std::string &id, bool visible);
+    // Dynamic producer content requires explicit invalidation. Only the
+    // registered texture producer is called when this flag is set.
+    bool invalidateCompositorPanelContent(const std::string &id);
+    bool removeCompositorPanel(const std::string &id);
+
+    // Render-thread API: a Rive compositor panel (viro-external ADR 0001 route
+    // B2). Creates a VRORivePanel in texture-ring mode whose worker context
+    // shares this session's EGL context, and registers a finish-pass producer
+    // (VROOpenXRRivePanelProducer) for it. cornerRadiusMeters rounds the panel
+    // through the shared coverage function; the Rive content itself is drawn
+    // square. Each published Rive frame posts one invalidateCompositorPanelContent
+    // to this thread, so the swapchain is redrawn only while the state machine
+    // advances or after input, data or lifecycle changes.
+    //
+    // On success *outPanel is the Rive panel for loading files, view-model
+    // writes and pointer input; its hit test already uses the corner radii.
+    // removeCompositorPanel(id) tears down the swapchain, then the finish
+    // pass; the ring and the shared context go when the last reference to
+    // the Rive panel does, never before the swapchain.
+    VROOpenXRPanelError addRiveCompositorPanel(const VROOpenXRPanelDesc &desc,
+                                               float cornerRadiusMeters,
+                                               VRORivePanelOptions options,
+                                               VRORivePanel::StatusListener listener,
+                                               std::shared_ptr<VRORivePanel> *outPanel);
+
+    // Presentation changes of compositor panels (Compositor <-> Evicted, with
+    // the reason). Called on the XR render thread at the start of the frame
+    // after the change, outside layer submission, so the listener may add,
+    // remove or update panels and change the scene graph. Replaces any
+    // previous listener; null removes it.
+    void setCompositorPanelPresentationListener(VROOpenXRPanelPresentationListener listener);
+    VROOpenXRPanelPresentation getCompositorPanelPresentation(const std::string &id) const;
+
+    // Scene-mesh fallback for a Rive compositor panel: a texture with the same
+    // pixels and corners as its layer (VROOpenXRRivePanelFallback), kept
+    // current while the panel is Evicted. Null until the panel is first
+    // evicted, and for panels not added through addRiveCompositorPanel.
+    // Put it on a quad of the panel's size and pose, with a PremultiplyAlpha
+    // material, while the panel is Evicted. Render thread.
+    std::shared_ptr<VROTexture> getRiveCompositorPanelFallbackTexture(const std::string &id) const;
+
+    // Render thread. sessionReady is false before the session exists and
+    // after teardown; the other fields are then zero or false.
+    VROOpenXRCompositorPanelCapabilities getCompositorPanelCapabilities() const;
     /**
      * Report the hand joints to ViroViewOpenXR.onNativeHandUpdate (see
      * VROHandUpdateOpenXR). Off by default; while off nothing is copied or
@@ -168,7 +268,7 @@ public:
     void onDestroy();
 
     /*
-     The head (VIEW space) in _stageSpace at a CLOCK_MONOTONIC time in
+     The head (VIEW space) in _appSpace at a CLOCK_MONOTONIC time in
      nanoseconds: out = [qx, qy, qz, qw, px, py, pz]. For pairing a passthrough
      camera frame, which arrives 20-40 ms after it was exposed, with where the
      head was then. False without XR_KHR_convert_timespec_time or a valid pose.
@@ -211,19 +311,171 @@ public:
 
 private:
 
+    // ── Runtime classification ────────────────────────────────────────────────
+    // Populated once, immediately after xrCreateInstance succeeds, from
+    // xrGetInstanceProperties + the negotiated extension set. Read-only after init.
+    enum class VROOpenXRVendor { UNKNOWN, META, PICO, KHRONOS_OTHER };
+    struct VROOpenXRRuntimeInfo {
+        bool            valid              = false;
+        VROOpenXRVendor vendor             = VROOpenXRVendor::UNKNOWN;
+        char            runtimeName[XR_MAX_RUNTIME_NAME_SIZE] = {0};
+        uint16_t        apiMajor           = 0;
+        uint16_t        apiMinor           = 0;
+        uint32_t        apiPatch           = 0;
+        bool            androidCreateInstanceEnabled = false;
+        bool            passthroughAvailable         = false;  // usable FB layer or environment alpha blending
+        bool            displayRefreshRateAvailable  = false;  // XR_FB_display_refresh_rate
+        bool            handTrackingAvailable        = false;  // XR_EXT_hand_tracking
+        bool            handAimExtAvailable          = false;  // XR_FB_hand_tracking_aim
+        bool            eyeGazeExtensionAvailable    = false;  // XR_EXT_eye_gaze_interaction
+        bool            eyeGazeSupported             = false;  // XrSystemEyeGazeInteractionPropertiesEXT
+        bool            planeDetectionAvailable      = false;  // XR_EXT_plane_detection
+        bool            sceneUnderstandingAvailable  = false;  // XR_FB_scene
+        bool            foveationAvailable           = false;  // XR_FB_foveation
+        bool            eyeTrackedFoveationAvailable = false;  // XR_META_foveation_eye_tracked
+        bool            localFloorAvailable          = false;  // XR_EXT_local_floor / OpenXR 1.1
+    };
+    VROOpenXRRuntimeInfo _runtimeInfo;
+
+    // ── Plane-detection status ────────────────────────────────────────────────
+    // Pending/None/Active are the three values the Java and JS layers already
+    // know. TornDown is internal: destroySession() used to store Pending, which
+    // made a finished session indistinguishable from one that had never started,
+    // so the JS poller kept retrying a session that no longer existed.
+    static constexpr int kPlaneDetectionPending  = -1;
+    static constexpr int kPlaneDetectionNone     =  0;
+    static constexpr int kPlaneDetectionActive   =  1;
+    static constexpr int kPlaneDetectionTornDown = -2;
+
+    // Thread ownership:
+    //   store Active/None — render thread, at the end of initSession()
+    //   store TornDown    — JVM main thread, in destroySession()
+    //   load              — React Native UI thread, through a Fabric UIBlock
+    //                       that calls ViroViewOpenXR.getPlaneDetectionStatus()
+    // Three unrelated threads with no other synchronisation between them. The
+    // default seq_cst ordering is kept deliberately: this is a lone int with no
+    // dependent data, so relaxed would be sound for the value itself, but
+    // seq_cst is what puts the render-thread and main-thread stores in one total
+    // order that the UI-thread load observes — without it a load could still see
+    // Active after destroySession() has run on the other core. The load happens
+    // a handful of times per session, never per frame, so the fence costs
+    // nothing measurable.
+    std::atomic<int> _planeDetectionStatus{kPlaneDetectionPending};
+
+public:
+    const VROOpenXRRuntimeInfo &getRuntimeInfo() const { return _runtimeInfo; }
+
+    // ── Foveation (XR_FB_foveation) ────────────────────────────────────────────
+    using VROFoveationLevel = VROOpenXRFoveationLevel;
+    // Apply a fixed-foveation level to both eye swapchains. dynamic=true lets the
+    // runtime scale the level with GPU load. No-op (returns false) when
+    // FB_foveation was not negotiated. Safe to call after session start.
+    bool setFoveationLevel(VROFoveationLevel level, bool dynamic);
+    // Reports the JS-visible status: -1 pending, 0 no plane source, 1 active. A
+    // torn-down session reports 0 — a terminal answer the poller stops on —
+    // rather than -1, which it would keep retrying. This introduces no new value
+    // to the JS side, which only distinguishes <0 (still unknown) from 0 and 1.
+    int getPlaneDetectionStatus() const {
+        int status = _planeDetectionStatus.load();
+        return status == kPlaneDetectionTornDown ? kPlaneDetectionNone : status;
+    }
+
+    bool isFoveationAvailable()           const { return _foveationAvailable; }
+    bool isEyeTrackedFoveationAvailable() const { return _eyeTrackedFoveationAvailable; }
+
+    // ── Tracking origin (eye-level vs floor-level) ─────────────────────────────
+    // Eye:   XR_REFERENCE_SPACE_TYPE_LOCAL, origin at the head pose at session
+    //        start. Every other Viro platform's convention; the upstream default.
+    // Floor: origin on the physical floor, so a node at y=0 sits on the floor.
+    //        Resolved via a ladder (see createReferenceSpace): native LOCAL_FLOOR
+    //        when enumerated, else a LOCAL space offset by the STAGE floor height,
+    //        else it stays Eye and reports so — never a hardcoded human height.
+    enum class VROTrackingOrigin { Eye, Floor };
+    // Request a tracking origin. Rebuilds the reference space when the session
+    // is live; otherwise the value is cached and applied at session start. Safe
+    // to call before the renderer exists (via the pending flag in ViroViewOpenXR)
+    // and from any thread — a live-session rebuild is hopped to the render thread.
+    void setTrackingOrigin(VROTrackingOrigin origin);
+    VROTrackingOrigin getTrackingOrigin() const { return _trackingOrigin; }
+
+private:
+    bool initFoveation();   // called once after swapchain creation
+    // Build a reference space for `origin`, following the fallback ladder, into
+    // `outSpace` and reporting the type actually created via `outType`. Returns
+    // false only on an outright xrCreateReferenceSpace failure.
+    // `outPose` is the new space's pose in a fresh space of `outType`.
+    bool buildReferenceSpace(VROTrackingOrigin origin, XrSpace *outSpace,
+                             XrReferenceSpaceType *outType, XrPosef *outPose);
+    // Install `space` as _appSpace and point the AR session at it, so room planes
+    // are located in the space the frame is drawn in. Render thread only. Returns
+    // the space it replaced, which the caller destroys.
+    XrSpace installAppSpace(XrSpace space, XrReferenceSpaceType type, const XrPosef &pose);
+    // Locate the STAGE floor's Y offset below LOCAL at `time`. Returns false when
+    // STAGE is not enumerated or its position is not locatable this frame.
+    bool deriveFloorOffset(XrTime time, float *outOffsetY);
+    // Swap _appSpace over to `origin`. Render thread only: it destroys the space
+    // the frame loop locates against. setTrackingOrigin() is the public entry.
+    void applyTrackingOrigin(VROTrackingOrigin origin);
+    void resetFloorDiagnostic();   // re-arm after an app-space rebuild
+
+    bool _foveationAvailable            = false;  // XR_FB_foveation present + fns loaded
+    bool _eyeTrackedFoveationAvailable  = false;  // XR_META_foveation_eye_tracked present
+    bool _swapchainUpdateStateAvailable = false;  // XR_FB_swapchain_update_state present
+    bool _foveationConfigurationAvailable = false;  // XR_FB_foveation_configuration present
+    PFN_xrCreateFoveationProfileFB  _pfnCreateFoveationProfile  = nullptr;
+    PFN_xrDestroyFoveationProfileFB _pfnDestroyFoveationProfile = nullptr;
+    PFN_xrUpdateSwapchainFB         _pfnUpdateSwapchain         = nullptr;
+
     // ── OpenXR core handles ───────────────────────────────────────────────────
     XrInstance      _instance   = XR_NULL_HANDLE;
     XrSystemId      _systemId   = XR_NULL_SYSTEM_ID;
     XrSession       _session    = XR_NULL_HANDLE;
-    XrSpace         _stageSpace = XR_NULL_HANDLE;  // XR_REFERENCE_SPACE_TYPE_STAGE
+    // The XrApplicationInfo::apiVersion actually requested at xrCreateInstance.
+    // Captured so logRuntimeDiagnostics() can report it verbatim (there is no
+    // fallback negotiation — it is simply XR_CURRENT_API_VERSION).
+    XrVersion       _requestedApiVersion = 0;
+    // The reference space every subsystem (input, projection layer, plane
+    // sources) resolves against. Its type follows _trackingOrigin: LOCAL for
+    // Eye, LOCAL_FLOOR or an offset LOCAL for Floor. _appSpaceType records what
+    // was actually created so recenter and the change-pending handler rebuild
+    // like-for-like.
+    XrSpace              _appSpace     = XR_NULL_HANDLE;
+    XrReferenceSpaceType _appSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    VROTrackingOrigin    _trackingOrigin = VROTrackingOrigin::Eye;
+    // Carries the head position into VRORenderer::updateCamera. Without a point of
+    // view the camera sits at the app-space origin — which is the physical FLOOR
+    // once the origin is LOCAL_FLOOR, putting the culling frustum's apex on the
+    // ground and the shaders' camera_position 1.6 m below the eye.
+    std::shared_ptr<VRONode> _pointOfView;
+    // True once JS calls setTrackingOrigin. Until then a PICO runtime defaults
+    // to Floor in createReferenceSpace; an explicit JS choice always wins.
+    bool                 _trackingOriginExplicit = false;
+    // One-shot floor diagnostic, re-armed on every app-space rebuild. _floorDiagFrames
+    // counts tracked, renderable frames so the sample is taken from a settled pose.
+    bool                 _loggedEyeHeight = false;
+    int                  _floorDiagFrames = 0;
+    bool                 _localFloorAvailable = false;  // XR_EXT_local_floor negotiated
+    // Y offset (metres, >= 0) of the physical floor below the LOCAL origin, used
+    // by the STAGE-emulation rung. Re-derived at session start and on recenter.
+    float                _floorOffsetY = 0.0f;
+    // True when a Floor origin was requested but STAGE wasn't locatable yet, so the
+    // app space is a temporary eye-level LOCAL. renderFrame retries the floor build
+    // each frame until it lands, then clears this.
+    bool                 _floorOriginPending = false;
+
+    // Log the active interaction profiles only on the first entry to FOCUSED;
+    // the INTERACTION_PROFILE_CHANGED event handles subsequent rebinds.
+    bool            _loggedFocusProfiles      = false;
 
     XrSessionState  _sessionState             = XR_SESSION_STATE_UNKNOWN;
+    XrTime          _lastPredictedDisplayTime = 0;  // updated each frame; the floor probes locate STAGE at it
     bool            _inputFocused             = false;
     bool            _hasBeenFocused           = false;
     std::atomic<bool> _recenterRequested { false };
-    XrPosef         _spaceOffset = { {0, 0, 0, 1}, {0, 0, 0} };  // _stageSpace's pose in LOCAL
+    // _appSpace's pose in a fresh space of _appSpaceType (LOCAL or LOCAL_FLOOR).
+    XrPosef         _spaceOffset = { {0, 0, 0, 1}, {0, 0, 0} };
 
-    // A recentre moves LOCAL, so a point fixed in the room has new scene
+    // A recentre moves the base space, so a point fixed in the room has new scene
     // coordinates from _roomMoveAt on: _roomMove maps the old ones to the new.
     bool            _roomMovePending = false;
     XrTime          _roomMoveAt      = 0;
@@ -244,6 +496,10 @@ private:
     bool            _fbSpatialEntityAvailable = false;  // XR_FB_spatial_entity present
     bool            _fbSpatialQueryAvailable  = false;  // XR_FB_spatial_entity_query present
     bool            _fbSceneCaptureAvailable  = false;  // XR_FB_scene_capture present
+    bool            _fbSpatialStorageAvailable   = false;  // XR_FB_spatial_entity_storage present
+    bool            _fbSpatialSharingAvailable   = false;  // XR_FB_spatial_entity_sharing present
+    bool            _metaSpatialSharingAvailable = false;  // XR_META_spatial_entity_sharing present
+    bool            _metaGroupSharingAvailable   = false;  // XR_META_spatial_entity_group_sharing present
     bool            _eyeGazeAvailable         = false;  // XR_EXT_eye_gaze_interaction present
     bool            _eyeGazeSupported         = false;  // system actually has eye tracking (Quest Pro)
     bool            _boundaryVisibilityAvailable = false;  // XR_META_boundary_visibility present
@@ -256,9 +512,43 @@ private:
     PFN_xrRequestBoundaryVisibilityMETA _pfnRequestBoundaryVisibility = nullptr;
     XrBoundaryVisibilityMETA _boundaryVisibility = XR_BOUNDARY_VISIBILITY_NOT_SUPPRESSED_META;
     uint32_t        _boundaryRequestCooldown = 0;  // frames until the next request
+    bool            _handInteractionAvailable = false;  // XR_EXT_hand_interaction present (Android XR)
+    bool            _bdControllerAvailable      = false;  // XR_BD_controller_interaction present (PICO)
+    bool            _bdUltraControllerAvailable = false;  // XR_BD_ultra_controller_interaction present (PICO 4 Ultra)
+    bool            _renderModelAvailable     = false;  // XR_FB_render_model enabled + supportsRenderModelLoading
+    bool            _alphaBlendAvailable      = false;  // view config supports ALPHA_BLEND env blend
+
+    // Startup render quality: the eye-buffer scale createSwapchains() sizes the
+    // eye swapchains with, and the foveation level it applies afterwards.
+    VROOpenXRRenderQuality _renderQuality;
 
     // Per-eye swapchains (index 0 = left, 1 = right)
     VROOpenXRSwapchain _swapchains[2];
+
+    // One session owns every independent spatial panel swapchain.
+    std::unique_ptr<VROOpenXRPanelCompositor> _panelCompositor;
+    bool _cylinderLayerAvailable = false;
+    uint32_t _maxCompositorLayers = 0;
+    int64_t _panelSwapchainFormat = 0;
+    // Layer count the runtime last accepted after rejecting a frame with
+    // XR_ERROR_LAYER_LIMIT_EXCEEDED; 0 when no such cap applies. Cleared when
+    // a panel is removed, since that may be what made room.
+    uint32_t _layerLimitCap = 0;
+    // Rive compositor panels by id: frame-to-invalidation link and fallback
+    // texture. Render thread only.
+    std::map<std::string, std::shared_ptr<VRORiveCompositorLink>> _riveLinks;
+    // Every texture-ring Rive panel created on _eglContext, so
+    // destroyEGLContext() can dispose the ones still alive (held by a host or
+    // a fallback texture) before eglTerminate invalidates their shared
+    // contexts. Written on the render thread; read in destroyEGLContext()
+    // after that thread has been joined.
+    std::vector<std::weak_ptr<VRORivePanel>> _ringPanels;
+    // Held by shared_ptr so tasks queued for the next frame can skip the
+    // call once this renderer is gone (they capture a weak_ptr).
+    std::shared_ptr<VROOpenXRPanelPresentationListener> _hostPresentationListener;
+    void onCompositorPanelPresentation(const std::string &id,
+                                       VROOpenXRPanelPresentation presentation,
+                                       VROOpenXRPanelEvictionReason reason);
 
     // Passthrough extension handles (XR_FB_passthrough)
     XrPassthroughFB      _passthrough      = XR_NULL_HANDLE;
@@ -300,15 +590,28 @@ private:
     // planes into the standard VROARScene anchor pipeline. Null when plane
     // detection is unavailable on the device. Driven once per renderFrame().
     std::shared_ptr<VROARSessionOpenXR>           _arSession;
+    // The attached AR scene. Session-state changes publish Normal/Unavailable;
+    // renderFrame() refines that per frame from xrLocateViews flags (Limited
+    // when only valid, not tracked). Weak: the scene controller owns it.
+    std::weak_ptr<VROARScene>                     _arScene;
 
     // Draws the tracked hands depth-only ahead of each eye's scene pass, via
     // the render context's depth prepass. Always present; off until enabled.
     std::shared_ptr<VROHandOcclusionOpenXR>       _handOcclusion;
 
-    // Carries the head position into the scene camera each frame. The head
-    // matrix passed to prepareFrame() is rotation-only, and the renderer takes
-    // the camera position from this node alone. Same pattern as ARCore/ARKit.
-    std::shared_ptr<VRONode>                      _pointOfView;
+    // Per-frame joints for ViroViewOpenXR's hand joints listener. The buffer,
+    // the Java array (a global ref) and the method id are made once on the
+    // render thread and reused, so a reported frame allocates nothing.
+    VROHandJointsOpenXR _handJoints;
+    bool _logitechStylusAvailable = false;
+    std::atomic<bool> _spatialStylusEnabled { false };
+    jfloatArray _spatialStylusArray = nullptr;
+    jmethodID _onSpatialStylusMethod = nullptr;
+    bool _lastSpatialStylusActive = false;
+    std::atomic<bool>   _handJointsEnabled { false };
+    jfloatArray         _handJointsArray    = nullptr;
+    jmethodID           _onHandJointsMethod = nullptr;
+
 
     // ── Java callback (onDrawFrame) ───────────────────────────────────────────
     JavaVM  *_jvm      = nullptr;
@@ -323,6 +626,14 @@ private:
     bool createSession();        // xrCreateSession with GLES binding
     bool createReferenceSpace();
     bool createSwapchains();
+    // One-shot runtime facts dump (ALOGI, "[XR-DIAG]" prefix). Pure logging, no
+    // state change. Called once after createSwapchains() succeeds.
+    void logRuntimeDiagnostics();
+    // Opt-in XR_FB_display_refresh_rate request from _renderQuality. Called
+    // after each successful xrBeginSession. Returns at once, with no OpenXR
+    // call, when no rate was requested (the default). Never fails the session:
+    // every error is logged and the runtime keeps its rate.
+    void applyDisplayRefreshRate();
     bool initPassthrough();
     void initBoundaryVisibility();
     bool initHandTracking();     // XR_EXT_hand_tracking — no-op if extension unavailable
@@ -340,14 +651,20 @@ private:
     void renderLoop();
     void pollEvents();
     void handleSessionStateChange(XrEventDataSessionStateChanged *event);
+    void pushARTrackingState();
     // ViroViewOpenXR.onNativeInputFocusChanged: Horizon OS took input focus (its
     // menu, a system dialog, sleep) or gave it back.
     void notifyInputFocus(bool focused);
     // ViroViewOpenXR.onNativeRoomMoved, column-major.
     void notifyRoomMoved(const VROMatrix4f &move);
+    // Locate the hands for the listener and call into Java. Render thread only.
+    void reportHandJoints(XrTime time);
+    void releaseHandJointsArray(JNIEnv *env);
+    void reportSpatialStylus(XrTime time);
+    void releaseSpatialStylusArray(JNIEnv *env);
     void renderFrame();
-    // Replaces _stageSpace and returns the old one, which the last frame's layers
-    // still use; XR_NULL_HANDLE when the recentre failed.
+    // Replaces _appSpace and returns the old one, for the caller to destroy once
+    // this frame's layers are submitted; XR_NULL_HANDLE when the recentre failed.
     XrSpace applyRecenter(XrTime time);
     void updateBoundaryVisibility(bool passthroughSubmitted);
 

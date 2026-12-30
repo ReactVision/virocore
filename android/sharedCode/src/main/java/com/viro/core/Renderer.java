@@ -43,7 +43,22 @@ import java.lang.ref.WeakReference;
  */
 public class Renderer {
 
-    protected long mNativeRef;
+    static {
+        // Engine ABI queries are valid before a ViroView exists, so Renderer
+        // must make its own JNI library availability guarantee.
+        System.loadLibrary("viro_renderer");
+    }
+
+    /*
+     Volatile because this handle is read and written from several threads: the
+     GL/render thread (drawFrame, initializeGL), the Android main thread
+     (lifecycle, ViroView.dispose), and the finalizer thread (ViroView.finalize).
+     JLS 17.7 exempts non-volatile long from atomic access, so a plain read
+     racing the destroy() store could observe a half-written word that is
+     neither the old pointer nor 0 and would pass every != 0 guard below.
+     Stays protected: RendererARCore extends Renderer and uses this field.
+     */
+    protected volatile long mNativeRef;
     private CameraListener mCameraListener;
     private FrameListener mFrameListener;
     protected NativeFrameListenerImpl mNativeFrameListener;
@@ -111,8 +126,24 @@ public class Renderer {
     public Renderer(ClassLoader appClassLoader, Context context,
                     ViroViewOpenXR view, Activity activity, AssetManager assets, PlatformUtil platformUtil,
                     RendererConfiguration config) {
+        this(appClassLoader, context, view, activity, assets, platformUtil, config,
+                OpenXRRenderQuality.DEFAULT);
+    }
+
+    /**
+     * Create the OpenXR renderer. The session and its eye swapchains are created
+     * inside this call, so {@code renderQuality} is the only point where the
+     * eye-buffer scale can be chosen.
+     */
+    public Renderer(ClassLoader appClassLoader, Context context,
+                    ViroViewOpenXR view, Activity activity, AssetManager assets, PlatformUtil platformUtil,
+                    RendererConfiguration config, OpenXRRenderQuality renderQuality) {
         mNativeRef = nativeCreateRendererOpenXR(appClassLoader, context, view, activity, assets, platformUtil,
-                config.isShadowsEnabled(), config.isHDREnabled(), config.isPBREnabled(), config.isBloomEnabled());
+                config.isShadowsEnabled(), config.isHDREnabled(), config.isPBREnabled(), config.isBloomEnabled(),
+                renderQuality.getEyeBufferScale(), renderQuality.getFoveationLevel().getCode(),
+                renderQuality.isFoveationDynamic(),
+                renderQuality.getDisplayRefreshRateModeCode(),
+                renderQuality.getDisplayRefreshRate() == null ? 0.0f : renderQuality.getDisplayRefreshRate().getHz());
     }
 
     public void recenterTracking() { nativeRecenterTracking(mNativeRef); }
@@ -140,9 +171,38 @@ public class Renderer {
         nativeSetPassthroughStyle(mNativeRef, opacity, edgeR, edgeG, edgeB, edgeA);
     }
 
+    /**
+     * Vibrate a controller. hand is 0 for left, 1 for right and 2 for both;
+     * amplitude is [0,1], duration is in seconds.
+     *
+     * <p>Does nothing when no immersive session exists yet, or when the runtime
+     * bound no haptic output path for that hand. Both are ordinary states on a
+     * device whose controllers are asleep or absent, so neither throws.
+     */
+    public void triggerHaptic(int hand, float amplitude, float durationSec) {
+        final long ref = mNativeRef;
+        if (ref == 0) {
+            return;
+        }
+        nativeTriggerHaptic(ref, hand, amplitude, durationSec);
+    }
+
     /** Enable or disable XR_EXT_hand_tracking gesture processing (Quest only). */
     public void setHandTrackingEnabled(boolean enabled) {
         nativeSetHandTrackingEnabled(mNativeRef, enabled);
+    }
+
+    /**
+     * Enable or disable the per-frame hand joints report to
+     * the view's {@link ViroViewOpenXR.HandJointsListener} (Quest only).
+     */
+    public void setHandJointsEnabled(boolean enabled) {
+        nativeSetHandJointsEnabled(mNativeRef, enabled);
+    }
+
+    /** Enable the per-frame Logitech MX Ink spatial sample callback (Quest only). */
+    public void setSpatialStylusEnabled(boolean enabled) {
+        nativeSetSpatialStylusEnabled(mNativeRef, enabled);
     }
 
     /**
@@ -220,6 +280,77 @@ public class Renderer {
         nativePerformARHitTestWithOriginDestOpenXR(mNativeRef, origin, destination, callback);
     }
 
+    /**
+     * Select the vertical tracking origin: false = eye-level (LOCAL),
+     * true = floor-level (LOCAL_FLOOR or a STAGE-derived offset). Without a
+     * call, PICO and Meta runtimes default to floor-level and others to
+     * eye-level. No-op on non-OpenXR backends.
+     */
+    public void setTrackingOrigin(boolean floor) {
+        long nativeRef = mNativeRef;
+        if (nativeRef != 0) {
+            nativeSetTrackingOrigin(nativeRef, floor);
+        }
+    }
+
+    /**
+     * Apply a fixed-foveation level (0=OFF,1=LOW,2=MEDIUM,3=HIGH). No-op on
+     * runtimes without XR_FB_foveation. (expo-pico fork.)
+     */
+    public void setFoveationLevel(int level, boolean dynamic) {
+        long nativeRef = mNativeRef;
+        if (nativeRef != 0) {
+            nativeSetFoveationLevel(nativeRef, level, dynamic);
+        }
+    }
+
+    /** -1: session pending; 0: no initialized plane source; 1: initialized source. */
+    public int getPlaneDetectionStatus() {
+        long nativeRef = mNativeRef;
+        return nativeRef != 0 ? nativeGetPlaneDetectionStatus(nativeRef) : -1;
+    }
+
+    /**
+     * Negotiated OpenXR runtime facts as a String[10], or null if no immersive
+     * instance exists. Read reflectively by expo-pico-core. (expo-pico fork.)
+     */
+    public String[] getRuntimeInfo() {
+        long nativeRef = mNativeRef;
+        return nativeRef != 0 ? nativeGetRuntimeInfo(nativeRef) : null;
+    }
+
+    /**
+     * Negotiated OpenXR capability facts as a separate String[10].
+     * Kept separate from getRuntimeInfo() because expo-pico consumes that
+     * established String[10] shape reflectively.
+     */
+    public String[] getRuntimeCapabilities() {
+        return nativeGetRuntimeCapabilities(mNativeRef);
+    }
+    /**
+     * Language-neutral engine ABI snapshot.
+     *
+     * Shape: [structSize, abiMajor, abiMinor, backendKind, capabilitiesLow, capabilitiesHigh].
+     * Capability words are transported separately so JavaScript callers can preserve uint64 bits.
+     * This query is renderer-independent and safe before a view/session exists.
+     */
+    public static int[] queryEngineAbi() {
+        return nativeQueryEngineAbi();
+    }
+
+    /**
+     * Set the preferred implementation for one language-neutral engine domain.
+     * 0=auto, 1=C++, 2=Eskiu. This records preference only; unavailable backends
+     * are never silently activated.
+     */
+    public static int setEngineBackendPreference(int domain, int preference) {
+        return nativeSetEngineBackendPreference(domain, preference);
+    }
+
+    public static int getEngineBackendPreference(int domain) {
+        return nativeGetEngineBackendPreference(domain);
+    }
+
     /* ----------     Common lifecycle methods    ---------- */
 
     public void destroy() {
@@ -228,10 +359,19 @@ public class Renderer {
         }
         mNativeFrameListener = null;
 
-        if (mNativeRef != 0) {
-            nativeDestroyRenderer(mNativeRef);
-        }
+        /*
+         Zero the field before the native call, not after. nativeDestroyRenderer
+         deletes the PersistentRef the handle points at, so for the whole
+         duration of that call the old value is a dangling pointer that still
+         passes every != 0 guard. Publishing 0 first means a concurrent caller
+         either sees the live handle (and holds a shared_ptr that outlives this
+         call) or sees 0 and does nothing.
+         */
+        long nativeRef = mNativeRef;
         mNativeRef = 0;
+        if (nativeRef != 0) {
+            nativeDestroyRenderer(nativeRef);
+        }
     }
 
     public void initializeGL(boolean framebufferSRGB) {
@@ -402,6 +542,10 @@ public class Renderer {
 
     /* ----------     Native methods    ---------- */
 
+    private static native int[] nativeQueryEngineAbi();
+    private static native int nativeSetEngineBackendPreference(int domain, int preference);
+    private static native int nativeGetEngineBackendPreference(int domain);
+
     private native long nativeCreateRendererGVR(ClassLoader appClassLoader, Context context,
                                                 AssetManager assets, PlatformUtil platformUtil, long nativeGvrContext,
                                                 boolean enableShadows, boolean enableHDR, boolean enablePBR, boolean enableBloom);
@@ -410,7 +554,9 @@ public class Renderer {
                                                 boolean enableShadows, boolean enableHDR, boolean enablePBR, boolean enableBloom);
     private native long nativeCreateRendererOpenXR(ClassLoader appClassLoader, Context context,
                                                    ViroViewOpenXR view, Activity activity, AssetManager assets, PlatformUtil platformUtil,
-                                                   boolean enableShadows, boolean enableHDR, boolean enablePBR, boolean enableBloom);
+                                                   boolean enableShadows, boolean enableHDR, boolean enablePBR, boolean enableBloom,
+                                                   float eyeBufferScale, int foveationLevel, boolean foveationDynamic,
+                                                   int displayRefreshRateMode, float displayRefreshRateHz);
     private native long nativeCreateRendererSceneView(ClassLoader appClassLoader, Context context,
                                                       ViroViewScene view, AssetManager assets, PlatformUtil platformUtil,
                                                       boolean enableShadows, boolean enableHDR, boolean enablePBR, boolean enableBloom);
@@ -442,7 +588,11 @@ public class Renderer {
     private native void nativeSetPassthroughEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetPassthroughStyle(long nativeRenderer, float opacity,
                                                   float edgeR, float edgeG, float edgeB, float edgeA);
+    private native void nativeTriggerHaptic(long nativeRenderer, int hand,
+                                            float amplitude, float durationSec);
     private native void nativeSetHandTrackingEnabled(long nativeRenderer, boolean enabled);
+    private native void nativeSetHandJointsEnabled(long nativeRenderer, boolean enabled);
+    private native void nativeSetSpatialStylusEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetHandUpdateEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetHandOcclusionEnabled(long nativeRenderer, boolean enabled);
     private native void nativeSetHandOutlineEnabled(long nativeRenderer, boolean enabled);
@@ -454,6 +604,11 @@ public class Renderer {
     private native int nativeGetEyeHeight(long nativeRenderer);
     private native void nativePerformARHitTestWithRayOpenXR(long nativeRenderer, float[] ray, ARHitTestListener callback);
     private native void nativePerformARHitTestWithOriginDestOpenXR(long nativeRenderer, float[] origin, float[] destination, ARHitTestListener callback);
+    private native void nativeSetTrackingOrigin(long nativeRenderer, boolean floor);
+    private native void nativeSetFoveationLevel(long nativeRenderer, int level, boolean dynamic);
+    private native int nativeGetPlaneDetectionStatus(long nativeRenderer);
+    private native String[] nativeGetRuntimeInfo(long nativeRenderer);
+    private native String[] nativeGetRuntimeCapabilities(long nativeRenderer);
     private native void nativeSetClearColor(long sceneRef, int color);
     private native void nativeSetShadowsEnabled(long nativeRef, boolean enabled);
     private native void nativeSetHDREnabled(long nativeRef, boolean enabled);
@@ -470,5 +625,24 @@ public class Renderer {
     private native float nativeGetFieldOfView(long nativeRef);
     private native void nativePerformHitTestWithPoint(long nativeRef, int x, int y, boolean boundsOnly, HitTestListener callback);
     private native void nativePerformHitTestWithRay(long nativeRef, float origin[], float ray[], boolean boundsOnly, HitTestListener callback);
+    private native long nativeGetChoreographerRef(long nativeRenderer);
+    private native void nativeReleaseChoreographerRef(long choreographerRef);
+
+    /**
+     * Return a persistent native handle to this renderer's VROChoreographer.
+     * Caller MUST call {@link #releaseChoreographerRef(long)} when done.
+     * Used by extension passes (e.g. @viro-external/splat-pass) to insert a
+     * custom VRORenderPass via VROChoreographer::setCustomPostOpaquePass.
+     */
+    public long getChoreographerRef() {
+        if (mNativeRef == 0) return 0;
+        return nativeGetChoreographerRef(mNativeRef);
+    }
+
+    public void releaseChoreographerRef(long choreographerRef) {
+        if (choreographerRef != 0) {
+            nativeReleaseChoreographerRef(choreographerRef);
+        }
+    }
 
 }

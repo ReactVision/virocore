@@ -50,7 +50,6 @@ VROVideoTextureCacheMetal::~VROVideoTextureCacheMetal() {
 }
 
 std::unique_ptr<VROTextureSubstrate> VROVideoTextureCacheMetal::createTextureSubstrate(CMSampleBufferRef sampleBuffer, bool sRGB) {
-    (void)sRGB;
     CVReturn error;
 
     // Flush cache periodically to prevent accumulation
@@ -62,7 +61,7 @@ std::unique_ptr<VROTextureSubstrate> VROVideoTextureCacheMetal::createTextureSub
 
     CVMetalTextureRef textureRef;
     error = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _cache, sourceImageBuffer,
-                                                      NULL, MTLPixelFormatBGRA8Unorm, width, height, 0, &textureRef);
+                                                      NULL, sRGB ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm, width, height, 0, &textureRef);
     
     if (error) {
         pinfo("ERROR: Couldnt create texture from image");
@@ -75,12 +74,14 @@ std::unique_ptr<VROTextureSubstrate> VROVideoTextureCacheMetal::createTextureSub
         pabort();
     }
     
+    // The texture's memory belongs to textureRef, which has to outlive the frames that
+    // sample it.
+    std::unique_ptr<VROTextureSubstrateMetal> substrate(new VROTextureSubstrateMetal(texture, textureRef));
     CVBufferRelease(textureRef);
-    return std::unique_ptr<VROTextureSubstrateMetal>(new VROTextureSubstrateMetal(texture));
+    return substrate;
 }
 
 std::unique_ptr<VROTextureSubstrate> VROVideoTextureCacheMetal::createTextureSubstrate(CVPixelBufferRef pixelBuffer, bool sRGB) {
-    (void)sRGB;
     CVReturn error;
 
     // Flush cache periodically to prevent accumulation
@@ -91,7 +92,7 @@ std::unique_ptr<VROTextureSubstrate> VROVideoTextureCacheMetal::createTextureSub
 
     CVMetalTextureRef textureRef;
     error = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _cache, pixelBuffer,
-                                                      NULL, MTLPixelFormatBGRA8Unorm, width, height, 0, &textureRef);
+                                                      NULL, sRGB ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm, width, height, 0, &textureRef);
     
     if (error) {
         pinfo("ERROR: Couldnt create texture from image");
@@ -104,8 +105,9 @@ std::unique_ptr<VROTextureSubstrate> VROVideoTextureCacheMetal::createTextureSub
         pabort();
     }
     
+    std::unique_ptr<VROTextureSubstrateMetal> substrate(new VROTextureSubstrateMetal(videoTexture, textureRef));
     CVBufferRelease(textureRef);
-    return std::unique_ptr<VROTextureSubstrateMetal>(new VROTextureSubstrateMetal(videoTexture));
+    return substrate;
 }
 
 std::vector<std::unique_ptr<VROTextureSubstrate>> VROVideoTextureCacheMetal::createYCbCrTextureSubstrates(CVPixelBufferRef pixelBuffer) {
@@ -144,8 +146,9 @@ std::unique_ptr<VROTextureSubstrate> VROVideoTextureCacheMetal::createTextureSub
         pabort();
     }
     
+    std::unique_ptr<VROTextureSubstrateMetal> substrate(new VROTextureSubstrateMetal(videoTexture, textureRef));
     CVBufferRelease(textureRef);
-    return std::unique_ptr<VROTextureSubstrateMetal>(new VROTextureSubstrateMetal(videoTexture));
+    return substrate;
     
 }
 

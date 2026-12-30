@@ -30,24 +30,11 @@ std::shared_ptr<VROParticleUBOMetal> VROParticleUBOMetal::create(std::shared_ptr
     return std::make_shared<VROParticleUBOMetal>(metal.getDevice());
 }
 
-VROParticleUBOMetal::VROParticleUBOMetal(id<MTLDevice> device) : _encoder(nil) {
+VROParticleUBOMetal::VROParticleUBOMetal(id<MTLDevice> device) : _device(device), _encoder(nil) {
     _lastKnownBoundingBox = VROBoundingBox(0, 0, 0, 0, 0, 0);
-
-    size_t vertexBytes   = kMaxParticlesPerUBO * kMaxFloatsPerTransform * sizeof(float);
-    size_t fragmentBytes = kMaxParticlesPerUBO * kMaxFloatsPerColor * sizeof(float);
-
-    _vertexBuffer = [device newBufferWithLength:vertexBytes
-                                        options:MTLResourceStorageModeShared];
-    _vertexBuffer.label = @"VROParticleUBOMetal_transforms";
-
-    _fragmentBuffer = [device newBufferWithLength:fragmentBytes
-                                          options:MTLResourceStorageModeShared];
-    _fragmentBuffer.label = @"VROParticleUBOMetal_colors";
 }
 
 VROParticleUBOMetal::~VROParticleUBOMetal() {
-    _vertexBuffer   = nil;
-    _fragmentBuffer = nil;
 }
 
 // ---------------------------------------------------------------------------
@@ -87,7 +74,7 @@ std::vector<std::shared_ptr<VROShaderModifier>> VROParticleUBOMetal::createInsta
         "float4 _pc = particle_colors[in.instance_id];",
         "if (_pc.x != -1.0 && _surface.diffuse_color.a != 0.0) {",
         "    float4 _dest = _surface.diffuse_color;",
-        "    float4 _final = _pc * 0.5 + _dest * 0.5;",
+        "    float4 _final = _pc * _pc.w + _dest * (1.0 - _pc.w);",
         "    _surface.diffuse_color = float4(_final.xyz, _surface.diffuse_color.a);",
         "}",
         "_surface.alpha = _surface.alpha * _pc.w;"
@@ -119,27 +106,29 @@ int VROParticleUBOMetal::bindDrawData(int drawCallIndex) {
     int end   = std::min(start + kMaxParticlesPerUBO, (int)_lastKnownParticles.size());
     int count = end - start;
 
-    // Write this window's transforms into the vertex buffer.
-    float *vDst = static_cast<float *>([_vertexBuffer contents]);
-    for (int i = start; i < end; i++) {
-        const float *mat = _lastKnownParticles[i].currentWorldTransform.getArray();
-        memcpy(vDst + (i - start) * kMaxFloatsPerTransform,
-               mat,
+    // A new buffer for each window: the draws of one frame, and of the frames in flight,
+    // are all executed later, so none may overwrite what another reads.
+    id<MTLBuffer> transforms = [_device newBufferWithLength:count * kMaxFloatsPerTransform * sizeof(float)
+                                                    options:MTLResourceStorageModeShared];
+    transforms.label = @"VROParticleUBOMetal_transforms";
+    float *vDst = static_cast<float *>([transforms contents]);
+    float colors[kMaxParticlesPerUBO * kMaxFloatsPerColor];
+    for (int i = 0; i < count; i++) {
+        const VROParticle &particle = _lastKnownParticles[start + i];
+        memcpy(vDst + i * kMaxFloatsPerTransform,
+               particle.currentWorldTransform.getArray(),
                kMaxFloatsPerTransform * sizeof(float));
+        colors[i * kMaxFloatsPerColor + 0] = particle.colorCurrent.x;
+        colors[i * kMaxFloatsPerColor + 1] = particle.colorCurrent.y;
+        colors[i * kMaxFloatsPerColor + 2] = particle.colorCurrent.z;
+        colors[i * kMaxFloatsPerColor + 3] = particle.colorCurrent.w;
     }
 
-    // Write this window's colors into the fragment buffer.
-    float *fDst = static_cast<float *>([_fragmentBuffer contents]);
-    for (int i = start; i < end; i++) {
-        fDst[(i - start) * 4 + 0] = _lastKnownParticles[i].colorCurrent.x;
-        fDst[(i - start) * 4 + 1] = _lastKnownParticles[i].colorCurrent.y;
-        fDst[(i - start) * 4 + 2] = _lastKnownParticles[i].colorCurrent.z;
-        fDst[(i - start) * 4 + 3] = _lastKnownParticles[i].colorCurrent.w;
-    }
-
-    // Bind buffers to the active encoder.
-    [_encoder setVertexBuffer:_vertexBuffer   offset:0 atIndex:kParticleTransformBufferIndex];
-    [_encoder setFragmentBuffer:_fragmentBuffer offset:0 atIndex:kParticleColorBufferIndex];
+    [_encoder setVertexBuffer:transforms offset:0 atIndex:kParticleTransformBufferIndex];
+    [_encoder setFragmentBytes:colors
+                        length:count * kMaxFloatsPerColor * sizeof(float)
+                       atIndex:kParticleColorBufferIndex];
+    [transforms release];
 
     return count;
 }

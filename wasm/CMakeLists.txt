@@ -116,6 +116,7 @@ SET( VIRO_CORE_SRC
      ${VIRO_RENDERER_SRC}/VROTaskQueue.cpp
      ${VIRO_RENDERER_SRC}/VROFBXLoader.cpp
      ${VIRO_RENDERER_SRC}/VROGLTFLoader.cpp
+     ${VIRO_RENDERER_SRC}/VROKTX2Texture.cpp
      ${VIRO_RENDERER_SRC}/VROCompress.cpp
      ${VIRO_RENDERER_SRC}/VROSparseBitSet.cpp
      ${VIRO_RENDERER_SRC}/gzip_stream.cpp
@@ -131,6 +132,19 @@ SET( VIRO_CORE_SRC
      ${VIRO_RENDERER_SRC}/VROGeometry.cpp
      ${VIRO_RENDERER_SRC}/VROGeometryElement.cpp
      ${VIRO_RENDERER_SRC}/VROGeometrySource.cpp
+     ${VIRO_RENDERER_SRC}/extension/VROEngineContract.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineBackendSelector.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineMetrics.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineSubsystemMetrics.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineSpatialABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineSpatialBackend.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineSurfaceABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineMediaABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineGeometryABI.cpp
+              ${VIRO_RENDERER_SRC}/extension/VROEngineGeometryBackend.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineWorldMeshABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineAccessorABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineAccessorBackend.cpp
      ${VIRO_RENDERER_SRC}/VRODynamicGeometry.cpp
      ${VIRO_RENDERER_SRC}/VRODynamicMeshNode.cpp
      ${VIRO_RENDERER_SRC}/VROInputState.cpp
@@ -311,6 +325,9 @@ SET( VIRO_TEST_SRC
 # Full source list for the legacy SDL test executables.
 SET(VIRO_RENDERER_SRC ${VIRO_CORE_SRC} ${VIRO_TEST_SRC})
 
+# Basis Universal KTX2 transcoder for glTF KHR_texture_basisu. Linking it
+# defines VRO_HAS_BASISU=1; on the web every KTX2 image decodes to RGBA8.
+ADD_SUBDIRECTORY(${CMAKE_SOURCE_DIR}/../ViroRenderer/basisu ${CMAKE_BINARY_DIR}/basisu)
 ADD_SUBDIRECTORY(libs/bullet/src/LinearMath)
 ADD_SUBDIRECTORY(libs/bullet/src/BulletSoftBody)
 ADD_SUBDIRECTORY(libs/bullet/src/BulletDynamics)
@@ -324,6 +341,7 @@ LIST(APPEND VIRO_LINK_LIBS bullet_linearmath)
 LIST(APPEND VIRO_LINK_LIBS bullet_softbody)
 LIST(APPEND VIRO_LINK_LIBS bullet_dynamics)
 LIST(APPEND VIRO_LINK_LIBS bullet_collision)
+LIST(APPEND VIRO_LINK_LIBS viro_basisu)
 
 # Legacy SDL test-executable link flags. Modernized to the emsdk 3.x/4.x
 # "-sNAME=VALUE" attached form (the space-separated "-s NAME=VALUE" form is
@@ -406,7 +424,9 @@ ENDIF()
 MESSAGE(STATUS "VIRO_WEB_BUILD_ID:     ${VIRO_WEB_BUILD_ID}")
 
 ADD_EXECUTABLE       (viro_web ${VIRO_CORE_SRC} src/cpp/VROSceneWeb.cpp)
-TARGET_COMPILE_DEFINITIONS(viro_web PRIVATE VIRO_WEB_BUILD_ID="${VIRO_WEB_BUILD_ID}")
+TARGET_COMPILE_DEFINITIONS(viro_web PRIVATE
+                      VIRO_WEB_BUILD_ID="${VIRO_WEB_BUILD_ID}"
+                      VRO_ENGINE_BACKEND_KIND=3)
 SET_TARGET_PROPERTIES(viro_web PROPERTIES
                       LINK_FLAGS ${VIRO_WEB_LINK_FLAGS}
                       OUTPUT_NAME "viro-web"

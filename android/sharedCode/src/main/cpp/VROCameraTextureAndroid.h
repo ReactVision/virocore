@@ -83,6 +83,9 @@ public:
     void onFrameWillRender(const VRORenderContext &context) override;
     void onFrameDidRender(const VRORenderContext &context)  override {}
 
+    // Used by nativeInit JNI to read back the stored position before GL dispatch
+    bool isFrontFacing() const { return _isFront; }
+
 private:
     bool                           _isFront;
     GLuint                         _glTextureId;
@@ -92,9 +95,6 @@ private:
 
     // Global JNI ref to Java CameraTexture — released in destructor
     jobject                        _javaCameraTexture;
-
-    // Used by nativeInit JNI to read back the stored position before GL dispatch
-    bool isFrontFacing() const { return _isFront; }
 
     // JNI callbacks into Java CameraTexture
     void javaOnGLReady(int glTextureId);  // → CameraTexture.onGLReady(int)

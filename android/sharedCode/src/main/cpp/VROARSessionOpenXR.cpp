@@ -205,9 +205,12 @@ bool VROARSessionOpenXR::initSceneDetection(XrInstance instance, XrSession sessi
     // Shared coordinate frames (CL-H) ride on the same extension family. Loaded
     // best-effort and separately from `ok`: a runtime without group sharing must
     // still get the room model, which is the thing most Quest apps actually use.
-    bool sharing = true;
-    sharing &= loadFn("xrCreateSpatialAnchorFB", (void **)&_pfnCreateSpatialAnchor);
-    sharing &= loadFn("xrShareSpacesMETA",       (void **)&_pfnShareSpaces);
+    bool sharing = _sharedFrameExtensionsEnabled;
+    if (!sharing) {
+        ALOGV("shared coordinate frames: extensions not enabled");
+    }
+    sharing = sharing && loadFn("xrCreateSpatialAnchorFB", (void **)&_pfnCreateSpatialAnchor);
+    sharing = sharing && loadFn("xrShareSpacesMETA",       (void **)&_pfnShareSpaces);
     _sharingAvailable = sharing;
     ALOGV("shared coordinate frames: %s", sharing ? "available" : "unavailable");
 

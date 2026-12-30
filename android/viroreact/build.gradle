@@ -2,7 +2,8 @@ apply plugin: 'com.android.library'
 apply plugin: 'maven-publish'
 
 android {
-    compileSdkVersion 33
+    ndkVersion "27.1.12297006"
+    compileSdkVersion 37
     namespace "com.viro.viroreact"
     buildFeatures {
         buildConfig = true
@@ -15,8 +16,9 @@ android {
 
     defaultConfig {
         minSdkVersion 24
-        targetSdkVersion 33
-        ndkVersion = "27.1.12297006"
+        // JNI keep rules and the GVR SDK rules, applied to apps that minify.
+        consumerProguardFiles '../sharedCode/consumer-rules.pro'
+        targetSdkVersion 36
 
         ndk {
             // React Native does not support arm64-v8a yet, so don't bother including
@@ -32,7 +34,7 @@ android {
             cmake {
                 targets "viro_renderer"
                 cppFlags "-std=c++14 -frtti -fexceptions"
-                arguments "-DANDROID_STL=c++_shared"
+                arguments "-DANDROID_STL=c++_shared", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
             }
         }
 
@@ -47,9 +49,16 @@ android {
             res.srcDirs = ['../sharedCode/src/main/res']
             assets.srcDirs = ['../sharedCode/src/main/assets']
 
-            // Package both the /sharedCode jniLibs viroar's build/natives libs into the AAR
-            jniLibs.srcDirs = ['../sharedCode/src/main/jniLibs', '../viroar/build/natives/jni']
+            // sharedCode's prebuilt libraries; viroar's libviro_arcore.so is added per
+            // variant below
+            jniLibs.srcDirs = ['../sharedCode/src/main/jniLibs']
             manifest.srcFile '../sharedCode/src/main/AndroidManifest.xml'
+        }
+        debug {
+            jniLibs.srcDirs += ['../viroar/build/natives/debug/jni']
+        }
+        release {
+            jniLibs.srcDirs += ['../viroar/build/natives/release/jni']
         }
         test {
             java.srcDirs = ['../sharedCode/src/test/java']
@@ -59,13 +68,15 @@ android {
     externalNativeBuild {
         cmake {
             path "../sharedCode/CMakeLists.txt"
+            // Android SDK CMake package; AGP otherwise picks 3.22.1.
+            version "4.1.2"
         }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         debug {
             minifyEnabled false
@@ -77,11 +88,34 @@ android {
         // viro_renderer and viro_arcore, but we also have to stop gradle from copying all of our
         // arm64-v8a and x86 dependencies. We do that through these packaging options.
         exclude '**/x86/**'
+        // sharedCode/jniLibs carries two copies of FreeType per ABI. The renderer
+        // links the one whose SONAME it records in DT_NEEDED (arm64:
+        // libfreetype.so, armeabi-v7a: libfreetyped.so); the other is never
+        // loaded, so leave it out of the AAR.
+        exclude 'lib/arm64-v8a/libfreetyped.so'
+        exclude 'lib/armeabi-v7a/libfreetype.so'
+        // viroar's jniLibs carry an x86_64 ARCore stub, but the renderer is not built
+        // for x86_64: there are no x86_64 Bullet, FreeType or GVR prebuilts in
+        // sharedCode/jniLibs. An x86_64 folder holding only the stub gives an
+        // x86_64 device no renderer, and com.google.ar:core already ships its own
+        // x86_64 stub, so drop the folder.
+        exclude 'lib/x86_64/**'
+        // libreactvisioncca.so calls renderer symbols (VROMatrix4f, VROVector3f, ...)
+        // without a DT_NEEDED on libviro_renderer.so, so it only loads as a
+        // dependency of a renderer that links it. CMake links it only when the
+        // ReactVisionCCA headers are checked out next to this repo (see
+        // sharedCode/CMakeLists.txt); otherwise dlopen fails on those symbols,
+        // so the library is left out instead of shipping one that cannot load.
+        def rvccaHeader = ['spatial', 'reactvisioncca'].collect {
+            file("../../../${it}/include/ReactVisionCCA/RVCCACloudAnchorProvider.h")
+        }.find { it.exists() }
+        if (rvccaHeader == null) {
+            exclude '**/libreactvisioncca.so'
+        }
 
         pickFirst 'lib/armeabi-v7a/libBulletDynamics.so'
         pickFirst 'lib/armeabi-v7a/libgvr.so'
         pickFirst 'lib/armeabi-v7a/libgvr_audio.so'
-        pickFirst 'lib/armeabi-v7a/libfreetyped.so'
         pickFirst 'lib/armeabi-v7a/libBulletCollision.so'
         pickFirst 'lib/armeabi-v7a/libLinearMath.so'
         pickFirst 'lib/armeabi-v7a/libvrapi.so'
@@ -89,7 +123,6 @@ android {
         pickFirst 'lib/arm64-v8a/libBulletDynamics.so'
         pickFirst 'lib/arm64-v8a/libgvr.so'
         pickFirst 'lib/arm64-v8a/libgvr_audio.so'
-        pickFirst 'lib/arm64-v8a/libfreetyped.so'
         pickFirst 'lib/arm64-v8a/libBulletCollision.so'
         pickFirst 'lib/arm64-v8a/libLinearMath.so'
         pickFirst 'lib/arm64-v8a/libvrapi.so'
@@ -99,27 +132,41 @@ android {
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
-    implementation "androidx.appcompat:appcompat:1.0.0"
-    implementation "androidx.activity:activity:1.7.0"
-    implementation 'androidx.media3:media3-exoplayer:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-dash:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-hls:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-smoothstreaming:1.1.1'
+    implementation "androidx.appcompat:appcompat:1.8.0"
+    implementation "androidx.activity:activity:1.13.1"
+    implementation 'androidx.media3:media3-exoplayer:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-dash:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-smoothstreaming:1.11.1'
     implementation project(':libs:gvr')
-    implementation 'com.google.ar:core:1.51.0'
+    implementation 'com.google.ar:core:1.57.0'
     testImplementation 'junit:junit:4.13.2'
     implementation 'com.google.protobuf.nano:protobuf-javanano:3.0.0-alpha-7'
-    // OpenXR loader — from local Maven repo (openxr_sdk/maven), sourced from Khronos GitHub releases.
-    // Provides libopenxr_loader.so (arm64-v8a) + native headers via Prefab.
-    // Note: artifact ID is openxr_loader_for_android (not openxr_loader_android).
-    implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.49'
+    // OpenXR loader (artifact ID openxr_loader_for_android, not openxr_loader_android).
+    // Provides libopenxr_loader.so (arm64-v8a) and the OpenXR headers via Prefab.
+    // The AAR and POM are copied byte-for-byte from Maven Central into
+    // openxr_sdk/maven/. mavenCentral() is listed before that mirror in
+    // android/build.gradle, so Gradle normally fetches it from Maven Central and
+    // uses the mirror only when Central lacks it; the bytes are identical either
+    // way. cpp/include/openxr holds the headers
+    // from the same Khronos OpenXR-SDK release tag; bump both together.
+    //
+    // Khronos builds the Android loader with 16 KB pages from 1.1.48 on (OpenXR-SDK
+    // CHANGELOG, "Enable 16KB page sizes when building for Android"). 1.1.38 was
+    // 4 KB-aligned and was rejected for Android 15 targets (ReactVision/viro#485).
+    // scripts/verify-16kb-alignment.py checks the built AAR.
+    implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.65'
 }
+
+// Copying the AAR into a sibling viro checkout is opt-in: an unconditional copy
+// dirtied that repo on every build. Pass -PviroCopyAar=true to copy, and
+// -PviroAarDest=<dir> to point at a viro checkout other than ../../../viro.
+def viroCopyAar = project.hasProperty('viroCopyAar') && project.property('viroCopyAar') == 'true'
+def viroAarDest = project.findProperty('viroAarDest') ?: '../../../viro/android/viro_renderer/'
 
 task copyReleaseAAR(type: Copy) {
     from('build/outputs/aar')
-
-    // Change the next line to reflect the path to your viro repo
-    into('../../../viro/android/viro_renderer/')
+    into(viroAarDest)
     include('viroreact-release.aar')
     rename('viroreact-release.aar', 'viro_renderer-release.aar')
 }
@@ -133,15 +180,13 @@ task copyReleaseAAR(type: Copy) {
 tasks.whenTaskAdded { task ->
     if (task.name == 'assembleRelease') {
         task.dependsOn ':viroar:assembleRelease'
-        task.finalizedBy 'copyReleaseAAR'
+        if (viroCopyAar) task.finalizedBy 'copyReleaseAAR'
     }
 }
 
 task copyDebugAAR(type: Copy) {
     from('build/outputs/aar')
-
-    // Change the next line to reflect the path to your viro repo
-    into('../../../viro/android/viro_renderer/')
+    into(viroAarDest)
     include('viroreact-debug.aar')
     rename('viroreact-debug.aar', 'viro_renderer-release.aar')
 }
@@ -149,7 +194,7 @@ task copyDebugAAR(type: Copy) {
 tasks.whenTaskAdded { task ->
     if (task.name == 'assembleDebug') {
         task.dependsOn ':viroar:assembleDebug'
-        task.finalizedBy 'copyDebugAAR'
+        if (viroCopyAar) task.finalizedBy 'copyDebugAAR'
     }
 }
 
@@ -164,3 +209,10 @@ tasks.whenTaskAdded { task ->
 // }
 
 apply from: "../shaders.gradle"
+
+// libviro_arcore.so comes from viroar's AAR for the same variant; extract it
+// before this module merges its native libraries.
+tasks.configureEach { task ->
+    if (task.name == 'mergeDebugJniLibFolders') task.dependsOn ':viroar:extractDebugNativeLibraries'
+    if (task.name == 'mergeReleaseJniLibFolders') task.dependsOn ':viroar:extractReleaseNativeLibraries'
+}

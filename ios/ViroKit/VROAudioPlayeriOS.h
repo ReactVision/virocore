@@ -82,8 +82,8 @@ private:
      Underlying iOS audio player. The delegate is only kept here so that
      it's retained.
      */
-    AVAudioPlayer *_player;
-    VROAudioPlayerDelegate *_audioDelegate;
+    AVAudioPlayer *_player = nil;
+    VROAudioPlayerDelegate *_audioDelegate = nil;
     
     /*
      Generic settings.

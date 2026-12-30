@@ -32,6 +32,7 @@
 #include "VROTime.h"
 #include "VROTexture.h"
 #include "VROGaussianBlurRenderPass.h"
+#include "VROMaterial.h"
 
 static thread_local std::shared_ptr<VROImagePostProcess> sGrayScale;
 static thread_local std::shared_ptr<VROImagePostProcess> sSepia;
@@ -330,6 +331,8 @@ std::shared_ptr<VRORenderTarget> VROPostProcessEffectFactory::renderEffects(std:
     
     for (int i = 0; i < _cachedPrograms.size(); i++) {
         std::shared_ptr<VROImagePostProcess> &postProcess = _cachedPrograms[i].second;
+        // Each pass reads a render target, whose colour is premultiplied.
+        postProcess->setBlendMode(VROBlendMode::PremultiplyAlpha);
         
         if (i == 0) {
             driver->bindRenderTarget(targetA, VRORenderTargetUnbindOp::Invalidate);
@@ -544,8 +547,8 @@ std::shared_ptr<VROImagePostProcess> VROPostProcessEffectFactory::createToonify(
                 "highp float edge_thres = 0.5;",
                 "highp float edge_thres2 = 5.0;",
                 "highp vec4 color = texture(source_texture, v_texcoord);",
-                "highp float dxtex = 1.0 / float(textureSize(source_texture, 0));",
-                "highp float dytex = 1.0 / float(textureSize(source_texture, 0));",
+                "highp float dxtex = 1.0 / float(textureSize(source_texture, 0).x);",
+                "highp float dytex = 1.0 / float(textureSize(source_texture, 0).x);",
                 "highp float pix[9];",
                 "int k = -1;",
                 "highp float delta;",

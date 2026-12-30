@@ -1,0 +1,37 @@
+name: Eskiu input ring shadow backend
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tests/eskiu/input_ring_backend.esk"
+      - "tests/eskiu/input_ring_backend_test.cpp"
+      - "scripts/test-eskiu-input-backend.sh"
+      - ".github/workflows/eskiu-input-shadow.yml"
+      - "docs/ESKIU-INPUT-SHADOW.md"
+
+permissions:
+  contents: read
+
+jobs:
+  shadow-backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ESKIU_VERSION: "0.17.0"
+      ESKIU_ARCHIVE_SHA256: "44745cd93018ec1aac3d6dbb2f39cc1f2bd977b3f5593908e7e2e329a7a92556"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Eskiu
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/eskiuc.tar.gz"
+          prefix="$RUNNER_TEMP/eskiu"
+          curl -fsSL "https://github.com/eskiu-lang/eskiu/releases/download/v${ESKIU_VERSION}/eskiuc-linux-x86_64.tar.gz" -o "$archive"
+          echo "${ESKIU_ARCHIVE_SHA256}  $archive" | sha256sum -c -
+          mkdir -p "$prefix"
+          tar -xzf "$archive" -C "$prefix"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - name: Run shadow backend parity test
+        run: bash scripts/test-eskiu-input-backend.sh

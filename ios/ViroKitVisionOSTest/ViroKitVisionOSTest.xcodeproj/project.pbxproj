@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		1AB87DCCAE756077B52D0244 /* ViroImmersiveSpace.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4C869239B38DA8B4DBE6981 /* ViroImmersiveSpace.swift */; };
 		1D7C596954F8B884AA998CDF /* ViroImmersiveCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0343B9DF13ED7F476858B9 /* ViroImmersiveCoordinator.swift */; };
+		28A8980E397D89C3BE4D0B79 /* ViroSpatialStylusPose.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09E956AA60086D698F060C0B /* ViroSpatialStylusPose.swift */; };
 		37A8FFBE20C92DDAC2134400 /* ViroKit.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 09FF92C372F8D731D4E166A7 /* ViroKit.xcframework */; };
 		387D6379A4C0E85787BDAC3A /* VRORendererBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = 172ADAE73BDCFB08E07AA330 /* VRORendererBridge.mm */; };
 		46327BA743A2118A0F122A07 /* Soldier.glb in Resources */ = {isa = PBXBuildFile; fileRef = E7FE2AABBCA56FBEDA805DA4 /* Soldier.glb */; };
@@ -19,10 +20,12 @@
 		6F95659E2B80FB6D2C3EB5F8 /* 360_space.jpg in Resources */ = {isa = PBXBuildFile; fileRef = E822F6D43D6EF9C8CB3041D2 /* 360_space.jpg */; };
 		85E7373405DE7164B5D05DBB /* shiba.glb in Resources */ = {isa = PBXBuildFile; fileRef = 651818D080CD2CF7A0D19817 /* shiba.glb */; };
 		92205ACCC6B87C32DD0F57F4 /* DamagedHelmet.glb in Resources */ = {isa = PBXBuildFile; fileRef = 12FB37DAACB265348A211265 /* DamagedHelmet.glb */; };
+		9AC35280172417339490B86F /* VROSceneMeshBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = 69BB2DED1E4FF1CCEABEDE26 /* VROSceneMeshBridge.mm */; };
 		9FD16B6E22D64342C69F0970 /* ViroSharedSpace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 333F06DF489EF9A387E5D4C9 /* ViroSharedSpace.swift */; };
 		B0203B25FA68DBB4EC59E6EF /* Shaders.metal in Sources */ = {isa = PBXBuildFile; fileRef = 4CF19442C4E30C43FC324E11 /* Shaders.metal */; };
 		BF546BAFFE2A8363C13F7E23 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1384E6F46E1CA009E4CF9C0E /* ContentView.swift */; };
 		D19D0155F86CC348A8C46363 /* ViroImmersiveRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF83DEBBF80477B516F6BB18 /* ViroImmersiveRenderer.swift */; };
+		D984C512C98CDD9B4C81DC7F /* ViroSceneMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8241747C843CF3D91E4007BB /* ViroSceneMesh.swift */; };
 		DAB8C3312D52C62327C1A22E /* ViroKitVisionOSTestApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97E80775E11EA68E813E42B /* ViroKitVisionOSTestApp.swift */; };
 /* End PBXBuildFile section */
 
@@ -42,6 +45,7 @@
 
 /* Begin PBXFileReference section */
 		05A802A93D9BE6D9030B5E9D /* VROSharedSpaceBridge.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = VROSharedSpaceBridge.h; sourceTree = "<group>"; };
+		09E956AA60086D698F060C0B /* ViroSpatialStylusPose.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ViroSpatialStylusPose.swift; sourceTree = "<group>"; };
 		09FF92C372F8D731D4E166A7 /* ViroKit.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = wrapper.xcframework; name = ViroKit.xcframework; path = ../../../viro/ios/dist/ViroRendererVisionOS/ViroKit.xcframework; sourceTree = "<group>"; };
 		0B49338AA8A683EB1A8BC216 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		0F73C5844E1C2E4ED917AC07 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -52,10 +56,13 @@
 		333F06DF489EF9A387E5D4C9 /* ViroSharedSpace.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ViroSharedSpace.swift; sourceTree = "<group>"; };
 		4CF19442C4E30C43FC324E11 /* Shaders.metal */ = {isa = PBXFileReference; includeInIndex = 1; path = Shaders.metal; sourceTree = "<group>"; };
 		651818D080CD2CF7A0D19817 /* shiba.glb */ = {isa = PBXFileReference; includeInIndex = 1; path = shiba.glb; sourceTree = "<group>"; };
+		69BB2DED1E4FF1CCEABEDE26 /* VROSceneMeshBridge.mm */ = {isa = PBXFileReference; includeInIndex = 1; path = VROSceneMeshBridge.mm; sourceTree = "<group>"; };
 		6B5250943694E5F813F8C159 /* VRORendererBridge.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = VRORendererBridge.h; sourceTree = "<group>"; };
+		8241747C843CF3D91E4007BB /* ViroSceneMesh.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ViroSceneMesh.swift; sourceTree = "<group>"; };
 		85BBE9BF03A472571062704F /* BridgingHeader.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = BridgingHeader.h; sourceTree = "<group>"; };
 		9E0343B9DF13ED7F476858B9 /* ViroImmersiveCoordinator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ViroImmersiveCoordinator.swift; sourceTree = "<group>"; };
 		A97E80775E11EA68E813E42B /* ViroKitVisionOSTestApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ViroKitVisionOSTestApp.swift; sourceTree = "<group>"; };
+		BAA29DFBADDF76AC89CA3845 /* VROSceneMeshBridge.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = VROSceneMeshBridge.h; sourceTree = "<group>"; };
 		BC55F33CB214259A7ABE258B /* ViroKitVisionOSTest.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ViroKitVisionOSTest.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C4C869239B38DA8B4DBE6981 /* ViroImmersiveSpace.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ViroImmersiveSpace.swift; sourceTree = "<group>"; };
 		E568A88357B0C4703ADB49E0 /* VROSharedSpaceBridge.mm */ = {isa = PBXFileReference; includeInIndex = 1; path = VROSharedSpaceBridge.mm; sourceTree = "<group>"; };
@@ -118,6 +125,10 @@
 				333F06DF489EF9A387E5D4C9 /* ViroSharedSpace.swift */,
 				6B5250943694E5F813F8C159 /* VRORendererBridge.h */,
 				05A802A93D9BE6D9030B5E9D /* VROSharedSpaceBridge.h */,
+				69BB2DED1E4FF1CCEABEDE26 /* VROSceneMeshBridge.mm */,
+				8241747C843CF3D91E4007BB /* ViroSceneMesh.swift */,
+				09E956AA60086D698F060C0B /* ViroSpatialStylusPose.swift */,
+				BAA29DFBADDF76AC89CA3845 /* VROSceneMeshBridge.h */,
 			);
 			name = VisionOS;
 			path = ../../../viro/ios/ViroReact/VisionOS;
@@ -244,6 +255,9 @@
 				1D7C596954F8B884AA998CDF /* ViroImmersiveCoordinator.swift in Sources */,
 				9FD16B6E22D64342C69F0970 /* ViroSharedSpace.swift in Sources */,
 				B0203B25FA68DBB4EC59E6EF /* Shaders.metal in Sources */,
+				9AC35280172417339490B86F /* VROSceneMeshBridge.mm in Sources */,
+				D984C512C98CDD9B4C81DC7F /* ViroSceneMesh.swift in Sources */,
+				28A8980E397D89C3BE4D0B79 /* ViroSpatialStylusPose.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

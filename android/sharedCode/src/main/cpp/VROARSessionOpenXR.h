@@ -101,6 +101,10 @@ public:
 
     /* Answer a waiting Space Setup request with Failed and `reason`, if there is one. */
     void abandonSceneCapture(XrResult reason);
+    // Whether every extension a shared frame uses was enabled at instance
+    // creation. Call before initSceneDetection(); rvSupportsSharedFrame()
+    // stays false without it.
+    void setSharedFrameExtensionsEnabled(bool enabled) { _sharedFrameExtensionsEnabled = enabled; }
 
     /* True if either plane source initialised. */
     bool hasPlaneSource() const {
@@ -289,6 +293,7 @@ private:
     // only the Meta Platform SDK can supply and which this repo does not carry.
     // Group sharing keys off an app-chosen UUID instead, so the whole flow stays
     // inside OpenXR — and that UUID doubles as the co-location room key.
+    bool _sharedFrameExtensionsEnabled = false;
     bool _sharingAvailable = false;
     PFN_xrCreateSpatialAnchorFB _pfnCreateSpatialAnchor = nullptr;
     PFN_xrShareSpacesMETA       _pfnShareSpaces         = nullptr;

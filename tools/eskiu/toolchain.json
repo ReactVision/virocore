@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "name": "eskiu",
+  "version": "0.17.0",
+  "tag": "v0.17.0",
+  "tagObjectSha": "43cae7600e3df99db3990e02e7d3af6a335581b6",
+  "commitSha": "087fe258621be52d95a9fc9a884c7e91529f6514",
+  "releasedAt": "2026-11-27T04:35:52Z",
+  "repository": "https://github.com/eskiu-lang/eskiu",
+  "homepage": "https://eskiu-lang.org/",
+  "compiler": "eskiuc",
+  "llvmMinimum": "21",
+  "abi": "platform-native-c",
+  "outputs": [
+    "native-object"
+  ],
+  "compilerFlags": {
+    "object": [
+      "-c",
+      "-o"
+    ],
+    "target": "--target",
+    "cpu": "--mcpu",
+    "attributes": "--mattr",
+    "relocation": "--reloc",
+    "freestanding": "--freestanding",
+    "safe": "--safe",
+    "optimization": [
+      "-O0",
+      "-O1",
+      "-O2",
+      "-O3"
+    ]
+  },
+  "releaseAssets": {
+    "linux-x86_64": {
+      "file": "eskiuc-linux-x86_64.tar.gz",
+      "sha256": "44745cd93018ec1aac3d6dbb2f39cc1f2bd977b3f5593908e7e2e329a7a92556"
+    },
+    "linux-arm64": {
+      "file": "eskiuc-linux-arm64.tar.gz",
+      "sha256": "90c8b4a1def1f33cabc5c031ba2ab6a9a638512ceaa272ffbde253557447d3d9"
+    },
+    "macos-arm64": {
+      "file": "eskiuc-macos-arm64.tar.gz",
+      "sha256": "ef83fddf30098b6861405b3e3f5eb4d90b18d7877e097e135003ebfa92879d96"
+    },
+    "windows-x86_64": {
+      "file": "eskiuc-windows-x86_64.zip",
+      "sha256": "582fe020eb21fe0b12161eee53aa3e48a4b5aba56b2c58af6da1583790c13fb2"
+    },
+    "macos-x86_64": {
+      "file": "eskiuc-macos-x86_64.tar.gz",
+      "sha256": "fa0fb2c5e305f45b9f0631dc0c78d0d554f2f7b1dd93af0db7a685bf1a3b10bf"
+    }
+  },
+  "policy": {
+    "exactVersionRequiredInCi": true,
+    "checksumRequired": true,
+    "productionRendererMigrationRequiresNativeMcpAudit": true
+  }
+}

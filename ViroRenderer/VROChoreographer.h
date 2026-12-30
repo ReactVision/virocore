@@ -72,6 +72,26 @@ public:
     }
     
     /*
+     Optional render-thread-owned pass, invoked once per eye immediately after
+     the base scene pass and before depth capture, bloom and tone mapping.
+     It receives the same output target and opaque-filled depth buffer, still
+     bound by the base pass; the hook does not rebind it. With HDR disabled the
+     target is LDR. On the HDR bloom path the target has bloom and mask
+     attachments too: draw to them or leave them untouched, or bloom and the
+     post-process mask ignore the hook's output. The pass must preserve render
+     state and must not clear the target. Targets are recreated on resize, so
+     the pass must not cache a target pointer across frames. Set nullptr to
+     detach before releasing resources. Call setter/getter only on the
+     renderer thread, like setBaseRenderPass.
+     */
+    void setCustomPostOpaquePass(std::shared_ptr<VRORenderPass> pass) {
+        _customPostOpaquePass = std::move(pass);
+    }
+    std::shared_ptr<VRORenderPass> getCustomPostOpaquePass() const {
+        return _customPostOpaquePass;
+    }
+
+    /*
      Enable or disable HDR rendering. If HDR is disabled, then features like
      Bloom and PBR will not work, and tone-mapping will be disabled. HDR is not
      supported on all devices. If HDR is not supported, this will return false.
@@ -209,6 +229,7 @@ private:
      Pass that renders the 3D scene to a render target.
      */
     std::shared_ptr<VRORenderPass> _baseRenderPass;
+    std::shared_ptr<VRORenderPass> _customPostOpaquePass;
 
     /*
      Simple blitting post process.

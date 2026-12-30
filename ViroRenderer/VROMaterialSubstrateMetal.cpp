@@ -36,14 +36,20 @@
 #include "VROLight.h"
 #include "VROMath.h"
 #include "VROAllocationTracker.h"
-#include "VROConcurrentBuffer.h"
 #include "VROSortKey.h"
 #include "VRORenderContext.h"
-#include <set>
-#include <sstream>
 #include <algorithm>
+#include <tuple>
 
 static std::map<std::string, std::shared_ptr<VROMetalShader>> _sharedPrograms;
+
+// The most lights VROSceneLightingUniforms holds.
+static const int kMaxLights = 8;
+
+// Textures that shader modifiers declare come after the PBR maps, up to the last sampler
+// index Metal has.
+static const size_t kFirstModifierTexture = 12;
+static const size_t kMaxModifierTextures  = 4;
 
 std::shared_ptr<VROMetalShader> VROMaterialSubstrateMetal::getPooledShader(std::string vertexShader,
                                                                            std::string fragmentShader,
@@ -69,29 +75,49 @@ std::shared_ptr<VROMetalShader> VROMaterialSubstrateMetal::getPooledShader(std::
     }
 }
 
+id <MTLFunction> VROMaterialSubstrateMetal::getPooledFunction(const std::string &name, id <MTLLibrary> library) {
+    static std::map<std::pair<const void *, std::string>, id <MTLFunction>> functions;
+    if (!library) {
+        return nil;
+    }
+    const std::pair<const void *, std::string> key = { (const void *)library, name };
+    auto it = functions.find(key);
+    if (it != functions.end()) {
+        return it->second;
+    }
+    id <MTLFunction> function = [library newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+    if (!function) {
+        perr("Metal shader function '%s' is missing from the library", name.c_str());
+    }
+    functions[key] = function;
+    return function;
+}
+
 id <MTLFunction> VROMaterialSubstrateMetal::getFragmentProgramForAttachments(int colorAttachmentCount) {
-    // Single-attachment targets are specialised too, with every constant false. They used to
-    // short-circuit to the unspecialised function, but VROLightingFragmentOut declares its extra
-    // attachments with `function_constant`, so that function can never build a pipeline state —
-    // Metal rejects it with "cannot be used to build a pipeline state. Use
-    // newFunctionWithName:constantValues:", which is an assertion failure, not an error return.
-    // The scene never hit it because the choreographer renders into MRT targets; anything drawn
-    // straight into the display pass did, and aborted the process.
-    auto it = _specializedFragmentPrograms.find(colorAttachmentCount);
-    if (it != _specializedFragmentPrograms.end()) {
+    // Single-attachment targets are specialised too, with every constant false:
+    // VROLightingFragmentOut declares its extra attachments with `function_constant`, and
+    // Metal asserts when a pipeline is built from a function whose constants have no value.
+    //
+    // Shared by every material using the function, so materials that change often do not
+    // make the geometry build new pipelines for the same shaders.
+    static std::map<std::tuple<const void *, std::string, int>, id <MTLFunction>> functions;
+    const std::tuple<const void *, std::string, int> key =
+        std::make_tuple((const void *)_programLibrary, _fragmentProgramName, colorAttachmentCount);
+    auto it = functions.find(key);
+    if (it != functions.end()) {
         return it->second;
     }
     if (!_programLibrary || _fragmentProgramName.empty()) {
-        return _program->getFragmentProgram();
+        return nil;
     }
 
     // Function constant indices must match the declarations in Shaders.metal:
     //   0 = tone-mapping mask (attachment 1)
     //   1 = bloom             (attachment 2)
     //   2 = post-process mask (attachment 3)
-    BOOL hasToneMappingMask = colorAttachmentCount > 1;
-    BOOL hasBloom           = colorAttachmentCount > 2;
-    BOOL hasPostProcessMask = colorAttachmentCount > 3;
+    bool hasToneMappingMask = colorAttachmentCount > 1;
+    bool hasBloom           = colorAttachmentCount > 2;
+    bool hasPostProcessMask = colorAttachmentCount > 3;
 
     MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
     [constants setConstantValue:&hasToneMappingMask type:MTLDataTypeBool atIndex:0];
@@ -106,190 +132,156 @@ id <MTLFunction> VROMaterialSubstrateMetal::getFragmentProgramForAttachments(int
     [constants release];
 
     if (!specialized) {
-        pinfo("VROMaterialSubstrateMetal: could not specialise '%s' for %d attachments: %s",
+        perr("VROMaterialSubstrateMetal: could not specialise '%s' for %d attachments: %s",
               _fragmentProgramName.c_str(), colorAttachmentCount,
               error ? [[error localizedDescription] UTF8String] : "unknown");
-        return nil;
     }
-    _specializedFragmentPrograms[colorAttachmentCount] = specialized;
+    functions[key] = specialized;
     return specialized;
 }
 
 VROMaterialSubstrateMetal::VROMaterialSubstrateMetal(const VROMaterial &material,
                                                      VRODriverMetal &driver) :
     _material(material),
-    _lightingModel(material.getLightingModel()) {
+    _lightingModel(material.getLightingModel()),
+    _programLibrary(driver.getLibrary()) {
 
-    id <MTLDevice> device = driver.getDevice();
-    id <MTLLibrary> library = driver.getLibrary();
-
-    _dynamicLibrary = nil;
-
-    size_t modifierCount = material.getShaderModifiers().size();
-
-    if (modifierCount > 0) {
-        std::string source = driver.getLibrarySource();
-        if (!source.empty()) {
-            if (source.find("#pragma surface_modifier_body") == std::string::npos) {
-                NSLog(@"VROMaterialSubstrateMetal: Warning: Pragmas not found in source!");
-            }
-            inflateModifiers(source, material.getShaderModifiers());
-            _dynamicLibrary = driver.newLibraryWithSource(source);
-            if (_dynamicLibrary) {
-                library = _dynamicLibrary;
-            } else {
-                NSLog(@"VROMaterialSubstrateMetal: Failed to compile dynamic shader library. Source length: %lu", source.length());
-            }
-        } else {
-            NSLog(@"VROMaterialSubstrateMetal: Warning: Driver library source is empty");
+    if (!material.getShaderModifiers().empty()) {
+        _modifierTranslator.reset(new VROMetalShaderTranslator(material.getShaderModifiers()));
+        // The unmodified shaders still draw the material, without the modifiers' effect.
+        id <MTLLibrary> modified = getModifiedLibrary(material.getShaderModifiers(), driver);
+        if (modified) {
+            _programLibrary = modified;
+        }
+        if (_modifierTranslator->getSamplers().size() > kMaxModifierTextures) {
+            perr("Shader modifiers of one material can declare %d textures", (int)kMaxModifierTextures);
         }
     }
+    loadLightingModel(material);
 
-    _lightingUniformsBuffer = new VROConcurrentBuffer(sizeof(VROSceneLightingUniforms), @"VROSceneLightingUniformBuffer", device);
-    _materialUniformsBuffer = new VROConcurrentBuffer(sizeof(VROMaterialUniforms), @"VROMaterialUniformBuffer", device);
-    _customUniformsBuffer = new VROConcurrentBuffer(1024, @"VROCustomUniformBuffer", device);
-    
-    switch (material.getLightingModel()) {
-        case VROLightingModel::Constant:
-            loadConstantLighting(material, library, device, driver);
-            break;
-            
-        case VROLightingModel::Blinn:
-            loadBlinnLighting(material, library, device, driver);
-            break;
-            
-        case VROLightingModel::Lambert:
-            loadLambertLighting(material, library, device, driver);
-            break;
-            
-        case VROLightingModel::Phong:
-            loadPhongLighting(material, library, device, driver);
-            break;
-            
-        case VROLightingModel::PhysicallyBased:
-            loadPBRLighting(material, library, device, driver);
-            break;
-
-        default:
-            break;
-    }
-        
     ALLOCATION_TRACKER_ADD(MaterialSubstrates, 1);
 }
 
 VROMaterialSubstrateMetal::~VROMaterialSubstrateMetal() {
-    delete (_materialUniformsBuffer);
-    delete (_lightingUniformsBuffer);
-    delete (_customUniformsBuffer);
-    
     ALLOCATION_TRACKER_SUB(MaterialSubstrates, 1);
 }
 
-void VROMaterialSubstrateMetal::inflateModifiers(std::string &source, const std::vector<std::shared_ptr<VROShaderModifier>> &modifiers) {
-    // 1. Gather all unique uniform declarations and group by type
-    std::set<std::string> seenUniforms;
-    for (const auto &modifier : modifiers) {
-        std::stringstream ss(modifier->getUniformsSource());
-        std::string line;
-        while (std::getline(ss, line)) {
-            line = VROStringUtil::trim(line);
-            if (line.empty() || line.find("uniform") == std::string::npos) continue;
-            
-            // Extract type and name: uniform type name;
-            std::vector<std::string> parts = VROStringUtil::split(line, " \t;", false);
-            if (parts.size() < 3) continue;
-            
-            std::string type = parts[1];
-            std::string name = parts[2];
-            
-            if (seenUniforms.find(name) != seenUniforms.end()) continue;
-            seenUniforms.insert(name);
-            
-            if (type == "float") _customLayout.floats.push_back(name);
-            else if (type == "vec2") _customLayout.vec4s.push_back(name); // map vec2 to vec4 for easier alignment
-            else if (type == "vec3") _customLayout.vec3s.push_back(name);
-            else if (type == "vec4") _customLayout.vec4s.push_back(name);
-            else if (type == "mat4") _customLayout.mat4s.push_back(name);
+void VROMaterialSubstrateMetal::loadLightingModel(const VROMaterial &material) {
+    _textures.clear();
+    _indexedTextures.clear();
+    switch (_lightingModel) {
+        case VROLightingModel::Constant:
+            loadConstantLighting(material);
+            break;
+        case VROLightingModel::Blinn:
+            loadBlinnLighting(material);
+            break;
+        case VROLightingModel::Lambert:
+            loadLambertLighting(material);
+            break;
+        case VROLightingModel::Phong:
+            loadPhongLighting(material);
+            break;
+        case VROLightingModel::PhysicallyBased:
+            loadPBRLighting(material);
+            break;
+    }
+    if (_modifierTranslator) {
+        const std::vector<std::string> &samplers = _modifierTranslator->getSamplers();
+        const auto &uniformTextures = material.getShaderUniformTextures();
+        for (size_t i = 0; i < samplers.size() && i < kMaxModifierTextures; i++) {
+            auto it = uniformTextures.find(samplers[i]);
+            _indexedTextures.push_back({ (int)(kFirstModifierTexture + i),
+                                         it == uniformTextures.end() ? nullptr : it->second });
         }
     }
-    
-    // Sort for deterministic layout
-    std::sort(_customLayout.floats.begin(), _customLayout.floats.end());
-    std::sort(_customLayout.vec3s.begin(), _customLayout.vec3s.end());
-    std::sort(_customLayout.vec4s.begin(), _customLayout.vec4s.end());
-    std::sort(_customLayout.mat4s.begin(), _customLayout.mat4s.end());
-    
-    // 2. Build MSL struct and defines
-    std::string customUniformsMembers;
-    std::string customDefines;
-    size_t offset = 0;
-    
-    for (const auto &name : _customLayout.floats) {
-        customUniformsMembers += "    float " + name + ";\n";
-        customDefines += "#define " + name + " _custom." + name + "\n";
-        offset += 4;
-    }
-    // Aligns to 16 bytes for next group (float3/float4)
-    if (offset % 16 != 0) {
-        int padFloats = (16 - (offset % 16)) / 4;
-        customUniformsMembers += "    float _pad[" + std::to_string(padFloats) + "];\n";
-    }
-    
-    for (const auto &name : _customLayout.vec3s) {
-        customUniformsMembers += "    float3 " + name + ";\n";
-        customUniformsMembers += "    float _pad_" + name + ";\n"; // float3 is 12 bytes, but occupies 16 in constant buffers usually
-        customDefines += "#define " + name + " _custom." + name + "\n";
-    }
-    
-    for (const auto &name : _customLayout.vec4s) {
-        customUniformsMembers += "    float4 " + name + ";\n";
-        customDefines += "#define " + name + " _custom." + name + "\n";
-    }
-    
-    for (const auto &name : _customLayout.mat4s) {
-        customUniformsMembers += "    float4x4 " + name + ";\n";
-        customDefines += "#define " + name + " _custom." + name + "\n";
-    }
-
-    if (customUniformsMembers.empty()) {
-        customUniformsMembers = "    float _unused_padding;";
-    }
-    VROStringUtil::replaceAll(source, "#pragma custom_uniforms", customUniformsMembers);
-
-    // 3. Inject modifier bodies, combining multiple modifiers for same directive
-    std::map<std::string, std::string> combinedBodies;
-    for (const auto &modifier : modifiers) {
-        std::string bodyDirective = modifier->getDirective(VROShaderSection::Body);
-        std::string body = modifier->getBodySource();
-        
-        // Basic GLSL to Metal type conversion for common types in the body
-        VROStringUtil::replaceAll(body, "vec2", "float2");
-        VROStringUtil::replaceAll(body, "vec3", "float3");
-        VROStringUtil::replaceAll(body, "vec4", "float4");
-        VROStringUtil::replaceAll(body, "mat4", "float4x4");
-        
-        combinedBodies[bodyDirective] += "\n{ // Modifier Start\n" + body + "\n} // Modifier End\n";
-    }
-    
-    for (auto const& it : combinedBodies) {
-        std::string directive = it.first;
-        std::string body = it.second;
-        std::string fullInjection = customDefines + body;
-        VROStringUtil::replaceAll(source, directive, fullInjection);
-    }
-    
-    // 4. Remove any remaining uniforms pragmas
-    VROStringUtil::replaceAll(source, "#pragma geometry_modifier_uniforms", "");
-    VROStringUtil::replaceAll(source, "#pragma vertex_modifier_uniforms", "");
-    VROStringUtil::replaceAll(source, "#pragma surface_modifier_uniforms", "");
-    VROStringUtil::replaceAll(source, "#pragma fragment_modifier_uniforms", "");
-    VROStringUtil::replaceAll(source, "#pragma lighting_model_modifier_uniforms", "");
-    VROStringUtil::replaceAll(source, "#pragma image_modifier_uniforms", "");
+    _program = getPooledShader(_vertexProgramName, _fragmentProgramName, _programLibrary);
 }
 
-void VROMaterialSubstrateMetal::loadConstantLighting(const VROMaterial &material,
-                                                     id <MTLLibrary> library, id <MTLDevice> device,
-                                                     VRODriverMetal &driver) {
+id <MTLLibrary> VROMaterialSubstrateMetal::getModifiedLibrary(
+        const std::vector<std::shared_ptr<VROShaderModifier>> &modifiers, VRODriverMetal &driver) {
+    for (const std::shared_ptr<VROShaderModifier> &modifier : modifiers) {
+        if (modifier->requiresSceneDepth() || modifier->requiresCameraTexture()) {
+            // Unsupported here: the Metal shader functions declare neither texture.
+            perr("Shader modifier '%s' samples the scene depth or the camera image, which the Metal "
+                 "renderer does not give to modifiers", modifier->getName().c_str());
+        }
+        if (modifier->getEntryPoint() == VROShaderEntryPoint::LightingModel || !modifier->getVaryings().empty()) {
+            // The Metal shaders compute their lights in one function per model, and a
+            // modifier cannot add a member to the structure between the two stages.
+            perr("Shader modifier '%s' changes the lighting model or passes varyings, which the Metal "
+                 "renderer does not support", modifier->getName().c_str());
+        }
+    }
+    std::string source = driver.getLibrarySource();
+    if (source.empty()) {
+        perr("Shader modifiers need the Metal shader source, which was not found in the app");
+        return nil;
+    }
+    inflateModifiers(source, modifiers);
+
+    // Compiling takes many milliseconds, and materials with the same modifiers are common:
+    // every portal background, every particle emitter, and any material whose substrate is
+    // rebuilt because a colour changed.
+    static std::map<std::string, id <MTLLibrary>> libraries;
+    auto it = libraries.find(source);
+    if (it != libraries.end()) {
+        return it->second;
+    }
+    id <MTLLibrary> library = driver.newLibraryWithSource(source);
+    libraries[source] = library;
+    return library;
+}
+
+// Give every fragment function the textures that the modifiers declare. The same index is
+// used for the texture and its sampler, as for the material's own textures.
+static void addTextureParameters(std::string &source, const std::vector<std::string> &samplers) {
+    static const std::string anchor = "constant VROCustomUniforms &_custom [[ buffer(3) ]],";
+    std::string parameters;
+    for (size_t i = 0; i < samplers.size(); i++) {
+        const std::string index = std::to_string(kFirstModifierTexture + i);
+        parameters += "\n texture2d<float> " + samplers[i] + " [[ texture(" + index + ") ]], " +
+                      "sampler " + samplers[i] + "_sampler [[ sampler(" + index + ") ]],";
+    }
+    if (parameters.empty()) {
+        return;
+    }
+    size_t position = 0;
+    while ((position = source.find(anchor, position)) != std::string::npos) {
+        const size_t fragment = source.rfind("\nfragment ", position);
+        const size_t vertex   = source.rfind("\nvertex ", position);
+        position += anchor.size();
+        if (fragment != std::string::npos && (vertex == std::string::npos || fragment > vertex)) {
+            source.insert(position, parameters);
+            position += parameters.size();
+        }
+    }
+}
+
+void VROMaterialSubstrateMetal::inflateModifiers(std::string &source,
+                                                 const std::vector<std::shared_ptr<VROShaderModifier>> &modifiers) const {
+    VROStringUtil::replaceAll(source, "struct VROCustomUniforms {",
+                              std::string(VROMetalShaderTranslator::supportSource()) + "struct VROCustomUniforms {");
+    addTextureParameters(source, _modifierTranslator->getSamplers());
+    if (std::any_of(modifiers.begin(), modifiers.end(), [](const std::shared_ptr<VROShaderModifier> &modifier) {
+        return modifier->getEntryPoint() == VROShaderEntryPoint::Geometry &&
+               modifier->getBodySource().find("_transforms.") != std::string::npos;
+    })) {
+        VROStringUtil::replaceAll(source, "kVROModifiesTransforms = false", "kVROModifiesTransforms = true");
+    }
+
+    // Several modifiers can share an entry point. Each gets a scope of its own.
+    std::map<std::string, std::string> bodies;
+    for (const std::shared_ptr<VROShaderModifier> &modifier : modifiers) {
+        bodies[modifier->getDirective(VROShaderSection::Body)] +=
+            "\n{ // " + modifier->getName() + "\n" + _modifierTranslator->translate(modifier, "_custom") + "\n}\n";
+    }
+    for (const auto &body : bodies) {
+        VROStringUtil::replaceAll(source, body.first, body.second);
+    }
+}
+
+void VROMaterialSubstrateMetal::loadConstantLighting(const VROMaterial &material) {
     
     
     std::string vertexProgram = "constant_lighting_vertex";
@@ -309,16 +301,11 @@ void VROMaterialSubstrateMetal::loadConstantLighting(const VROMaterial &material
         fragmentProgram = "constant_lighting_fragment_q";
     }
     
-    // Remembered so the fragment function can be respecialised for a multi-attachment
-    // target later (getFragmentProgramForAttachments); getPooledShader is static.
+    _vertexProgramName = vertexProgram;
     _fragmentProgramName = fragmentProgram;
-    _programLibrary = library;
-    _program = getPooledShader(vertexProgram, fragmentProgram, library);
 }
 
-void VROMaterialSubstrateMetal::loadLambertLighting(const VROMaterial &material,
-                                                    id <MTLLibrary> library, id <MTLDevice> device,
-                                                    VRODriverMetal &driver) {
+void VROMaterialSubstrateMetal::loadLambertLighting(const VROMaterial &material) {
     
     std::string vertexProgram = "lambert_lighting_vertex";
     std::string fragmentProgram;
@@ -347,23 +334,18 @@ void VROMaterialSubstrateMetal::loadLambertLighting(const VROMaterial &material,
         }
     }
     
-    // Remembered so the fragment function can be respecialised for a multi-attachment
-    // target later (getFragmentProgramForAttachments); getPooledShader is static.
+    _vertexProgramName = vertexProgram;
     _fragmentProgramName = fragmentProgram;
-    _programLibrary = library;
-    _program = getPooledShader(vertexProgram, fragmentProgram, library);
 }
 
-void VROMaterialSubstrateMetal::loadPhongLighting(const VROMaterial &material,
-                                                  id <MTLLibrary> library, id <MTLDevice> device,
-                                                  VRODriverMetal &driver) {
+void VROMaterialSubstrateMetal::loadPhongLighting(const VROMaterial &material) {
     
     /*
      If there's no specular map, then we fall back to Lambert lighting.
      */
     VROMaterialVisual &specular = material.getSpecular();
     if (specular.getTextureType() != VROTextureType::Texture2D) {
-        loadLambertLighting(material, library, device, driver);
+        loadLambertLighting(material);
         return;
     }
     
@@ -397,11 +379,8 @@ void VROMaterialSubstrateMetal::loadPhongLighting(const VROMaterial &material,
         }
     }
     
-    // Remembered so the fragment function can be respecialised for a multi-attachment
-    // target later (getFragmentProgramForAttachments); getPooledShader is static.
+    _vertexProgramName = vertexProgram;
     _fragmentProgramName = fragmentProgram;
-    _programLibrary = library;
-    _program = getPooledShader(vertexProgram, fragmentProgram, library);
 }
 
 int VROMaterialSubstrateMetal::pbrMaps(const VROMaterial &material) {
@@ -418,9 +397,7 @@ int VROMaterialSubstrateMetal::pbrMaps(const VROMaterial &material) {
     return maps;
 }
 
-void VROMaterialSubstrateMetal::loadPBRLighting(const VROMaterial &material,
-                                               id <MTLLibrary> library, id <MTLDevice> device,
-                                               VRODriverMetal &driver) {
+void VROMaterialSubstrateMetal::loadPBRLighting(const VROMaterial &material) {
     std::string vertexProgram = "pbr_lighting_vertex";
     std::string fragmentProgram;
 
@@ -445,21 +422,18 @@ void VROMaterialSubstrateMetal::loadPBRLighting(const VROMaterial &material,
         _textures.push_back(diffuse.getTexture());
     }
 
+    _vertexProgramName = vertexProgram;
     _fragmentProgramName = fragmentProgram;
-    _programLibrary = library;
-    _program = getPooledShader(vertexProgram, fragmentProgram, library);
 }
 
-void VROMaterialSubstrateMetal::loadBlinnLighting(const VROMaterial &material,
-                                                  id <MTLLibrary> library, id <MTLDevice> device,
-                                                  VRODriverMetal &driver) {
+void VROMaterialSubstrateMetal::loadBlinnLighting(const VROMaterial &material) {
     
     /*
      If there's no specular map, then we fall back to Lambert lighting.
      */
     VROMaterialVisual &specular = material.getSpecular();
     if (specular.getTextureType() != VROTextureType::Texture2D) {
-        loadLambertLighting(material, library, device, driver);
+        loadLambertLighting(material);
         return;
     }
     
@@ -493,17 +467,23 @@ void VROMaterialSubstrateMetal::loadBlinnLighting(const VROMaterial &material,
         }
     }
     
-    // Remembered so the fragment function can be respecialised for a multi-attachment
-    // target later (getFragmentProgramForAttachments); getPooledShader is static.
+    _vertexProgramName = vertexProgram;
     _fragmentProgramName = fragmentProgram;
-    _programLibrary = library;
-    _program = getPooledShader(vertexProgram, fragmentProgram, library);
 }
 
-VROConcurrentBuffer &VROMaterialSubstrateMetal::bindMaterialUniforms(float opacity, VROEyeType eye,
-                                                                     int frame) {
-    VROMaterialUniforms *uniforms = (VROMaterialUniforms *)_materialUniformsBuffer->getWritableContents(eye, frame);
-    uniforms->diffuse_surface_color = toVectorFloat4(_material.getDiffuse().getColor());
+void VROMaterialSubstrateMetal::bindMaterialUniforms(float opacity, const VROGeometry &geometry, VRODriver &driver,
+                                                     id <MTLRenderCommandEncoder> encoder) {
+    // Copied into the command buffer: nodes sharing a material draw it with different
+    // opacities in the same frame.
+    VROMaterialUniforms values = {};
+    VROMaterialUniforms *uniforms = &values;
+    VROVector4f diffuse  = _material.getDiffuse().getColor();
+    VROVector4f emission = _material.getEmission().getColor();
+    if (driver.isLinearRenderingEnabled()) {
+        diffuse  = VROMathConvertSRGBToLinearColor(diffuse);
+        emission = VROMathConvertSRGBToLinearColor(emission);
+    }
+    uniforms->diffuse_surface_color = toVectorFloat4(diffuse);
     uniforms->diffuse_intensity = _material.getDiffuse().getIntensity();
     uniforms->shininess = _material.getShininess();
     uniforms->alpha = _material.getTransparency() * opacity;
@@ -512,8 +492,10 @@ VROConcurrentBuffer &VROMaterialSubstrateMetal::bindMaterialUniforms(float opaci
     uniforms->ao = _material.getAmbientOcclusion().getColor().x;
     uniforms->tone_mapping_mask = _material.needsToneMapping() ? 1.0f : 0.0f;
     uniforms->bloom_threshold = _material.getBloomThreshold();
+    uniforms->post_process_mask = _material.getPostProcessMask() ? 1.0f : 0.0f;
+    uniforms->alpha_cutoff =
+        _material.getTransparencyMode() == VROTransparencyMode::Mask ? _material.getAlphaCutoff() : 0.0f;
     uniforms->texture_transform = toMatrixFloat4x4(_material.getDiffuse().getContentsTransform());
-    VROVector4f emission = _material.getEmission().getColor();
     uniforms->emissive_color = toVectorFloat3(VROVector3f(emission.x, emission.y, emission.z));
     uniforms->ignores_diffuse_alpha = _material.getIgnoresDiffuseAlpha() ? 1 : 0;
     uniforms->pbr_maps = pbrMaps(_material);
@@ -523,58 +505,16 @@ VROConcurrentBuffer &VROMaterialSubstrateMetal::bindMaterialUniforms(float opaci
     uniforms->ao_strength = _material.getAmbientOcclusion().getIntensity();
     uniforms->emissive_texture_transform = toMatrixFloat4x4(_material.getEmission().getContentsTransform());
 
-    // Fill custom uniforms buffer based on the layout created during inflation
-    if (!_material.getShaderModifiers().empty()) {
-        uint8_t *customBuffer = (uint8_t *)_customUniformsBuffer->getWritableContents(eye, frame);
-        size_t offset = 0;
+    [encoder setVertexBytes:&values length:sizeof(values) atIndex:2];
+    [encoder setFragmentBytes:&values length:sizeof(values) atIndex:2];
 
-        std::map<std::string, float> floats = _material.getShaderUniformFloats();
-        for (const std::string &name : _customLayout.floats) {
-            float val = 0;
-            if (floats.count(name)) val = floats[name];
-            if (offset + sizeof(float) <= 1024) {
-                memcpy(customBuffer + offset, &val, sizeof(float));
-                offset += sizeof(float);
-            }
-        }
-
-        // Align to 16 bytes for vector types
-        offset = (offset + 15) & ~15;
-
-        std::map<std::string, VROVector3f> vec3s = _material.getShaderUniformVec3s();
-        for (const std::string &name : _customLayout.vec3s) {
-            VROVector3f val;
-            if (vec3s.count(name)) val = vec3s[name];
-            if (offset + sizeof(float) * 4 <= 1024) {
-                simd_float4 vec = { val.x, val.y, val.z, 0.0f };
-                memcpy(customBuffer + offset, &vec, sizeof(float) * 4);
-                offset += sizeof(float) * 4;
-            }
-        }
-
-        std::map<std::string, VROVector4f> vec4s = _material.getShaderUniformVec4s();
-        for (const std::string &name : _customLayout.vec4s) {
-            VROVector4f val;
-            if (vec4s.count(name)) val = vec4s[name];
-            if (offset + sizeof(float) * 4 <= 1024) {
-                simd_float4 vec = { val.x, val.y, val.z, val.w };
-                memcpy(customBuffer + offset, &vec, sizeof(float) * 4);
-                offset += sizeof(float) * 4;
-            }
-        }
-
-        std::map<std::string, VROMatrix4f> mat4s = _material.getShaderUniformMat4s();
-        for (const std::string &name : _customLayout.mat4s) {
-            VROMatrix4f val;
-            if (mat4s.count(name)) val = mat4s[name];
-            if (offset + sizeof(float) * 16 <= 1024) {
-                memcpy(customBuffer + offset, val.getArray(), sizeof(float) * 16);
-                offset += sizeof(float) * 16;
-            }
-        }
+    // Bound even without modifiers, because every shader function declares them.
+    float modifierUniforms[VROMetalShaderTranslator::kUniformSlots * 4] = {};
+    if (_modifierTranslator) {
+        _modifierTranslator->writeUniforms(modifierUniforms, &geometry, &_material);
     }
-
-    return *_materialUniformsBuffer;
+    [encoder setVertexBytes:modifierUniforms length:sizeof(modifierUniforms) atIndex:3];
+    [encoder setFragmentBytes:modifierUniforms length:sizeof(modifierUniforms) atIndex:3];
 }
 
 void VROMaterialSubstrateMetal::updateSortKey(VROSortKey &key, const std::vector<std::shared_ptr<VROLight>> &lights,
@@ -588,16 +528,15 @@ bool VROMaterialSubstrateMetal::bindShader(int lightsHash,
                                            const std::vector<std::shared_ptr<VROLight>> &lights,
                                            const VRORenderContext &context,
                                            std::shared_ptr<VRODriver> &driver) {
-    // In Metal, pipeline state is bound by the geometry substrate, not the material substrate.
-    // However, we need to bind the lighting uniforms here, similar to OpenGL.
-    // This is the CRITICAL FIX: bindLights was defined but never called!
+    // The pipeline state is set by the geometry substrate, which knows the target. The lights
+    // stay bound for every draw that follows with this material.
     bindLights(lightsHash, lights, context, driver);
     return true;
 }
 
 void VROMaterialSubstrateMetal::bindProperties(std::shared_ptr<VRODriver> &driver) {
-    // In Metal, material properties are bound via bindMaterialUniforms in the geometry substrate
-    // This is called from VROGeometrySubstrateMetal::renderMaterial
+    // Material uniforms depend on the node's opacity, so VROGeometrySubstrateMetal sets them
+    // with each draw, through bindMaterialUniforms.
 }
 
 void VROMaterialSubstrateMetal::bindGeometry(float opacity, const VROGeometry &geometry) {
@@ -612,12 +551,9 @@ void VROMaterialSubstrateMetal::bindView(VROMatrix4f modelMatrix, VROMatrix4f vi
 }
 
 void VROMaterialSubstrateMetal::updateTextures() {
-    // Textures are managed through the _textures vector and updated when materials change
-}
-
-void VROMaterialSubstrateMetal::bindShader() {
-    // Legacy method kept for compatibility
-    // The virtual bindShader(int lightsHash, ...) should be used instead
+    // A visual had its texture swapped. The shaders stay the same unless the texture's
+    // type changed, so this is only a new list of textures.
+    loadLightingModel(_material);
 }
 
 // 1x1 placeholders for the IBL slots, bound whenever the scene has no lighting
@@ -689,24 +625,30 @@ void VROMaterialSubstrateMetal::bindLights(int lightsHash,
     VRODriverMetal &metal = (VRODriverMetal &)(*driver.get());
     id <MTLRenderCommandEncoder> renderEncoder = metal.getActiveEncoder();
 
-    VROEyeType eyeType = context.getEyeType();
-    int frame = context.getFrame();
+    if (!renderEncoder) {
+        return;
+    }
 
-    VROSceneLightingUniforms *uniforms = (VROSceneLightingUniforms *)_lightingUniformsBuffer->getWritableContents(eyeType,
-                                                                                                                  frame);
-    uniforms->num_lights = 0;
+    VROSceneLightingUniforms values = {};
+    VROSceneLightingUniforms *uniforms = &values;
     VROVector3f ambientLight;
     
     for (const std::shared_ptr<VROLight> &light : lights) {
-        if (light->getType() == VROLightType::Ambient) {
-            ambientLight += light->getColor();
+        // As VROLightingUBO gives them to the GL shaders.
+        VROVector3f color = light->getColor();
+        if (driver->isLinearRenderingEnabled()) {
+            color = VROMathConvertSRGBToLinearColor(color);
         }
-        else {
+        color = color * light->getColorFromTemperature();
+        if (light->getType() == VROLightType::Ambient) {
+            ambientLight += color.scale(light->getIntensity() / 1000.0);
+        }
+        else if (uniforms->num_lights < kMaxLights) {
             VROLightUniforms &light_uniforms = uniforms->lights[uniforms->num_lights];
             light_uniforms.type = (int) light->getType();
-            light_uniforms.color = toVectorFloat3(light->getColor());
+            light_uniforms.color = toVectorFloat3(color);
             light_uniforms.position = toVectorFloat3(light->getTransformedPosition());
-            light_uniforms.direction = toVectorFloat3(light->getDirection());
+            light_uniforms.direction = toVectorFloat3(light->getTransformedDirection());
             light_uniforms.attenuation_start_distance = light->getAttenuationStartDistance();
             light_uniforms.attenuation_end_distance = light->getAttenuationEndDistance();
             light_uniforms.attenuation_falloff_exp = light->getAttenuationFalloffExponent();
@@ -717,8 +659,10 @@ void VROMaterialSubstrateMetal::bindLights(int lightsHash,
 
             // Shadowing. VROShadowPreprocess assigns each shadow-casting light a slice
             // of the shadow map array and leaves the index at -1 otherwise, which is what
-            // the shader tests before sampling.
-            light_uniforms.shadow_map_index = light->getShadowMapIndex();
+            // the shader tests before sampling. The light keeps its index when shadows are
+            // turned off, so that alone does not mean that there is a map.
+            const bool isShadowed = context.getShadowMap() && _material.getReceivesShadows();
+            light_uniforms.shadow_map_index = isShadowed ? light->getShadowMapIndex() : -1;
             light_uniforms.shadow_bias      = light->getShadowBias();
             light_uniforms.shadow_opacity   = light->getShadowOpacity();
             uniforms->shadow_view_matrices[uniforms->num_lights] =
@@ -784,18 +728,16 @@ void VROMaterialSubstrateMetal::bindLights(int lightsHash,
         [renderEncoder setFragmentTexture:brdfTexture        atIndex:7];
     }
 
-    [renderEncoder setVertexBuffer:_lightingUniformsBuffer->getMTLBuffer(eyeType)
-                            offset:_lightingUniformsBuffer->getWriteOffset(frame)
-                           atIndex:4];
-    [renderEncoder setFragmentBuffer:_lightingUniformsBuffer->getMTLBuffer(eyeType)
-                              offset:_lightingUniformsBuffer->getWriteOffset(frame)
-                             atIndex:4];
+    // Copied into the command buffer: one material can be drawn under different lights in
+    // the same frame.
+    [renderEncoder setVertexBytes:&values length:sizeof(values) atIndex:4];
+    [renderEncoder setFragmentBytes:&values length:sizeof(values) atIndex:4];
 }
 
 uint32_t VROMaterialSubstrateMetal::hashTextures(const std::vector<std::shared_ptr<VROTexture>> &textures) const {
     uint32_t h = 0;
     for (const std::shared_ptr<VROTexture> &texture : textures) {
-        h = 31 * h + texture->getTextureId();
+        h = 31 * h + (texture ? texture->getTextureId() : 0);
     }
     return h;
 }

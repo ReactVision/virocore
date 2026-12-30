@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.4.1)
+cmake_minimum_required(VERSION 3.22.1)
 
 # Due to some changes, we need to increase the recursion depth to 1024:
 # https://github.com/jeremyong/Selene/issues/167#issuecomment-267751122
@@ -12,7 +12,91 @@ set(VIRO_RENDERER_SRC     ${CMAKE_SOURCE_DIR}/../../ViroRenderer)
 set(VIRO_CAPI_SRC         ${CMAKE_SOURCE_DIR}/../../ViroRenderer/capi)
 set(VIRO_ANDROID_SRC      ${CMAKE_SOURCE_DIR}/../sharedCode/src/main/cpp)
 
+# Optional production Eskiu geometry backend. C++ stays the default and
+# builds without Eskiu unless explicitly enabled. Quest/PICO arm64 and x86_64
+# Android targets are supported by Eskiu 0.14.0's native LLVM backends.
+option(VIRO_ENABLE_ESKIU_GEOMETRY "Compile the Eskiu geometry backend into viro_renderer" OFF)
+set(VIRO_ESKIU_GEOMETRY_OBJECT "")
+if(VIRO_ENABLE_ESKIU_GEOMETRY)
+    find_program(ESKIUC_EXECUTABLE NAMES eskiuc REQUIRED)
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        set(VIRO_ESKIU_TARGET_TRIPLE "aarch64-linux-android")
+    elseif(ANDROID_ABI STREQUAL "x86_64")
+        set(VIRO_ESKIU_TARGET_TRIPLE "x86_64-linux-android")
+    else()
+        message(FATAL_ERROR "VIRO_ENABLE_ESKIU_GEOMETRY supports arm64-v8a and x86_64; got ${ANDROID_ABI}")
+    endif()
+    set(VIRO_ESKIU_GEOMETRY_OBJECT
+        "${CMAKE_CURRENT_BINARY_DIR}/eskiu/geometry_${ANDROID_ABI}.o")
+    add_custom_command(
+        OUTPUT "${VIRO_ESKIU_GEOMETRY_OBJECT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/eskiu"
+        COMMAND ${ESKIUC_EXECUTABLE}
+                "${CMAKE_SOURCE_DIR}/../../experimental/eskiu/VROEngineGeometryEskiu.esk"
+                -c -O2 --target "${VIRO_ESKIU_TARGET_TRIPLE}" --reloc pic
+                -o "${VIRO_ESKIU_GEOMETRY_OBJECT}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/../../experimental/eskiu/VROEngineGeometryEskiu.esk"
+        VERBATIM)
+    set_source_files_properties("${VIRO_ESKIU_GEOMETRY_OBJECT}"
+        PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+endif()
+
+# Optional production Eskiu accessor backend. C++ stays the default and
+# builds without Eskiu unless explicitly enabled. Quest/PICO arm64 and x86_64
+# Android targets are supported by Eskiu 0.14.0's native LLVM backends.
+option(VIRO_ENABLE_ESKIU_ACCESSOR "Compile the Eskiu accessor backend into viro_renderer" OFF)
+set(VIRO_ESKIU_ACCESSOR_OBJECT "")
+if(VIRO_ENABLE_ESKIU_ACCESSOR)
+    find_program(ESKIUC_EXECUTABLE NAMES eskiuc REQUIRED)
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        set(VIRO_ESKIU_ACCESSOR_TARGET_TRIPLE "aarch64-linux-android")
+    elseif(ANDROID_ABI STREQUAL "x86_64")
+        set(VIRO_ESKIU_ACCESSOR_TARGET_TRIPLE "x86_64-linux-android")
+    else()
+        message(FATAL_ERROR "VIRO_ENABLE_ESKIU_ACCESSOR supports arm64-v8a and x86_64; got ${ANDROID_ABI}")
+    endif()
+    set(VIRO_ESKIU_ACCESSOR_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/eskiu/accessor_${ANDROID_ABI}.o")
+    add_custom_command(
+        OUTPUT "${VIRO_ESKIU_ACCESSOR_OBJECT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/eskiu"
+        COMMAND ${ESKIUC_EXECUTABLE}
+                "${CMAKE_SOURCE_DIR}/../../experimental/eskiu/VROEngineAccessorEskiu.esk"
+                -c -O2 --target "${VIRO_ESKIU_ACCESSOR_TARGET_TRIPLE}" --reloc pic
+                -o "${VIRO_ESKIU_ACCESSOR_OBJECT}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/../../experimental/eskiu/VROEngineAccessorEskiu.esk"
+        VERBATIM)
+    set_source_files_properties("${VIRO_ESKIU_ACCESSOR_OBJECT}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+endif()
+
+# Optional production Eskiu spatial backend. C++ stays the default and
+# builds without Eskiu unless explicitly enabled. Quest/PICO arm64 and x86_64
+# Android targets are supported by Eskiu 0.14.0's native LLVM backends.
+option(VIRO_ENABLE_ESKIU_SPATIAL "Compile the Eskiu spatial backend into viro_renderer" OFF)
+set(VIRO_ESKIU_SPATIAL_OBJECT "")
+if(VIRO_ENABLE_ESKIU_SPATIAL)
+    find_program(ESKIUC_EXECUTABLE NAMES eskiuc REQUIRED)
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        set(VIRO_ESKIU_SPATIAL_TARGET_TRIPLE "aarch64-linux-android")
+    elseif(ANDROID_ABI STREQUAL "x86_64")
+        set(VIRO_ESKIU_SPATIAL_TARGET_TRIPLE "x86_64-linux-android")
+    else()
+        message(FATAL_ERROR "VIRO_ENABLE_ESKIU_SPATIAL supports arm64-v8a and x86_64; got ${ANDROID_ABI}")
+    endif()
+    set(VIRO_ESKIU_SPATIAL_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/eskiu/spatial_${ANDROID_ABI}.o")
+    add_custom_command(
+        OUTPUT "${VIRO_ESKIU_SPATIAL_OBJECT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/eskiu"
+        COMMAND ${ESKIUC_EXECUTABLE}
+                "${CMAKE_SOURCE_DIR}/../../experimental/eskiu/VROEngineSpatialEskiu.esk"
+                -c -O2 --target "${VIRO_ESKIU_SPATIAL_TARGET_TRIPLE}" --reloc pic
+                -o "${VIRO_ESKIU_SPATIAL_OBJECT}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/../../experimental/eskiu/VROEngineSpatialEskiu.esk"
+        VERBATIM)
+    set_source_files_properties("${VIRO_ESKIU_SPATIAL_OBJECT}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+endif()
+
 include_directories(${VIRO_RENDERER_SRC}
+                    ${VIRO_RENDERER_SRC}/extension
                     ${VIRO_CAPI_SRC}
                     ${VIRO_ANDROID_SRC}
                     ${VIRO_ANDROID_SRC}/jni
@@ -58,7 +142,12 @@ add_library( # Sets the name of the library.
              # superseded by the OpenXR (Quest) path. Excluding it drops the libvrapi.so
              # dependency, which was not 16 KB-page compliant (see viro#491).
              ${VIRO_ANDROID_SRC}/VROSceneRendererOpenXR.cpp
+             ${VIRO_ANDROID_SRC}/VROOpenXRPanelCompositor.cpp
+             ${VIRO_ANDROID_SRC}/VROOpenXRRivePanelProducer.cpp
+             ${VIRO_ANDROID_SRC}/VROOpenXRRivePanelFallback.cpp
+             ${VIRO_ANDROID_SRC}/VRORivePanel.cpp
              ${VIRO_ANDROID_SRC}/VROHandOcclusionOpenXR.cpp
+             ${VIRO_ANDROID_SRC}/VROHandJointsOpenXR.cpp
              ${VIRO_ANDROID_SRC}/VROHandUpdateOpenXR.cpp
              ${VIRO_ANDROID_SRC}/VROARSessionOpenXR.cpp
              ${VIRO_ANDROID_SRC}/VROARSessionOpenXRSharedFrame.cpp
@@ -72,11 +161,16 @@ add_library( # Sets the name of the library.
              ${VIRO_ANDROID_SRC}/VROAVPlayer.cpp
              ${VIRO_ANDROID_SRC}/VROVideoTextureAVP.cpp
              ${VIRO_ANDROID_SRC}/VROCameraTextureAndroid.cpp
+             ${VIRO_ANDROID_SRC}/VROExternalSurfaceTextureImpl.cpp
+             ${VIRO_ANDROID_SRC}/VROAHardwareBufferImage.cpp
+             ${VIRO_ANDROID_SRC}/ExternalSurfaceTexture_JNI.cpp
              ${VIRO_ANDROID_SRC}/VROTypefaceAndroid.cpp
              ${VIRO_ANDROID_SRC}/VROInputControllerDaydream.cpp
              ${VIRO_ANDROID_SRC}/VROInputControllerCardboard.cpp
              # VROInputControllerOVR.cpp deprecated in 2.57.3 (VrApi path removed).
              ${VIRO_ANDROID_SRC}/VROInputControllerOpenXR.cpp
+             ${VIRO_ANDROID_SRC}/VROOpenXRRenderModel.cpp
+             ${VIRO_ANDROID_SRC}/VROOpenXRPlatformAndroid.cpp
              ${VIRO_ANDROID_SRC}/VROAVRecorderAndroid.cpp
              ${VIRO_ANDROID_SRC}/VROTextureReader.cpp
              ${VIRO_ANDROID_SRC}/VROAndroidViewTexture.cpp
@@ -162,6 +256,7 @@ add_library( # Sets the name of the library.
              ${VIRO_RENDERER_SRC}/VROPlatformUtil.cpp
              ${VIRO_RENDERER_SRC}/VROFBXLoader.cpp
              ${VIRO_RENDERER_SRC}/VROGLTFLoader.cpp
+             ${VIRO_RENDERER_SRC}/VROKTX2Texture.cpp
              ${VIRO_RENDERER_SRC}/VROModelIOUtil.cpp
              ${VIRO_RENDERER_SRC}/VROOBJLoader.cpp
              ${VIRO_RENDERER_SRC}/VROHDRLoader.cpp
@@ -188,6 +283,22 @@ add_library( # Sets the name of the library.
              ${VIRO_RENDERER_SRC}/VROGeometry.cpp
              ${VIRO_RENDERER_SRC}/VROGeometryElement.cpp
              ${VIRO_RENDERER_SRC}/VROGeometrySource.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineContract.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineBackendSelector.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineMetrics.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineSubsystemMetrics.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineSpatialABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineSpatialBackend.cpp
+             ${VIRO_ESKIU_SPATIAL_OBJECT}
+             ${VIRO_RENDERER_SRC}/extension/VROEngineSurfaceABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineMediaABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineGeometryABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineGeometryBackend.cpp
+             ${VIRO_ESKIU_GEOMETRY_OBJECT}
+             ${VIRO_RENDERER_SRC}/extension/VROEngineWorldMeshABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineAccessorABI.cpp
+             ${VIRO_RENDERER_SRC}/extension/VROEngineAccessorBackend.cpp
+             ${VIRO_ESKIU_ACCESSOR_OBJECT}
              ${VIRO_RENDERER_SRC}/VRODynamicGeometry.cpp
              ${VIRO_RENDERER_SRC}/VRODynamicMeshNode.cpp
              ${VIRO_RENDERER_SRC}/VROInputState.cpp
@@ -291,6 +402,9 @@ add_library( # Sets the name of the library.
              ${VIRO_RENDERER_SRC}/VROBox.cpp
              ${VIRO_RENDERER_SRC}/VROSkybox.cpp
              ${VIRO_RENDERER_SRC}/VROSurface.cpp
+             ${VIRO_RENDERER_SRC}/VROExternalSurfaceTexture.cpp
+             ${VIRO_RENDERER_SRC}/VRONitroCanvasLookup.cpp
+             ${VIRO_RENDERER_SRC}/VRONitroCanvasSource.cpp
              ${VIRO_RENDERER_SRC}/VROPolygon.cpp
              ${VIRO_RENDERER_SRC}/VROTorusKnot.cpp
              ${VIRO_RENDERER_SRC}/VROShapeUtils.cpp
@@ -350,6 +464,7 @@ add_library( # Sets the name of the library.
 
              # Android JNI
              ${VIRO_ANDROID_SRC}/jni/VRORenderer_JNI.cpp
+             ${VIRO_ANDROID_SRC}/jni/RiveCompositorPanel_JNI.cpp
              ${VIRO_ANDROID_SRC}/jni/MediaRecorder_JNI.cpp
              ${VIRO_ANDROID_SRC}/jni/VROVirtualController_JNI.cpp
              ${VIRO_ANDROID_SRC}/jni/VROGameLoop_JNI.cpp
@@ -394,6 +509,10 @@ add_library( # Sets the name of the library.
              ${VIRO_RENDERER_SRC}/VROObjectRecognitionTest.cpp
              ${VIRO_RENDERER_SRC}/VROBodyMesherTest.cpp
              )
+
+# Basis Universal KTX2 transcoder for glTF KHR_texture_basisu (static, hidden
+# symbols). Linking it defines VRO_HAS_BASISU=1 for viro_renderer.
+add_subdirectory(${VIRO_RENDERER_SRC}/basisu ${CMAKE_CURRENT_BINARY_DIR}/basisu)
 
 # Add pre-built libraries
 add_library( lib-gvr
@@ -522,6 +641,7 @@ target_link_libraries( # Specifies the target library.
                        ${lib-GLESv3}
 
                        atomic
+                       dl
                        lib-gvr
                        lib-gvr-audio
                        lib-freetype
@@ -535,6 +655,40 @@ target_link_libraries( # Specifies the target library.
                        ${OPENXR_LINK_LIB}
 
                        cpufeatures
+                       viro_basisu
                        ${lib-z}
                        "-Wl,-z,max-page-size=16384"
         )
+
+# Some JNI sources include openxr_platform.h before VROSceneRendererOpenXR.h.
+# Enable the camera timestamp extension on the first include in every source.
+target_compile_definitions(viro_renderer PRIVATE XR_USE_TIMESPEC)
+
+# rive-runtime, linked statically with hidden symbols (arm64-v8a only). See
+# docs/RIVE_RUNTIME.md and android/rive/ViroRive.cmake.
+# VRORivePanel's own sources use C++17 (std::variant); the rest of viro_renderer is C++14
+# (cppFlags in viroreact/build.gradle; the later flag wins). Its public header stays C++14.
+set_source_files_properties(
+    ${VIRO_ANDROID_SRC}/VRORivePanel.cpp
+    ${VIRO_ANDROID_SRC}/VRORivePanelEGL.cpp
+    ${VIRO_ANDROID_SRC}/VRORivePanelGeometry.cpp
+    ${VIRO_ANDROID_SRC}/VRORivePanelRing.cpp
+    PROPERTIES COMPILE_OPTIONS "-std=c++17")
+option(VIRO_WITH_RIVE "Link rive-runtime statically into viro_renderer" ON)
+if(VIRO_WITH_RIVE)
+    include(${CMAKE_SOURCE_DIR}/../rive/ViroRive.cmake)
+else()
+    target_compile_definitions(viro_renderer PRIVATE VRO_HAS_RIVE_RUNTIME=0)
+endif()
+
+if(VIRO_ENABLE_ESKIU_GEOMETRY)
+    target_compile_definitions(viro_renderer PRIVATE VRO_ENGINE_ESKIU_GEOMETRY_AVAILABLE=1)
+endif()
+
+if(VIRO_ENABLE_ESKIU_ACCESSOR)
+    target_compile_definitions(viro_renderer PRIVATE VRO_ENGINE_ESKIU_ACCESSOR_AVAILABLE=1)
+endif()
+
+if(VIRO_ENABLE_ESKIU_SPATIAL)
+    target_compile_definitions(viro_renderer PRIVATE VRO_ENGINE_ESKIU_SPATIAL_AVAILABLE=1)
+endif()

@@ -1,33 +1,30 @@
 buildscript {
-    ext.kotlin_version = '1.8.21'
     repositories {
-        mavenCentral()
+        mavenCentral {
+            // The Android Gradle plugin and com.android.tools artifacts are served by Google.
+            content { excludeGroupByRegex 'com[.]android[.]tools([.].*)?' }
+        }
         google()
     }
     dependencies {
-        classpath 'com.android.tools.build:gradle:8.2.0'
-        classpath 'com.github.dcendents:android-maven-gradle-plugin:2.1'
-        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.0"
+        classpath 'com.android.tools.build:gradle:9.5.3'
     }
 }
 
 allprojects {
     group = 'com.viroCommunity'
-    version = getTagVersion()
+    // A shallow checkout may have no tags, or only an older upstream release.
+    version = rootProject.file('../VERSION').text.trim()
     repositories {
         mavenCentral()
         google()
         maven { url 'https://jitpack.io' }
-        // OpenXR loader — downloaded from Khronos GitHub releases (not on Maven Central)
+        // OpenXR loader: a byte-identical copy of the Maven Central artifact.
+        // Listed after mavenCentral(), so it is consulted only if Central lacks it.
         maven { url "${rootProject.projectDir}/openxr_sdk/maven" }
     }
 }
 
 task clean(type: Delete) {
     delete rootProject.buildDir
-}
-
-static def getTagVersion() {
-    def process = "git describe --tags".execute()
-    return process.text.toString().trim()
 }

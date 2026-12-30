@@ -1,0 +1,276 @@
+{
+  "schemaVersion": 1,
+  "status": "phase-3-repository-complete-promotion-gated",
+  "backendPolicy": {
+    "referenceBackend": "cpp",
+    "binaryBoundary": "language-neutral",
+    "crossRuntimeOwnership": "explicit-only",
+    "eskiuAbiScaffoldAllowed": true,
+    "productionMigrationRequiresNativeMcp": true,
+    "eskiuShadowBackendsAllowed": true
+  },
+  "modules": [
+    {
+      "module": "VROSceneRendererOpenXR",
+      "domain": [
+        "runtime",
+        "frames",
+        "spatial"
+      ],
+      "risk": "high",
+      "measure": [
+        "frame-time",
+        "allocations"
+      ],
+      "eskiuEligibility": "after-verification",
+      "status": "contract-and-semantic-conformance-ready-native-mcp-device-benchmark-gated"
+    },
+    {
+      "module": "VROInputControllerBase",
+      "domain": [
+        "input",
+        "frames"
+      ],
+      "risk": "high",
+      "measure": [
+        "input-latency",
+        "allocations"
+      ],
+      "eskiuEligibility": "strong-candidate-after-verification",
+      "status": "input-abi-cpp-reference-eskiu-shadow-parity-green"
+    },
+    {
+      "module": "VROInputControllerOpenXR",
+      "domain": [
+        "input",
+        "frames"
+      ],
+      "risk": "high",
+      "measure": [
+        "input-latency",
+        "sample-throughput"
+      ],
+      "eskiuEligibility": "strong-candidate-after-verification",
+      "status": "input-abi-cpp-reference-eskiu-shadow-parity-green"
+    },
+    {
+      "module": "VRODynamicGeometry",
+      "domain": [
+        "geometry",
+        "buffers"
+      ],
+      "risk": "medium-high",
+      "measure": [
+        "transient-bytes",
+        "gpu-upload-bytes",
+        "frame-time"
+      ],
+      "eskiuEligibility": "strong-candidate-after-verification",
+      "status": "geometry-abi-cpp-vs-eskiu-differential-pilot-green"
+    },
+    {
+      "module": "world-mesh-processing",
+      "domain": [
+        "geometry",
+        "spatial",
+        "buffers"
+      ],
+      "risk": "high",
+      "measure": [
+        "peak-memory",
+        "update-time",
+        "allocations"
+      ],
+      "eskiuEligibility": "strong-candidate-after-verification",
+      "status": "world-mesh-abi-and-payload-metrics-ready"
+    },
+    {
+      "module": "camera-frame-path",
+      "domain": [
+        "media",
+        "surfaces",
+        "buffers"
+      ],
+      "risk": "high",
+      "measure": [
+        "copy-count",
+        "peak-memory",
+        "latency"
+      ],
+      "eskiuEligibility": "strong-candidate-after-verification",
+      "status": "media-frame-abi-and-copy-metrics-ready"
+    },
+    {
+      "module": "external-panel-surfaces",
+      "domain": [
+        "surfaces",
+        "resources"
+      ],
+      "risk": "medium-high",
+      "measure": [
+        "copy-count",
+        "gpu-upload-bytes",
+        "frame-time"
+      ],
+      "eskiuEligibility": "candidate-after-verification",
+      "status": "surface-abi-ready-react-panel-adapters-landed"
+    },
+    {
+      "module": "VROGLTFLoader",
+      "domain": [
+        "resources",
+        "buffers",
+        "geometry"
+      ],
+      "risk": "high",
+      "measure": [
+        "peak-load-memory",
+        "copies",
+        "load-time"
+      ],
+      "eskiuEligibility": "promotion-candidate-after-device-evidence",
+      "status": "transient-memory-instrumentation-accessor-abi-cpp-adapter-eskiu-shadow-parity-green"
+    },
+    {
+      "module": "VROImagePostProcess*",
+      "domain": [
+        "surfaces",
+        "buffers"
+      ],
+      "risk": "medium",
+      "measure": [
+        "scratch-memory",
+        "frame-time"
+      ],
+      "eskiuEligibility": "profile-first",
+      "status": "named-profile-gate-ready"
+    },
+    {
+      "module": "VROPhysicsWorld",
+      "domain": [
+        "buffers",
+        "resources"
+      ],
+      "risk": "high",
+      "measure": [
+        "allocations",
+        "frame-time"
+      ],
+      "eskiuEligibility": "profile-first",
+      "status": "named-profile-gate-ready"
+    },
+    {
+      "module": "VROParticleEmitter",
+      "domain": [
+        "buffers",
+        "resources"
+      ],
+      "risk": "medium",
+      "measure": [
+        "allocations",
+        "frame-time"
+      ],
+      "eskiuEligibility": "profile-first",
+      "status": "named-profile-gate-ready"
+    },
+    {
+      "module": "wasm-tracking-renderer",
+      "domain": [
+        "runtime",
+        "frames",
+        "spatial",
+        "buffers"
+      ],
+      "risk": "high",
+      "measure": [
+        "wasm-heap",
+        "frame-time",
+        "copies"
+      ],
+      "eskiuEligibility": "strong-candidate-after-verification",
+      "status": "wasm-object-link-proven-production-renderer-integration-gated"
+    }
+  ],
+  "requiredGates": [
+    "eskiu-v0.14.0-abi-smoke",
+    "platform-target-readiness",
+    "official-viro-mcp-audit",
+    "reactviro-find-native-bridge-map",
+    "reactvision-platform-native-mcp-audit-per-production-module",
+    "ownership-threading-contract",
+    "cpp-reference-conformance",
+    "before-after-benchmark"
+  ],
+  "toolchain": {
+    "repository": "eskiu-lang/eskiu",
+    "version": "v0.14.0",
+    "compiler": "eskiuc",
+    "sourceExtension": ".esk",
+    "llvm": "21+",
+    "abi": "platform-native-c",
+    "objectEmission": true,
+    "noGarbageCollector": true,
+    "cInterop": "extern-and-native-symbols",
+    "upstreamRoadmapAtV0_9_2": {
+      "aarch64LinuxAndroidListedComplete": false,
+      "jniSharedLibraryListedComplete": false,
+      "gradleNdkPackagingListedComplete": false
+    },
+    "forkValidation": {
+      "aarch64LinuxAndroidObject": true,
+      "jniSharedLibrary": true,
+      "gradleAarPackaging": true,
+      "alignment16Kb": true,
+      "wasmObjectLink": true,
+      "appleObjectTargets": true
+    }
+  },
+  "platformReadiness": {
+    "hostMacosArm64": "abi-pilot-ready",
+    "hostLinuxX64Arm64": "abi-pilot-ready",
+    "iosVisionos": "object-target-proven-runtime-device-validation-required",
+    "androidNdk": "object-jni-gradle-aar-16kb-proven-device-runtime-validation-required",
+    "questPico": "android-toolchain-ready-openxr-production-swap-not-yet-approved",
+    "webWasm": "object-link-proven-renderer-integration-required"
+  },
+  "validation": {
+    "hostCAbi": "proven",
+    "appleObjectTargets": "proven",
+    "androidAarch64Object": "proven",
+    "androidJniSharedLibrary": "proven",
+    "androidGradleAarPackaging": "proven",
+    "android16KbAlignment": "proven",
+    "wasmObjectAndLink": "proven",
+    "portableXrSemantics": "proven",
+    "geometryCppVsEskiuDifferential": "proven",
+    "inputEskiuShadowParity": "proven",
+    "cppReferenceBenchmarkHarness": "proven",
+    "namedSubsystemMetrics": "proven",
+    "accessorCppReference": "proven",
+    "accessorEskiuShadowParity": "proven",
+    "gltfCppContractAdapter": "landed"
+  },
+  "gateStatus": {
+    "eskiu-v0.14.0-abi-smoke": "green-local-macos-arm64-ci-pending",
+    "platform-target-readiness": "green-for-build-probes",
+    "official-viro-mcp-audit": "public-api-audit-done-native-platform-mcp-not-connected-in-session",
+    "reactviro-find-native-bridge-map": "required-per-production-swap",
+    "reactvision-platform-native-mcp-audit-per-production-module": "required-per-production-swap",
+    "ownership-threading-contract": "green",
+    "cpp-reference-conformance": "green",
+    "before-after-benchmark": "harness-green-results-required-per-production-swap"
+  },
+  "productionSwapPolicy": {
+    "allowedNow": false,
+    "reason": "Repository-side ABI, shadow, adapters, metrics, selection and target build probes are complete. Domain promotion still requires native-MCP mapping, same-device A/B evidence, parity, soak and rollback.",
+    "firstCandidates": [
+      "bounded input/pose storage after atomic SPSC parity",
+      "dynamic geometry buffer preparation after device A/B",
+      "world-mesh chunk processing after device A/B"
+    ]
+  },
+  "repositoryProgram": {
+    "status": "complete",
+    "completedAtPhase": "phase-3"
+  }
+}

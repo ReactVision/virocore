@@ -42,7 +42,7 @@ class VRODriver;
 /*
  Metal equivalent of VROParticleUBO. Holds per-particle transforms at vertex
  buffer index 7 and per-particle colors at fragment buffer index 7. Both are
- shared MTLBuffers updated each frame.
+ written when a draw is encoded.
 
  Buffer layout:
    vertex   buffer(7): float4x4[kMaxParticlesPerUBO]   — world transforms
@@ -61,15 +61,14 @@ public:
     int  bindDrawData(int drawCallIndex) override;
     VROBoundingBox getInstancedBoundingBox() override;
 
-    // Copy latest particle data from the emitter into the MTLBuffers.
+    // Keep the emitter's latest particles for the draws that follow.
     void update(std::vector<VROParticle> &particles, VROBoundingBox &box);
 
     // Must be called before bindDrawData so the buffers can be bound to the encoder.
     void setEncoder(id<MTLRenderCommandEncoder> encoder) { _encoder = encoder; }
 
 private:
-    id<MTLBuffer> _vertexBuffer;    // kMaxParticlesPerUBO × float4x4
-    id<MTLBuffer> _fragmentBuffer;  // kMaxParticlesPerUBO × float4
+    id<MTLDevice> _device;
 
     // Not retained — valid only during a single draw call.
     __unsafe_unretained id<MTLRenderCommandEncoder> _encoder;

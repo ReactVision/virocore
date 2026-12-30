@@ -174,6 +174,12 @@ public class AnimatedTexture extends Texture {
      * @hide
      */
     public void onSourceLoaded(boolean success, String error){
+        // The owning view may be torn down while the source load is still in
+        // flight; dispose() zeroes mNativeRef and dereferencing it crashes.
+        if (mNativeRef == 0) {
+            return;
+        }
+
         mReady = success;
 
         mWidth = nativeGetTextureWidth(mNativeRef);

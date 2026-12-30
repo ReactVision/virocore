@@ -13,19 +13,6 @@
 
 static constexpr XrTime kSendIntervalNs = (XrTime) (1e9 / VROHandUpdateOpenXR::kRate);
 
-void VROHandJointsFrame::setHand(int hand, const XrHandJointLocationEXT *locations) {
-    float *out = joints[hand];
-    for (int j = 0; j < kJointCount; ++j) {
-        const XrHandJointLocationEXT &location = locations[XR_HAND_JOINT_WRIST_EXT + j];
-        out[0] = location.pose.position.x;
-        out[1] = location.pose.position.y;
-        out[2] = location.pose.position.z;
-        out[3] = location.radius;
-        out += kFloatsPerJoint;
-    }
-    tracked[hand] = true;
-}
-
 void VROHandUpdateOpenXR::onFrame(const VROHandJointsFrame &frame, XrTime time) {
     if (!_enabled.load()) {
         _wasEnabled = false;

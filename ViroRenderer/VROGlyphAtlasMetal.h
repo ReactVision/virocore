@@ -38,6 +38,7 @@
 
 #include "VROGlyphAtlas.h"
 #include <stdint.h>
+#include <vector>
 
 #if defined(__OBJC__)
 #include <Metal/Metal.h>
@@ -59,11 +60,8 @@ public:
 
 private:
 
-    /*
-     Luminance + alpha pairs, CPU side. Luminance is always 255 so the text colour comes
-     entirely from the material's diffuse colour; alpha carries the glyph coverage.
-     */
-    uint8_t *_luminanceAlphaBitmap;
+    // RGBA texels, CPU side.
+    std::vector<uint8_t> _bitmap;
 
 #if defined(__OBJC__)
     id <MTLTexture> _texture2D;

@@ -6,13 +6,19 @@
 # Usage:
 #   cd virocore/ios
 #   ./build_visionos.sh [Debug|Release]   (default: Release)
+#
+# Environment:
+#   VIRO_ROOT        the viro checkout to write to (default: ../../viro)
+#   VIRO_WITH_RIVE   1 (default) puts VRORiveContent and the Rive runtime in the framework,
+#                    building the runtime first if it is missing; 0 leaves both out
 
 set -euo pipefail
 
 CONFIGURATION="${1:-Release}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VIRO_ROOT="$(cd "$REPO_ROOT/../viro" && pwd)"
+VIRO_ROOT="$(cd "${VIRO_ROOT:-$REPO_ROOT/../viro}" && pwd)"
+VIRO_WITH_RIVE="${VIRO_WITH_RIVE:-1}"
 
 PROJ="$SCRIPT_DIR/ViroRenderer.xcodeproj"
 BUILD_DIR="$SCRIPT_DIR/build"
@@ -24,6 +30,14 @@ echo "Configuration : $CONFIGURATION"
 echo "Output        : $XCFW_OUT"
 echo ""
 
+if [ "$VIRO_WITH_RIVE" = 1 ]; then
+  for target in visionos-device visionos-simulator; do
+    if [ ! -f "$REPO_ROOT/apple/rive/out/$target/libviro_rive_runtime.a" ]; then
+      "$REPO_ROOT/scripts/build-rive-runtime-apple.sh" "$target"
+    fi
+  done
+fi
+
 # ── 1. Build device slice (arm64, xros) ──────────────────────────────────────
 echo "--- Building xros (device) ---"
 xcodebuild \
@@ -32,6 +46,7 @@ xcodebuild \
   -sdk xros \
   -configuration "$CONFIGURATION" \
   CONFIGURATION_BUILD_DIR="$BUILD_DIR/$CONFIGURATION-xros" \
+  VIRO_WITH_RIVE="$VIRO_WITH_RIVE" \
   build
 
 # ── 2. Build simulator slice (arm64 + x86_64, xrsimulator) ──────────────────
@@ -42,6 +57,7 @@ xcodebuild \
   -sdk xrsimulator \
   -configuration "$CONFIGURATION" \
   CONFIGURATION_BUILD_DIR="$BUILD_DIR/$CONFIGURATION-xrsimulator" \
+  VIRO_WITH_RIVE="$VIRO_WITH_RIVE" \
   build
 
 # ── 3. Stage public headers ───────────────────────────────────────────────────
@@ -200,7 +216,7 @@ VENDORED_LIBS=(
 )
 
 merge_vendored() {
-  local slice="$1" sdkdir="$2"
+  local slice="$1" sdkdir="$2" rive_target="$3"
   local inputs=( "$BUILD_DIR/$sdkdir/libViroKitVisionOS.a" )
   local missing=()
 
@@ -215,14 +231,18 @@ merge_vendored() {
     fi
   done
 
+  if [ "$VIRO_WITH_RIVE" = 1 ]; then
+    inputs+=( "$REPO_ROOT/apple/rive/out/$rive_target/libviro_rive_runtime.a" )
+  fi
+
   xcrun libtool -static -o "$MERGED_DIR/$slice/libViroKitVisionOS.a" "${inputs[@]}" 2>/dev/null
   echo "    $slice: merged $(( ${#inputs[@]} - 1 )) vendored libraries"
   if [ ${#missing[@]} -gt 0 ]; then
     echo "    $slice: MISSING ${missing[*]} — run build_freetype_visionos.sh / build_bullet_visionos.sh" >&2
   fi
 }
-merge_vendored xros        "$CONFIGURATION-xros"
-merge_vendored xrsimulator "$CONFIGURATION-xrsimulator"
+merge_vendored xros        "$CONFIGURATION-xros"        visionos-device
+merge_vendored xrsimulator "$CONFIGURATION-xrsimulator" visionos-simulator
 
 xcodebuild -create-xcframework \
   -library "$MERGED_DIR/xros/libViroKitVisionOS.a" \

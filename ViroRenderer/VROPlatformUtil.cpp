@@ -28,8 +28,11 @@
 #include "VROLog.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <atomic>
 #include <fstream>
 #include <cstring>
+#include <mutex>
+#include <vector>
 #include "VROOpenGL.h"
 
 static VROPlatformType sPlatformType = VROPlatformType::Unknown;
@@ -161,8 +164,10 @@ void VROPlatformDownloadURLToFileAsync(std::string url,
             }
         }
         if (fileURL) {
-            VROPlatformDispatchAsyncRenderer([fileURL, onSuccess] {
-                onSuccess([[fileURL path] UTF8String], true);
+            // A string, as without ARC the lambda would not retain the NSURL.
+            std::string filePath([[fileURL path] UTF8String]);
+            VROPlatformDispatchAsyncRenderer([filePath, onSuccess] {
+                onSuccess(filePath, true);
             });
         }
         else {
@@ -383,7 +388,34 @@ VRORenderingThreadContext *VROPlatformGetRenderingThreadContext() {
     return context;
 }
 
+// Direct renderer queue: a host that owns its render loop instead of a
+// VROViewScene (the OpenXR simulator host under desktop/) turns this on and
+// drains the queue once per frame, as the Android OpenXR renderer does.
+static std::atomic<bool> sUseDirectRendererQueue { false };
+static std::mutex sDirectRendererQueueMutex;
+static std::vector<std::function<void()>> sDirectRendererQueue;
+
+void VROPlatformSetUseDirectRendererQueue(bool use) {
+    sUseDirectRendererQueue.store(use);
+}
+
+void VROPlatformDrainRendererQueue() {
+    std::vector<std::function<void()>> tasks;
+    {
+        std::lock_guard<std::mutex> guard(sDirectRendererQueueMutex);
+        tasks.swap(sDirectRendererQueue);
+    }
+    for (auto &task : tasks) {
+        task();
+    }
+}
+
 void VROPlatformDispatchAsyncRenderer(std::function<void()> fcn) {
+    if (sUseDirectRendererQueue.load()) {
+        std::lock_guard<std::mutex> guard(sDirectRendererQueueMutex);
+        sDirectRendererQueue.push_back(std::move(fcn));
+        return;
+    }
     VRORenderingThreadContext *context = VROPlatformGetRenderingThreadContext();
     passert (context != nullptr);
     [context->view queueRendererTask:fcn];
@@ -396,8 +428,11 @@ void VROPlatformDispatchAsyncApplication(std::function<void()> fcn) {
 }
 
 void VROPlatformDispatchAsyncBackground(std::function<void()> fcn) {
-    passert (_context != nullptr);
-    dispatch_async(_context->backgroundQueue, ^{
+    // Without a VROViewScene there is no context queue; any concurrent queue
+    // serves, since background work never touches renderer state directly.
+    dispatch_queue_t queue = _context ? _context->backgroundQueue
+                                      : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+    dispatch_async(queue, ^{
         fcn();
     });
 }
@@ -405,7 +440,10 @@ void VROPlatformDispatchAsyncBackground(std::function<void()> fcn) {
 NSURLSessionDataTask *downloadDataWithURLSynchronous(NSURL *url,
                                                      void (^completionBlock)(NSData *data, NSError *error)) {
     
+    // Without a VROViewScene there is no context, as in VROPlatformDispatchAsyncBackground.
     VRORenderingThreadContext *context = VROPlatformGetRenderingThreadContext();
+    dispatch_queue_t queue = context ? context->backgroundQueue
+                                     : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     
     NSURLSessionConfiguration *sessionConfig = [NSURLSessionConfiguration defaultSessionConfiguration];
@@ -414,7 +452,7 @@ NSURLSessionDataTask *downloadDataWithURLSynchronous(NSURL *url,
     NSURLSession *downloadSession = [NSURLSession sessionWithConfiguration: sessionConfig];
     NSURLSessionDataTask *downloadTask = [downloadSession dataTaskWithURL:url
                                                         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                                                            dispatch_async(context->backgroundQueue, ^{
+                                                            dispatch_async(queue, ^{
                                                                 // Ensure the context is transferred over to the background thread
                                                                 //VROPlatformSetOpenGLContext(context);
                                                                 completionBlock(data, error);
@@ -432,12 +470,15 @@ NSURLSessionDataTask *VROPlatformDownloadDataWithURL(NSURL *url, void (^completi
     NSURLSessionConfiguration *sessionConfig = [NSURLSessionConfiguration defaultSessionConfiguration];
     sessionConfig.timeoutIntervalForRequest = 30;
     
+    // Without a VROViewScene there is no context, as in VROPlatformDispatchAsyncBackground.
     VRORenderingThreadContext *context = VROPlatformGetRenderingThreadContext();
+    dispatch_queue_t queue = context ? context->backgroundQueue
+                                     : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
 
     NSURLSession *downloadSession = [NSURLSession sessionWithConfiguration: sessionConfig];
     NSURLSessionDataTask *downloadTask = [downloadSession dataTaskWithURL:url
                                                         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                                                            dispatch_async(context->backgroundQueue, ^{
+                                                            dispatch_async(queue, ^{
                                                                 // Ensure the context is transferred over to the background thread
                                                                 //VROPlatformSetOpenGLContext(context);
                                                                 completionBlock(data, error);
@@ -486,10 +527,55 @@ std::string VROPlatformDownloadURLToFile(std::string url, bool *temp, bool *succ
     return "";
 }
 
+NSURLSessionDataTask *VROPlatformDownloadDataWithURL(NSURL *url, void (^completionBlock)(NSData *data, NSError *error)) {
+    NSURLSessionConfiguration *sessionConfig = [NSURLSessionConfiguration defaultSessionConfiguration];
+    sessionConfig.timeoutIntervalForRequest = 30;
+
+    NSURLSession *downloadSession = [NSURLSession sessionWithConfiguration:sessionConfig];
+    NSURLSessionDataTask *downloadTask = [downloadSession dataTaskWithURL:url
+                                                        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if ([response isKindOfClass:[NSHTTPURLResponse class]] && ((NSHTTPURLResponse *) response).statusCode != 200) {
+            data = nil;
+        }
+        if (!data) {
+            NSLog(@"Request [%@] unsuccessful: %@", url, error ? (id) error : (id) response);
+        }
+        completionBlock(data, error);
+    }];
+    [downloadTask resume];
+    [downloadSession finishTasksAndInvalidate];
+    return downloadTask;
+}
+
 void VROPlatformDownloadURLToFileAsync(std::string url,
                                        std::function<void(std::string, bool)> onSuccess,
                                        std::function<void()> onFailure) {
-    onFailure();
+    NSURL *URL = [NSURL URLWithString:[NSString stringWithUTF8String:url.c_str()]];
+    if (!URL) {
+        VROPlatformDispatchAsyncRenderer(onFailure);
+        return;
+    }
+    VROPlatformDownloadDataWithURL(URL, ^(NSData *data, NSError *error) {
+        std::string filePath;
+        if (data && !error) {
+            NSString *fileName = [NSString stringWithFormat:@"%@_%s",
+                                  [[NSProcessInfo processInfo] globallyUniqueString],
+                                  VROPlatformLastPathComponent(url, "download.tmp").c_str()];
+            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
+            if ([data writeToFile:path atomically:NO]) {
+                filePath = [path UTF8String];
+            } else {
+                perr("Failed to write a download to %s", [path UTF8String]);
+            }
+        }
+        VROPlatformDispatchAsyncRenderer([filePath, onSuccess, onFailure] {
+            if (filePath.empty()) {
+                onFailure();
+            } else {
+                onSuccess(filePath, true);
+            }
+        });
+    });
 }
 
 std::string VROPlatformCopyResourceToFile(std::string asset, bool *isTemp) {
@@ -1307,7 +1393,7 @@ jclass VROPlatformFindClass(JNIEnv *jni, jobject javaObject, const char *classNa
     return cls;
 }
 
-jclass VROPlatformFindHostClass(JNIEnv *env, const char *className) {
+jclass VROPlatformFindAppClass(JNIEnv *env, const char *className) {
     jclass cls = env->FindClass(className);
     if (cls != nullptr && !env->ExceptionCheck()) {
         return cls;
@@ -1329,6 +1415,10 @@ jclass VROPlatformFindHostClass(JNIEnv *env, const char *className) {
         return nullptr;
     }
     return cls;
+}
+
+jclass VROPlatformFindHostClass(JNIEnv *env, const char *className) {
+    return VROPlatformFindAppClass(env, className);
 }
 
 void VROPlatformSetBool(JNIEnv *env, jobject jObj, const char *fieldName, jboolean value) {
@@ -1405,7 +1495,7 @@ void VROPlatformSetEnumValue(JNIEnv *env, jobject jObj, const char *fieldName,
     std::string enumClassPathType = ("L" + enumClassPathName) + ";";
 
     // Grab the jEnumValue for the given C++ Enum string and Enum class.
-    jclass enumClass = env->FindClass(enumClassPathName.c_str());
+    jclass enumClass = VROPlatformFindAppClass(env, enumClassPathName.c_str());
     jfieldID enumValueField = env->GetStaticFieldID(enumClass , enumValueStr.c_str(), enumClassPathType.c_str());
     jobject jEnumValue = env->GetStaticObjectField(enumClass, enumValueField);
 
@@ -1476,7 +1566,7 @@ void VROPlatformSetTrackingImageView(std::string filepath) {
         JNIEnv *env;
         getJNIEnv(&env);
 
-        jclass cls = env->FindClass("com/viro/core/ViroViewARCore");
+        jclass cls = VROPlatformFindAppClass(env, "com/viro/core/ViroViewARCore");
         jmethodID jmethod = env->GetStaticMethodID(cls, "setImageOnTrackingImageView", "(Ljava/lang/String;)Z");
 
         VRO_STRING string = VRO_NEW_STRING(filepath.c_str());

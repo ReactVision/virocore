@@ -41,6 +41,8 @@
 #include "VROTestUtil.h"
 #include "VROCompress.h"
 #include "VROModelIOUtil.h"
+#include "extension/VROEngineMetrics.h"
+#include "extension/VROEngineAccessorBackend.h"
 #include "VROBone.h"
 #include "VROKeyframeAnimation.h"
 #include "VROTimingFunction.h"
@@ -57,6 +59,7 @@
 #include "VROMorpher.h"
 #include "VRONodeCamera.h"
 #include "VROLight.h"
+#include "VROKTX2Texture.h"
 #include "VROTransaction.h"
 #include "VROAnimationFloat.h"
 #include <algorithm>
@@ -64,6 +67,8 @@
 #include <cstdlib>
 #include <mutex>
 #include <functional>
+#include <limits>
+#include <set>
 
 static std::string kVROGLTFInputSamplerKey = "timeInput";
 // Held while one model is built through the static caches below; see loadGLTFFromResource.
@@ -950,150 +955,155 @@ VROWrapMode VROGLTFLoader::getWrappingMode(int mode) {
     }
 }
 
-bool VROGLTFLoader::applySparseAccessorData(const tinygltf::Model &gModel,
-                                            const tinygltf::Accessor &accessor,
-                                            std::vector<unsigned char> &outputData) {
-    if (!accessor.sparse.isSparse) {
-        return true;  // No sparse data to apply
-    }
-
-    const tinygltf::Sparse &sparse = accessor.sparse;
-
-    // Calculate the size of each element in the accessor
-    int componentSize = 0;
-    switch (accessor.componentType) {
-        case TINYGLTF_COMPONENT_TYPE_BYTE:
-        case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE:
-            componentSize = 1;
-            break;
-        case TINYGLTF_COMPONENT_TYPE_SHORT:
-        case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT:
-            componentSize = 2;
-            break;
-        case TINYGLTF_COMPONENT_TYPE_INT:
-        case TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT:
-        case TINYGLTF_COMPONENT_TYPE_FLOAT:
-            componentSize = 4;
-            break;
-        case TINYGLTF_COMPONENT_TYPE_DOUBLE:
-            componentSize = 8;
-            break;
-        default:
-            perr("Unknown component type in sparse accessor");
-            return false;
-    }
-
-    int numComponents = 0;
-    switch (accessor.type) {
-        case TINYGLTF_TYPE_SCALAR: numComponents = 1; break;
-        case TINYGLTF_TYPE_VEC2: numComponents = 2; break;
-        case TINYGLTF_TYPE_VEC3: numComponents = 3; break;
-        case TINYGLTF_TYPE_VEC4: numComponents = 4; break;
-        case TINYGLTF_TYPE_MAT2: numComponents = 4; break;
-        case TINYGLTF_TYPE_MAT3: numComponents = 9; break;
-        case TINYGLTF_TYPE_MAT4: numComponents = 16; break;
-        default:
-            perr("Unknown accessor type in sparse accessor");
-            return false;
-    }
-
-    size_t elementSize = componentSize * numComponents;
-
-    // Sparse indices/values bufferViews are required fields whenever sparse.isSparse is true,
-    // but bounds-check them anyway rather than trusting the file — an out-of-range index here
-    // is the same out-of-bounds vector::operator[] hazard this function exists to avoid.
-    if (sparse.indices.bufferView < 0 || sparse.indices.bufferView >= (int) gModel.bufferViews.size() ||
-        sparse.values.bufferView < 0 || sparse.values.bufferView >= (int) gModel.bufferViews.size()) {
-        perr("Sparse accessor references an out-of-range bufferView");
+bool VROGLTFLoader::materializeAccessorData(const tinygltf::Model &gModel,
+                                             const tinygltf::Accessor &accessor,
+                                             GLTFType gType,
+                                             GLTFTypeComponent gTypeComponent,
+                                             std::vector<unsigned char> &outputData) {
+    const size_t elementSize =
+        static_cast<size_t>(getTypeSize(gType) * getComponentTypeSize(gTypeComponent));
+    if (elementSize == 0 ||
+        accessor.count > std::numeric_limits<size_t>::max() / elementSize) {
+        perr("Invalid accessor size when materializing GLTF data");
         return false;
     }
 
-    // Read sparse indices
-    const tinygltf::BufferView &indicesBufferView = gModel.bufferViews[sparse.indices.bufferView];
-    const tinygltf::Buffer &indicesBuffer = gModel.buffers[indicesBufferView.buffer];
-    const unsigned char *indicesData = indicesBuffer.data.data() + indicesBufferView.byteOffset + sparse.indices.byteOffset;
+    outputData.resize(accessor.count * elementSize);
+    VRO_ENGINE_METRIC_ALLOCATION(outputData.size());
 
-    // Read sparse values
-    const tinygltf::BufferView &valuesBufferView = gModel.bufferViews[sparse.values.bufferView];
-    const tinygltf::Buffer &valuesBuffer = gModel.buffers[valuesBufferView.buffer];
-    const unsigned char *valuesData = valuesBuffer.data.data() + valuesBufferView.byteOffset + sparse.values.byteOffset;
+    VROEngineAccessorMaterializeDesc materialize{};
+    materialize.struct_size = sizeof(materialize);
+    materialize.element_size = static_cast<uint32_t>(elementSize);
+    materialize.element_count = static_cast<uint64_t>(accessor.count);
+    materialize.sparse_index_type = VRO_ENGINE_SPARSE_INDEX_NONE;
+    materialize.output = {
+        outputData.data(),
+        static_cast<uint64_t>(outputData.size())
+    };
 
-    // Apply sparse values at specified indices
-    for (size_t i = 0; i < sparse.count; i++) {
-        // Read the index based on component type
-        size_t index = 0;
+    if (accessor.bufferView >= 0) {
+        if (accessor.bufferView >= static_cast<int>(gModel.bufferViews.size())) {
+            perr("GLTF accessor references an out-of-range bufferView %d",
+                 accessor.bufferView);
+            return false;
+        }
+        const tinygltf::BufferView &baseBufferView =
+            gModel.bufferViews[accessor.bufferView];
+        if (baseBufferView.buffer < 0 ||
+            baseBufferView.buffer >= static_cast<int>(gModel.buffers.size())) {
+            perr("GLTF bufferView references an out-of-range buffer %d",
+                 baseBufferView.buffer);
+            return false;
+        }
+        const tinygltf::Buffer &baseBuffer =
+            gModel.buffers[baseBufferView.buffer];
+        if (baseBufferView.byteOffset > baseBuffer.data.size() ||
+            accessor.byteOffset >
+                baseBuffer.data.size() - baseBufferView.byteOffset) {
+            perr("GLTF accessor base offset exceeds its buffer");
+            return false;
+        }
+        const size_t baseOffset =
+            baseBufferView.byteOffset + accessor.byteOffset;
+        materialize.base_stride = baseBufferView.byteStride != 0
+            ? static_cast<uint64_t>(baseBufferView.byteStride)
+            : static_cast<uint64_t>(elementSize);
+        materialize.base_data = baseBuffer.data.data() + baseOffset;
+        materialize.base_length =
+            static_cast<uint64_t>(baseBuffer.data.size() - baseOffset);
+    }
+
+    if (accessor.sparse.isSparse) {
+        const tinygltf::Sparse &sparse = accessor.sparse;
+
+        if (sparse.indices.bufferView < 0 ||
+            sparse.indices.bufferView >=
+                static_cast<int>(gModel.bufferViews.size()) ||
+            sparse.values.bufferView < 0 ||
+            sparse.values.bufferView >=
+                static_cast<int>(gModel.bufferViews.size())) {
+            perr("Sparse accessor references an out-of-range bufferView");
+            return false;
+        }
+
+        const tinygltf::BufferView &indicesView =
+            gModel.bufferViews[sparse.indices.bufferView];
+        const tinygltf::BufferView &valuesView =
+            gModel.bufferViews[sparse.values.bufferView];
+
+        if (indicesView.buffer < 0 ||
+            indicesView.buffer >= static_cast<int>(gModel.buffers.size()) ||
+            valuesView.buffer < 0 ||
+            valuesView.buffer >= static_cast<int>(gModel.buffers.size())) {
+            perr("Sparse accessor references an out-of-range buffer");
+            return false;
+        }
+
+        const tinygltf::Buffer &indicesBuffer =
+            gModel.buffers[indicesView.buffer];
+        const tinygltf::Buffer &valuesBuffer =
+            gModel.buffers[valuesView.buffer];
+
+        if (indicesView.byteOffset > indicesBuffer.data.size() ||
+            sparse.indices.byteOffset >
+                indicesBuffer.data.size() - indicesView.byteOffset ||
+            valuesView.byteOffset > valuesBuffer.data.size() ||
+            sparse.values.byteOffset >
+                valuesBuffer.data.size() - valuesView.byteOffset) {
+            perr("Sparse accessor offset exceeds its buffer");
+            return false;
+        }
+
         switch (sparse.indices.componentType) {
             case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE:
-                index = indicesData[i];
+                materialize.sparse_index_type =
+                    VRO_ENGINE_SPARSE_INDEX_UINT8;
                 break;
             case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT:
-                index = reinterpret_cast<const uint16_t *>(indicesData)[i];
+                materialize.sparse_index_type =
+                    VRO_ENGINE_SPARSE_INDEX_UINT16;
                 break;
             case TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT:
-                index = reinterpret_cast<const uint32_t *>(indicesData)[i];
+                materialize.sparse_index_type =
+                    VRO_ENGINE_SPARSE_INDEX_UINT32;
                 break;
             default:
                 perr("Invalid sparse indices component type");
                 return false;
         }
 
-        // Verify index is within bounds
-        if (index >= accessor.count) {
-            perr("Sparse accessor index out of bounds: %zu >= %zu", index, accessor.count);
-            return false;
-        }
+        const size_t indicesOffset =
+            indicesView.byteOffset + sparse.indices.byteOffset;
+        const size_t valuesOffset =
+            valuesView.byteOffset + sparse.values.byteOffset;
 
-        // Copy the sparse value to the output data at the specified index
-        size_t destOffset = index * elementSize;
-        size_t srcOffset = i * elementSize;
-
-        if (destOffset + elementSize > outputData.size()) {
-            perr("Sparse accessor destination out of bounds");
-            return false;
-        }
-
-        memcpy(outputData.data() + destOffset, valuesData + srcOffset, elementSize);
+        materialize.sparse_count =
+            static_cast<uint64_t>(sparse.count);
+        materialize.sparse_indices =
+            indicesBuffer.data.data() + indicesOffset;
+        materialize.sparse_indices_length =
+            static_cast<uint64_t>(
+                indicesBuffer.data.size() - indicesOffset);
+        materialize.sparse_values =
+            valuesBuffer.data.data() + valuesOffset;
+        materialize.sparse_values_length =
+            static_cast<uint64_t>(
+                valuesBuffer.data.size() - valuesOffset);
     }
 
-    return true;
-}
-
-bool VROGLTFLoader::materializeAccessorData(const tinygltf::Model &gModel,
-                                            const tinygltf::Accessor &accessor,
-                                            GLTFType gType,
-                                            GLTFTypeComponent gTypeComponent,
-                                            std::vector<unsigned char> &outputData) {
-    size_t elementSize = (size_t) (getTypeSize(gType) * getComponentTypeSize(gTypeComponent));
-    if (elementSize == 0) {
-        perr("Invalid element size when materializing GLTF accessor data");
+    if (viro_engine_accessor_materialize_selected(&materialize) !=
+        VRO_ENGINE_STATUS_OK) {
+        perr("Failed to materialize GLTF accessor through selected engine backend");
         return false;
     }
-    outputData.assign(accessor.count * elementSize, 0);
 
-    // Copy the base data, if any. Per spec accessor.bufferView is legitimately -1 when the
-    // accessor is sparse-only (e.g. a morph target delta with no unaffected-vertex base) —
-    // in that case the base is implicitly all-zero, so outputData's zero-fill above is already
-    // correct and there's nothing to copy.
-    if (accessor.bufferView >= 0) {
-        if (accessor.bufferView >= (int) gModel.bufferViews.size()) {
-            perr("GLTF accessor references an out-of-range bufferView %d", accessor.bufferView);
-            return false;
-        }
-        const tinygltf::BufferView &baseBufferView = gModel.bufferViews[accessor.bufferView];
-        if (baseBufferView.buffer < 0 || baseBufferView.buffer >= (int) gModel.buffers.size()) {
-            perr("GLTF bufferView references an out-of-range buffer %d", baseBufferView.buffer);
-            return false;
-        }
-        const tinygltf::Buffer &baseBuffer = gModel.buffers[baseBufferView.buffer];
-        size_t baseStride = baseBufferView.byteStride != 0 ? baseBufferView.byteStride : elementSize;
-        const unsigned char *baseData = baseBuffer.data.data() + baseBufferView.byteOffset + accessor.byteOffset;
-        for (size_t i = 0; i < accessor.count; i++) {
-            memcpy(outputData.data() + i * elementSize, baseData + i * baseStride, elementSize);
-        }
+    if (materialize.base_data != nullptr) {
+        VRO_ENGINE_METRIC_COPY(accessor.count * elementSize);
     }
-
-    // Overlay the sparse deltas, if any (no-op if accessor.sparse.isSparse is false).
-    return applySparseAccessorData(gModel, accessor, outputData);
+    if (materialize.sparse_count != 0) {
+        VRO_ENGINE_METRIC_COPY(materialize.sparse_count * elementSize);
+    }
+    return true;
 }
 
 void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const std::map<std::string, std::string> overwriteResourceMap,
@@ -1105,6 +1115,7 @@ void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const
                                             (std::string cachedFilePath, bool isTemp) {
                 // Then use TinyGltf to parse the GTLF structure, and corresponding auxiliary resource files.
                 VROPlatformDispatchAsyncBackground([gltfManifestFilePath, overwriteResourceMap, isGLTFBinary, cachedFilePath, rootNode, driver, onFinish] {
+                    VRO_ENGINE_METRIC_SCOPE_TIMER(gltfLoadTimer);
                     tinygltf::Model gModel;
                     tinygltf::TinyGLTF gLoader;
                     std::string err;
@@ -1403,7 +1414,76 @@ bool VROGLTFLoader::processSkinner(const tinygltf::Model &model) {
                 }
             }
         }
-        
+
+        /*
+         A joint whose node parent is not itself a joint never lands in
+         skinIndexToJointParentJoint — Rigify-style exports hang DEF joints
+         under ORG-/MCH- control nodes — and the construction loop below reads
+         the map with operator[], which silently parents every such joint to
+         joint 0. That orphans real hierarchies (eyes, shoulders, finger
+         roots…) onto an arbitrary bone, so recursive bone writes carry the
+         wrong children.
+         Recover the true parent two ways: the nearest node ancestor that is
+         itself a joint, else the first ORG-/MCH- ancestor whose DEF- twin is
+         a joint (an eye reaches the head through ORG-spine.006). Anything
+         left is rootless.
+        */
+        std::map<std::string, int> jointNameToIndex;
+        for (int jointIndex = 0; jointIndex < skin.joints.size(); jointIndex++) {
+            jointNameToIndex[model.nodes[skin.joints[jointIndex]].name] = jointIndex;
+        }
+        for (int jointIndex = 0; jointIndex < skin.joints.size(); jointIndex++) {
+            if (skinIndexToJointParentJoint[skinIndex].count(jointIndex) != 0) {
+                continue;
+            }
+            int resolvedParent = -1;
+            int cursor = _skinIndexToJointNodeIndex[skinIndex][jointIndex];
+            while (_nodeParentMap.count(cursor) && resolvedParent < 0) {
+                cursor = _nodeParentMap[cursor];
+                auto direct = skinIndexToNodeJointIndexes[skinIndex].find(cursor);
+                if (direct != skinIndexToNodeJointIndexes[skinIndex].end()) {
+                    resolvedParent = direct->second;
+                    break;
+                }
+                const std::string &ancestorName = model.nodes[cursor].name;
+                for (const std::string &prefix : {std::string("ORG-"), std::string("MCH-")}) {
+                    if (ancestorName.compare(0, prefix.size(), prefix) != 0) {
+                        continue;
+                    }
+                    auto twin = jointNameToIndex.find("DEF-" + ancestorName.substr(prefix.size()));
+                    if (twin != jointNameToIndex.end() && twin->second != jointIndex) {
+                        resolvedParent = twin->second;
+                        break;
+                    }
+                }
+            }
+            if (resolvedParent >= 0) {
+                skinIndexToJointParentJoint[skinIndex][jointIndex] = resolvedParent;
+            }
+        }
+
+        /*
+         A recovered parent chain could theoretically form a cycle across
+         joints (DEF-A resolving to DEF-B through ORG-B while DEF-B resolves
+         to DEF-A). Recursive bone writes walk getParentIndex() and would
+         never terminate, so break any cycle at its closing edge.
+        */
+        for (int jointIndex = 0; jointIndex < skin.joints.size(); jointIndex++) {
+            std::set<int> seen;
+            int cursor = jointIndex;
+            while (seen.insert(cursor).second) {
+                auto parentEntry = skinIndexToJointParentJoint[skinIndex].find(cursor);
+                if (parentEntry == skinIndexToJointParentJoint[skinIndex].end()) {
+                    break;
+                }
+                if (parentEntry->second == jointIndex) {
+                    skinIndexToJointParentJoint[skinIndex].erase(cursor);
+                    break;
+                }
+                cursor = parentEntry->second;
+            }
+        }
+
         // Save a reference to the root: the skeleton node when it is a joint, else the
         // first joint (skin.skeleton may name a common ancestor that is not a joint).
         int nodeIndexOfSkeleton = skin.skeleton;
@@ -1432,9 +1512,12 @@ bool VROGLTFLoader::processSkinner(const tinygltf::Model &model) {
         
         // Create a vec hiearachy of bones, starting at the root bone.
         for (int jointIndex = 0; jointIndex < skin.joints.size(); jointIndex++) {
-            auto parentIt = skinIndexToJointParentJoint[skinIndex].find(jointIndex);
-            int parentJointIndex = parentIt != skinIndexToJointParentJoint[skinIndex].end() ? parentIt->second : -1;
-            if (jointIndex == rootJoint) {
+            // find(), not operator[]: a joint with no recovered parent is
+            // rootless (-1), not a child of joint 0.
+            auto parentEntry = skinIndexToJointParentJoint[skinIndex].find(jointIndex);
+            int parentJointIndex = parentEntry != skinIndexToJointParentJoint[skinIndex].end()
+                ? parentEntry->second : -1;
+            if (jointIndex == rootJoint && skin.skeleton >= 0) {
                 parentJointIndex = -1;
             }
 
@@ -2331,10 +2414,14 @@ bool VROGLTFLoader::processSkeletalTransformsForFrame(const tinygltf::Model &gMo
             auto anims = nodeAnims->second.find(animationIndex);
             if (anims != nodeAnims->second.end()) {
                 for (const std::shared_ptr<VROKeyframeAnimation> &anim : anims->second) {
-                    if (keyFrameTime >= (int) anim->getFrames().size()) {
+                    // Clamp per channel: a channel shorter than the timebase holds its
+                    // last key instead of dropping back to the rest pose.
+                    const auto &frames = anim->getFrames();
+                    if (frames.empty()) {
                         continue;
                     }
-                    const VROKeyframeAnimationFrame &frame = *anim->getFrames()[keyFrameTime];
+                    const int idx = keyFrameTime < (int) frames.size() ? keyFrameTime : (int) frames.size() - 1;
+                    const VROKeyframeAnimationFrame &frame = *frames[idx];
                     if (anim->_hasTranslation) t = frame.translation;
                     if (anim->_hasRotation)    r = frame.rotation;
                     if (anim->_hasScale)       sc = frame.scale;
@@ -3680,8 +3767,19 @@ std::shared_ptr<VROMaterial> VROGLTFLoader::getMaterial(const tinygltf::Model &g
         mode = gAdditionalMap["alphaMode"].string_value;
     }
 
+    /*
+      The transparency mode alone does not decide whether the GPU blends.
+      VROMaterial defaults _blendMode to Alpha, and bindProperties pushes that
+      straight to the driver, so a material that never sets it is blended no
+      matter what glTF declared. That default turns OPAQUE texels with a low
+      alpha channel into holes, and gives a MASK material alpha testing AND
+      alpha blending at once — order-dependent cards that drop in and out with
+      view angle. glTF's alphaMode is the authority for both properties, so
+      set them together and never leave the blend mode implicit.
+    */
     if (VROStringUtil::strcmpinsensitive(mode, "OPAQUE")) {
-        vroMat->setTransparencyMode(VROTransparencyMode::RGBZero);
+        vroMat->setTransparencyMode(VROTransparencyMode::AOne);
+        vroMat->setBlendMode(VROBlendMode::None);
         // OPAQUE ignores alpha: the base color's, the texture's and the vertex
         // colors' (a texture's alpha often holds something else).
         vroMat->setIgnoresDiffuseAlpha(true);
@@ -3693,10 +3791,14 @@ std::shared_ptr<VROMaterial> VROGLTFLoader::getMaterial(const tinygltf::Model &g
             alphaCutoff = (float)gAdditionalMap["alphaCutoff"].Factor();
         }
         vroMat->setAlphaCutoff(alphaCutoff);
+        /* A cutout is resolved by the discard, not by blending: keeping blend
+           on is what makes hair strands sort against themselves. */
+        vroMat->setBlendMode(VROBlendMode::None);
         // What passes the cutoff is opaque: the alpha decides only what is discarded.
         vroMat->setIgnoresDiffuseAlpha(true);
     } else if (VROStringUtil::strcmpinsensitive(mode, "BLEND")) {
         vroMat->setTransparencyMode(VROTransparencyMode::AOne);
+        vroMat->setBlendMode(VROBlendMode::Alpha);
         // A blended surface does not write depth (as three.js, Babylon and Filament do
         // for glTF BLEND): it would hide whatever is drawn behind it later, such as a
         // decal that is nearly transparent hiding the mesh under it.
@@ -3808,10 +3910,51 @@ std::shared_ptr<VROTexture> VROGLTFLoader::getTexture(const tinygltf::Model &gMo
     return getTexture(gModel, gTexture, srgb);
 }
 
+namespace {
+
+// KHR_texture_basisu: textures[i].extensions.KHR_texture_basisu.source is the
+// index of a KTX2 image. Returns -1 when the texture does not use the extension.
+int getBasisuImageIndex(const tinygltf::Texture &gTexture) {
+    auto it = gTexture.extensions.find("KHR_texture_basisu");
+    if (it == gTexture.extensions.end() || !it->second.IsObject()) {
+        return -1;
+    }
+    const tinygltf::Value &source = it->second.Get("source");
+    if (source.IsInt()) {
+        return source.Get<int>();
+    }
+    if (source.IsNumber()) {
+        const double index = source.Get<double>();
+        if (std::isfinite(index) && index >= 0 && index <= (double) std::numeric_limits<int>::max()) {
+            return (int) index;
+        }
+    }
+    return -1;
+}
+
+// A KTX2 file starts with «KTX 20», whatever the glTF says its mimeType is.
+bool isKTX2(const std::vector<unsigned char> &bytes) {
+    static const unsigned char kMagic[12] = { 0xAB, 'K', 'T', 'X', ' ', '2', '0', 0xBB, '\r', '\n', 0x1A, '\n' };
+    return bytes.size() >= sizeof(kMagic) && memcmp(bytes.data(), kMagic, sizeof(kMagic)) == 0;
+}
+
+} // namespace
+
 std::shared_ptr<VROTexture> VROGLTFLoader::getTexture(const tinygltf::Model &gModel, const tinygltf::Texture &gTexture, bool srgb){
-    std::shared_ptr<VROTexture> texture = nullptr;
+    // Prefer the KTX2 image of KHR_texture_basisu. texture.source, when present
+    // beside it, is the fallback the extension defines for loaders that cannot
+    // transcode, so it is used only if the KTX2 image fails.
+    const int basisuIndex = getBasisuImageIndex(gTexture);
+    if (basisuIndex >= 0) {
+        std::shared_ptr<VROTexture> texture = getKTX2Texture(gModel, gTexture, basisuIndex, srgb,
+                                                             gTexture.source >= 0);
+        if (texture != nullptr || gTexture.source < 0) {
+            return texture;
+        }
+    }
+
     int imageIndex = gTexture.source;
-    if (imageIndex < 0){
+    if (imageIndex < 0 || imageIndex >= (int) gModel.images.size()){
         perr("Attempted to grab an invalid GTLF texture source.");
         return nullptr;
     }
@@ -3827,6 +3970,12 @@ std::shared_ptr<VROTexture> VROGLTFLoader::getTexture(const tinygltf::Model &gMo
     const tinygltf::Image &gImg = gModel.images[imageIndex];
     const std::string &imgName = gImg.name;
 
+    // A KTX2 image named directly by texture.source (no extension) still goes
+    // through the transcoder: the platform image decoders cannot read it.
+    if (isKTX2(gImg.rawByteVec)) {
+        return getKTX2Texture(gModel, gTexture, imageIndex, srgb, false);
+    }
+
     // Decode the GLTF image data / raw bytes into a VROImage data.
     std::shared_ptr<VROImage> image = VROPlatformLoadImageWithBufferedData(gImg.rawByteVec, VROTextureInternalFormat::RGBA8);
     if (image == nullptr){
@@ -3835,10 +3984,57 @@ std::shared_ptr<VROTexture> VROGLTFLoader::getTexture(const tinygltf::Model &gMo
     }
 
     // Use the VROImage data to create a VROTexture, with parsed GLTF Sampler properties.
-    texture = std::make_shared<VROTexture>(srgb, VROMipmapMode::Runtime, image);
+    std::shared_ptr<VROTexture> texture = std::make_shared<VROTexture>(srgb, VROMipmapMode::Runtime, image);
+    applySampler(gModel, gTexture, texture);
+
+    // Cache a copy of the created texture as other elements may also refer to it.
+    std::string key = VROStringUtil::toString(imageIndex);
+    VROGLTFLoader::_textureCache[key] = texture;
+    return texture;
+}
+
+std::shared_ptr<VROTexture> VROGLTFLoader::getKTX2Texture(const tinygltf::Model &gModel, const tinygltf::Texture &gTexture,
+                                                          int imageIndex, bool srgb, bool hasFallback) {
+    if (imageIndex >= (int) gModel.images.size()) {
+        pwarn("glTF KHR_texture_basisu: image %d does not exist (%d images)%s", imageIndex,
+              (int) gModel.images.size(), hasFallback ? "; using the fallback image" : "");
+        return nullptr;
+    }
+
+    // The colour space is part of the decoded texture, so the same image used as
+    // both sRGB and linear (unusual, but legal) gets one entry per space.
+    const std::string key = "ktx2:" + VROStringUtil::toString(imageIndex) + (srgb ? ":srgb" : ":linear");
+    auto cached = VROGLTFLoader::_textureCache.find(key);
+    if (cached != VROGLTFLoader::_textureCache.end()) {
+        return cached->second;
+    }
+
+    const tinygltf::Image &gImg = gModel.images[imageIndex];
+    const VROKTX2Target target = VROKTX2Texture::chooseTarget();
+    std::string summary;
+    std::string error;
+    std::shared_ptr<VROTexture> texture = VROKTX2Texture::createTexture(gImg.rawByteVec, srgb, target,
+                                                                        &summary, &error);
+    if (texture == nullptr) {
+        pwarn("glTF KHR_texture_basisu: image %d '%s' not decoded: %s; %s", imageIndex, gImg.name.c_str(),
+              error.c_str(), hasFallback ? "using the fallback image" : "material keeps its base colour only");
+        // Cache the failure too, so other slots using this image neither
+        // transcode it again nor repeat the warning.
+        VROGLTFLoader::_textureCache[key] = nullptr;
+        return nullptr;
+    }
+    pinfo("glTF KHR_texture_basisu: image %d '%s' decoded: %s", imageIndex, gImg.name.c_str(), summary.c_str());
+
+    applySampler(gModel, gTexture, texture);
+    VROGLTFLoader::_textureCache[key] = texture;
+    return texture;
+}
+
+void VROGLTFLoader::applySampler(const tinygltf::Model &gModel, const tinygltf::Texture &gTexture,
+                                 std::shared_ptr<VROTexture> &texture) {
     int samplerIndex = gTexture.sampler;
-    if (samplerIndex >=0) {
-        tinygltf::Sampler sampler = gModel.samplers[samplerIndex];
+    if (samplerIndex >= 0 && samplerIndex < (int) gModel.samplers.size()) {
+        const tinygltf::Sampler &sampler = gModel.samplers[samplerIndex];
         texture->setWrapS(getWrappingMode(sampler.wrapS));
         texture->setWrapT(getWrappingMode(sampler.wrapT));
         texture->setMagnificationFilter(getFilterMode(sampler.magFilter));
@@ -3851,11 +4047,6 @@ std::shared_ptr<VROTexture> VROGLTFLoader::getTexture(const tinygltf::Model &gMo
         texture->setMinificationFilter(VROFilterMode::Linear);
         texture->setMipFilter(VROFilterMode::Linear);
     }
-
-    // Cache a copy of the created texture as other elements may also refer to it.
-    std::string key = VROStringUtil::toString(imageIndex);
-    VROGLTFLoader::_textureCache[key] = texture;
-    return texture;
 }
 
 VROMatrix4f VROGLTFLoader::getTransformOfNode(const tinygltf::Model &gModel, int nodeIndex) {
@@ -3882,7 +4073,7 @@ VROMatrix4f VROGLTFLoader::getTransformOfNode(const tinygltf::Model &gModel, int
         rot = mat.extractRotation(scale);
     }
 
-    // Compose T * R * S in the correct order (matching glTF spec and buildJointLocalTransform).
+    // Compose T * R * S in the correct order (matching glTF spec and sampleNodeLocal in processSkeletalTransformsForFrame).
     // scale() then left-multiply by R (R * S), then translate column (T * R * S).
     VROMatrix4f localTransform;
     localTransform.scale(scale.x, scale.y, scale.z);     // S

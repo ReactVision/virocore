@@ -32,6 +32,16 @@
 
 #include <simd/simd.h>
 
+/*
+ Fragment binding contract for material textures. VROMaterialSubstrateMetal
+ lists a material's textures in order; VROGeometrySubstrateMetal binds texture
+ n at [[ texture(n) ]] and that texture's own MTLSamplerState (wrap and filter
+ modes from its VROTexture) at [[ sampler(n) ]]. Slots 0..3 are material
+ textures; 4 is the shadow map and 5..7 the IBL maps, which sample through
+ shader-constant samplers.
+ */
+#define VRO_MATERIAL_TEXTURE_SLOTS 4
+
 typedef struct {
     int type;
     vector_float3 position;
@@ -81,6 +91,11 @@ typedef struct {
     // 0 otherwise; bloom_threshold is negative when the material contributes no bloom.
     float            tone_mapping_mask;
     float            bloom_threshold;
+    float            post_process_mask;
+
+    // Fragments with less alpha are discarded. Zero unless the material's transparency
+    // mode is Mask.
+    float            alpha_cutoff;
 
     // glTF KHR_texture_transform, applied to the texture coordinates in the vertex
     // stage (identity when the material has none), and the emissive colour the PBR
@@ -106,12 +121,14 @@ typedef struct {
 #define VRO_PBR_MAP_AO         8
 #define VRO_PBR_MAP_EMISSIVE   16
 
+// The structures that shader modifiers read and write, with the fields and types that the
+// GLSL shaders give them.
 typedef struct {
     simd_float3 position;
     simd_float3 normal;
     simd_float2 texcoord;
     simd_float4 color;
-    simd_float3 tangent;
+    simd_float4 tangent;
     simd_float4 bone_weights;
     simd_uint4  bone_indices;
 } VROShaderGeometry;
@@ -122,17 +139,20 @@ typedef struct {
 
 typedef struct {
     simd_float4 diffuse_color;
-    simd_float4 specular_color;
-    float shininess;
-    float roughness;
-    float metalness;
-    float ao;
-    simd_float3 normal;
-    simd_float3 view;
     simd_float2 diffuse_texcoord;
+    float       diffuse_intensity;
+    float       shininess;
+    simd_float3 specular_color;
     simd_float2 specular_texcoord;
-    float alpha;
+    float       roughness;
+    float       roughness_intensity;
+    float       metalness;
+    float       metalness_intensity;
+    float       ao;
+    float       alpha;
+    simd_float3 normal;
     simd_float3 position;
+    simd_float3 view;
 } VROSurface;
 
 typedef struct {

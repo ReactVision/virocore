@@ -37,12 +37,13 @@
 #include <map>
 #include "VROMaterialSubstrate.h"
 #include "VROMetalShader.h"
+#include "VROMetalShaderTranslator.h"
 
+class VROGeometry;
 class VROMatrix4f;
 class VROVector4f;
 class VRODriverMetal;
 class VROLight;
-class VROConcurrentBuffer;
 enum class VROEyeType;
 
 /*
@@ -75,16 +76,23 @@ public:
                        std::shared_ptr<VRODriver> driver) override;
 
     // Metal-specific methods
-    void bindShader();
     void bindLights(int lightsHash,
                     const std::vector<std::shared_ptr<VROLight>> &lights,
                     const VRORenderContext &context,
                     std::shared_ptr<VRODriver> &driver);
 
     /*
-     Set the uniforms required to render this material, and return the buffer.
+     Set the uniforms required to render this material on the encoder: the material's at
+     buffer index 2, and those of its shader modifiers at 3.
      */
-    VROConcurrentBuffer &bindMaterialUniforms(float opacity, VROEyeType eye, int frame);
+    void bindMaterialUniforms(float opacity, const VROGeometry &geometry, VRODriver &driver,
+                              id <MTLRenderCommandEncoder> encoder);
+
+    /*
+     A function of the given library that needs no specialisation. Functions are cached for
+     the life of the process, so a pipeline key can hold their address.
+     */
+    static id <MTLFunction> getPooledFunction(const std::string &name, id <MTLLibrary> library);
     
     id <MTLFunction> getVertexProgram() const {
         return _program->getVertexProgram();
@@ -112,66 +120,44 @@ public:
         return _indexedTextures;
     }
     
-    VROConcurrentBuffer *getCustomUniformsBuffer() const {
-        return _customUniformsBuffer;
-    }
-    
 private:
-    struct VROUniformLayout {
-        std::vector<std::string> floats;
-        std::vector<std::string> vec3s;
-        std::vector<std::string> vec4s;
-        std::vector<std::string> mat4s;
-    };
-    VROUniformLayout _customLayout;
-
-    id <MTLLibrary> _dynamicLibrary;
+    // Null for a material without shader modifiers.
+    std::unique_ptr<VROMetalShaderTranslator> _modifierTranslator;
 
     static std::shared_ptr<VROMetalShader> getPooledShader(std::string vertexShader,
                                                            std::string fragmentShader,
                                                            id <MTLLibrary> library);
     
-    void loadConstantLighting(const VROMaterial &material,
-                              id <MTLLibrary> library, id <MTLDevice> device,
-                              VRODriverMetal &driver);
-    void loadLambertLighting(const VROMaterial &material,
-                             id <MTLLibrary> library, id <MTLDevice> device,
-                             VRODriverMetal &driver);
-    void loadPhongLighting(const VROMaterial &material,
-                           id <MTLLibrary> library, id <MTLDevice> device,
-                           VRODriverMetal &driver);
+    void loadConstantLighting(const VROMaterial &material);
+    void loadLambertLighting(const VROMaterial &material);
+    void loadPhongLighting(const VROMaterial &material);
     // VRO_PBR_MAP_* bits for the maps a material has.
     static int pbrMaps(const VROMaterial &material);
-    void loadPBRLighting(const VROMaterial &material,
-                         id <MTLLibrary> library, id <MTLDevice> device,
-                         VRODriverMetal &driver);
-    void loadBlinnLighting(const VROMaterial &material,
-                           id <MTLLibrary> library, id <MTLDevice> device,
-                           VRODriverMetal &driver);
+    void loadPBRLighting(const VROMaterial &material);
+    void loadBlinnLighting(const VROMaterial &material);
 
-    void inflateModifiers(std::string &source, const std::vector<std::shared_ptr<VROShaderModifier>> &modifiers);
+    // Set _textures, _indexedTextures and _program for the material as it is now.
+    void loadLightingModel(const VROMaterial &material);
+
+    void inflateModifiers(std::string &source,
+                          const std::vector<std::shared_ptr<VROShaderModifier>> &modifiers) const;
+
+    // The library holding the shaders with the given modifiers injected. Null if they do
+    // not compile.
+    id <MTLLibrary> getModifiedLibrary(const std::vector<std::shared_ptr<VROShaderModifier>> &modifiers,
+                                       VRODriverMetal &driver);
 
     const VROMaterial &_material;
     VROLightingModel _lightingModel;
     
     std::shared_ptr<VROMetalShader> _program;
 
-    // Fragment functions specialised per colour-attachment count, keyed by that count.
-    std::map<int, id <MTLFunction>> _specializedFragmentPrograms;
+    std::string _vertexProgramName;
     std::string _fragmentProgramName;
     id <MTLLibrary> _programLibrary = nil;
     
-    VROConcurrentBuffer *_materialUniformsBuffer;
-    VROConcurrentBuffer *_lightingUniformsBuffer;
-    VROConcurrentBuffer *_customUniformsBuffer;
-    
     std::vector<std::shared_ptr<VROTexture>> _textures;
     std::vector<std::pair<int, std::shared_ptr<VROTexture>>> _indexedTextures;
-    
-    void bindConstantLighting(const std::shared_ptr<VROLight> &light);
-    void bindBlinnLighting(const std::shared_ptr<VROLight> &light);
-    void bindPhongLighting(const std::shared_ptr<VROLight> &light);
-    void bindLambertLighting(const std::shared_ptr<VROLight> &light);
     
     uint32_t hashTextures(const std::vector<std::shared_ptr<VROTexture>> &textures) const;
     

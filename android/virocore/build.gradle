@@ -3,7 +3,7 @@ apply from: 'preprocessor.gradle'
 apply plugin: 'maven-publish'
 
 android {
-    compileSdkVersion 33
+    compileSdkVersion 37
     namespace "com.viro.virocore"
     buildFeatures {
         buildConfig = true
@@ -15,7 +15,9 @@ android {
     }
     defaultConfig {
         minSdkVersion 24
-        targetSdkVersion 33
+        // JNI keep rules and the GVR SDK rules, applied to apps that minify.
+        consumerProguardFiles '../sharedCode/consumer-rules.pro'
+        targetSdkVersion 36
         ndkVersion = "27.1.12297006"
 
         ndk {
@@ -41,9 +43,16 @@ android {
             res.srcDirs = ['../sharedCode/src/main/res']
             assets.srcDirs = ['../sharedCode/src/main/assets']
 
-            // Package both the /sharedCode jniLibs viroar's build/natives libs into the AAR
-            jniLibs.srcDirs = ['../sharedCode/src/main/jniLibs', '../viroar/build/natives/jni']
+            // sharedCode's prebuilt libraries; viroar's libviro_arcore.so is added per
+            // variant below
+            jniLibs.srcDirs = ['../sharedCode/src/main/jniLibs']
             manifest.srcFile '../sharedCode/src/main/AndroidManifest.xml'
+        }
+        debug {
+            jniLibs.srcDirs += ['../viroar/build/natives/debug/jni']
+        }
+        release {
+            jniLibs.srcDirs += ['../viroar/build/natives/release/jni']
         }
         test {
             java.srcDirs = ['../sharedCode/src/test/java']
@@ -53,13 +62,15 @@ android {
     externalNativeBuild {
         cmake {
             path "../sharedCode/CMakeLists.txt"
+            // Android SDK CMake package; AGP otherwise picks 3.22.1.
+            version "4.1.2"
         }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         debug {
             minifyEnabled false
@@ -69,11 +80,34 @@ android {
     packagingOptions {
         // x86 is currently not supported, so do not copy over these resources
         exclude '**/x86/**'
+        // sharedCode/jniLibs carries two copies of FreeType per ABI. The renderer
+        // links the one whose SONAME it records in DT_NEEDED (arm64:
+        // libfreetype.so, armeabi-v7a: libfreetyped.so); the other is never
+        // loaded, so leave it out of the AAR.
+        exclude 'lib/arm64-v8a/libfreetyped.so'
+        exclude 'lib/armeabi-v7a/libfreetype.so'
+        // viroar's jniLibs carry an x86_64 ARCore stub, but the renderer is not built
+        // for x86_64: there are no x86_64 Bullet, FreeType or GVR prebuilts in
+        // sharedCode/jniLibs. An x86_64 folder holding only the stub gives an
+        // x86_64 device no renderer, and com.google.ar:core already ships its own
+        // x86_64 stub, so drop the folder.
+        exclude 'lib/x86_64/**'
+        // libreactvisioncca.so calls renderer symbols (VROMatrix4f, VROVector3f, ...)
+        // without a DT_NEEDED on libviro_renderer.so, so it only loads as a
+        // dependency of a renderer that links it. CMake links it only when the
+        // ReactVisionCCA headers are checked out next to this repo (see
+        // sharedCode/CMakeLists.txt); otherwise dlopen fails on those symbols,
+        // so the library is left out instead of shipping one that cannot load.
+        def rvccaHeader = ['spatial', 'reactvisioncca'].collect {
+            file("../../../${it}/include/ReactVisionCCA/RVCCACloudAnchorProvider.h")
+        }.find { it.exists() }
+        if (rvccaHeader == null) {
+            exclude '**/libreactvisioncca.so'
+        }
 
         pickFirst 'lib/armeabi-v7a/libBulletDynamics.so'
         pickFirst 'lib/armeabi-v7a/libgvr.so'
         pickFirst 'lib/armeabi-v7a/libgvr_audio.so'
-        pickFirst 'lib/armeabi-v7a/libfreetyped.so'
         pickFirst 'lib/armeabi-v7a/libBulletCollision.so'
         pickFirst 'lib/armeabi-v7a/libLinearMath.so'
         pickFirst 'lib/armeabi-v7a/libvrapi.so'
@@ -81,7 +115,6 @@ android {
         pickFirst 'lib/arm64-v8a/libBulletDynamics.so'
         pickFirst 'lib/arm64-v8a/libgvr.so'
         pickFirst 'lib/arm64-v8a/libgvr_audio.so'
-        pickFirst 'lib/arm64-v8a/libfreetyped.so'
         pickFirst 'lib/arm64-v8a/libBulletCollision.so'
         pickFirst 'lib/arm64-v8a/libLinearMath.so'
         pickFirst 'lib/arm64-v8a/libvrapi.so'
@@ -91,14 +124,14 @@ android {
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
-    implementation "androidx.appcompat:appcompat:1.0.0"
-    implementation "androidx.activity:activity:1.7.0"
-    implementation 'androidx.media3:media3-exoplayer:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-dash:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-hls:1.1.1'
-    implementation 'androidx.media3:media3-exoplayer-smoothstreaming:1.1.1'
+    implementation "androidx.appcompat:appcompat:1.8.0"
+    implementation "androidx.activity:activity:1.13.1"
+    implementation 'androidx.media3:media3-exoplayer:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-dash:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-smoothstreaming:1.11.1'
     api project(':libs:gvr')
-    implementation 'com.google.ar:core:1.51.0'
+    implementation 'com.google.ar:core:1.57.0'
     testImplementation 'junit:junit:4.13.2'
     //implementation project(path: ':sharedCode')
     implementation 'com.google.protobuf.nano:protobuf-javanano:3.0.0-alpha-7'
@@ -149,3 +182,10 @@ tasks.whenTaskAdded { task ->
 }
 
 apply from: "../shaders.gradle"
+
+// libviro_arcore.so comes from viroar's AAR for the same variant; extract it
+// before this module merges its native libraries.
+tasks.configureEach { task ->
+    if (task.name == 'mergeDebugJniLibFolders') task.dependsOn ':viroar:extractDebugNativeLibraries'
+    if (task.name == 'mergeReleaseJniLibFolders') task.dependsOn ':viroar:extractReleaseNativeLibraries'
+}

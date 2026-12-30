@@ -1,6 +1,7 @@
-// A stand-in for the ViroReact pod's module, so ViroSharedSpace.swift (which imports it)
-// builds in this test app. It exposes only the header that file uses.
+// A stand-in for the ViroReact pod's module, so the Swift files of viro's visionOS host
+// build in this test app. It exposes only the headers they use.
 module ViroReact {
     header "../../../../../viro/ios/ViroReact/VisionOS/VROSharedSpaceBridge.h"
+    header "../../../../../viro/ios/ViroReact/VisionOS/VROSceneMeshBridge.h"
     export *
 }

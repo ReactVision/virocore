@@ -1,5 +1,28 @@
 # CHANGELOG
 
+## Unreleased — mikevocalz/virocore fork
+
+### Added
+
+- **visionOS and macOS: a complete Metal driver (`VRODriverVisionOS`, `VRODriverMetal`, `VRORenderTargetMetal`).** Every draw now uses the depth, stencil, colour mask, culling and blend state of its material and target; before, most of that state was stored and never reached Metal. Portals, bloom, tone mapping, blurs, image-based lighting, shadows, particles, IK and the image effects (sepia, pixelated and the rest) draw for real, and so do blits of colour, depth and stencil. `VROVisionOSRenderStubs.cpp` is gone. What the platform cannot do says so: FBX models fail to load with a message, and `VROARShadow` does nothing because there is no camera image.
+- **visionOS and macOS: GLSL shader modifiers (`VROMetalShaderTranslator`).** Surface, fragment, geometry and vertex modifiers are translated to Metal with all their uniforms and up to four textures of their own, on every lighting model. Modifiers that replace the lighting model, pass varyings, or read the scene depth or the camera image are not supported, and log that.
+- **visionOS and macOS: sound (`VROSoundEngineApple`).** `VROSound`, `VROSoundEffect` and sound fields play through AVAudioEngine, with distance attenuation and rooms.
+- **Apple platforms: Rive content on any geometry (`VRORiveContent`, [docs/RIVE_APPLE.md](docs/RIVE_APPLE.md)).** Rive's Metal renderer draws an artboard into a texture that belongs to the scene. `ViroKit` for iOS and `ViroKitVisionOS` carry the Rive runtime unless they are built with `VIRO_WITH_RIVE=0`.
+- **Tests of the Metal renderer (`tests/metal`).** They draw scenes on a Mac's GPU and check the pixels. CI runs them, and builds the visionOS framework and an app that links it.
+
+### Changed
+
+- **visionOS and macOS: colours match iOS and Android.** Material and light colours are sRGB and are converted to linear light before shading, as the OpenGL renderer does, so mid-tones are darker than before. Light temperature, the intensity of ambient lights, vertex colours and emission now count on every lighting model, and Constant materials no longer take ambient light.
+
+## v3.6.0-moyo.0 — mikevocalz/virocore fork
+
+Merged ReactVision v3.5.1 and v3.6.0. The entries under v3.6.0 and v3.5.1 below are upstream's; this section lists only what the fork does differently.
+
+### Changed
+
+- **`androidx.activity` is 1.13.1, not upstream's 1.7.0.** The camera-permission result needs 1.2 or later. The fork keeps its own newer AndroidX, media3 1.11.1 and ARCore 1.57.0 versions, so it takes the current release here too.
+- **ViroKit advertises 3.6.0, build 3600.** The podspec and `VERSION` carry the fork revision.
+
 ## v3.6.0 — 22 December 2026
 
 ### Added
@@ -40,6 +63,31 @@
 - **iOS: a cancelled gesture ends instead of moving (`VROViewAR`, `VROViewScene`).** A cancelled pan (an incoming call, a system gesture) was sent as one more touch move, so the drag never ended; it now cancels the touch through `onScreenTouchCancel`, with no click. A cancelled pinch or rotation now ends like a lifted finger instead of being dropped mid-gesture.
 - **Web: a shader that fails to compile no longer takes the scene down (`VROShaderProgram`).** A vertex or fragment shader that failed to compile (usually a bad shader modifier) aborted, which on the web build ended the whole page. On the web build the program is now deleted, the error logged, and the elements using it are skipped; the failure is remembered, so the shader is not compiled again every frame (a link failure is still retried, for the drivers that need it). Native builds still abort.
 - **Web: shader overrides reach only as far as native (`viroSetShaderOverrides`, `viroApplyShaderOverride`).** Both merged the override into every mesh under the node, so an override on a shape also restyled the shapes nested in it. Both take a third argument, `recursive`: true for a loaded model (the whole subtree, as before), false for a shape (its own geometry only). The merges redone when a texture arrives keep the node's setting. **Binding change:** `viroSetShaderOverrides(node, materials, recursive)` and `viroApplyShaderOverride(node, material, recursive)`; callers must pass the new argument.
+
+## v3.5.0-moyo.1
+
+The renderer uses the 3.5.0 release on both Android and Apple. Android reads the fork version from `VERSION` in shallow CI checkouts. ViroKit advertises 3.5.0, build 3501, and the podspec carries the fork revision. The Intel world-mesh test links against the same Bullet headers as the renderer.
+
+## v3.5.0-moyo.0 — mikevocalz/virocore fork
+
+Merged ReactVision v3.5.0. Preserves the fork’s per-frame hand joints listener alongside the upstream throttled hand update API. Both use the active application space.
+
+### Added
+
+- **Quest: hand joints for the app (`VROHandJointsOpenXR`, `VROSceneRendererOpenXR`, `ViroViewOpenXR`).** `ViroViewOpenXR.setHandJointsListener` receives both hands' 26 `XR_EXT_hand_tracking` joints (position, orientation, radius, location flags) once per rendered frame, on the render thread, while hand tracking is on. The renderer locates them with `xrLocateHandJointsEXT` at the frame's predicted display time in the scene's base space, through the hand trackers `VROInputControllerOpenXR` already creates, so joint positions are scene coordinates. A frame with neither hand tracked is skipped, except the first after tracking is lost. The joints arrive in one reused `float[]` laid out as `ViroViewOpenXR.HandJoints` describes; after the first report a frame allocates nothing in native code or Java. With no listener set, the renderer does no joint work. The packing has a host test (`VROHandJointsOpenXRTest`) in the PR workflow.
+
+## v3.3.0-moyo.0 — mikevocalz/virocore fork, 27 November 2026
+
+Upstream ReactVision/virocore v3.3.0 merged into the fork. Everything listed under v3.3.0 through v3.1.1 below is upstream; this section lists only fork changes.
+
+### Added
+
+- **Nitro canvas shared-texture consumer (`VROExternalSurfaceTexture`, `nitro_canvas_lookup_v2`).** An external surface texture can now be bound to a nitro-canvas-in-Vision surface id. Each frame, on the render thread, Viro calls the producer's `nitro_canvas_lookup_v2` (resolved with `dlsym`) and imports the published AHardwareBuffer (Android) or IOSurface (iOS) only when its generation changes, waiting on the producer's fence first. The Surface-provide path for older producers is unchanged.
+
+### Changed
+
+- **Meta Quest and Meta VR glasses start floor-level (`VROSceneRendererOpenXR`).** With no `trackingOrigin` set from JS, a Meta Horizon runtime now defaults to the floor origin, as PICO already did. The eye-level default put the app's floor at chest height. The origin still resolves LOCAL_FLOOR, then a STAGE-emulated floor, then eye level, and an explicit `setTrackingOrigin` still wins.
+- **OpenXR loader and headers bumped 1.1.62 → 1.1.65** (Khronos `release-1.1.65`, 2026-10-16). The vendored Maven mirror now holds `openxr_loader_for_android-1.1.65` from Maven Central (AAR SHA-1 `b81c1049f63302428fbf473d1b310de51c32b969`, matching the published `.sha1`), and the 1.1.62 copy is removed. `cpp/include/openxr` is replaced with `include/openxr` from the OpenXR-SDK tag, so loader and headers stay at the same version. The header changes are additive: no struct or existing enum value was removed or changed, `XR_SWAPCHAIN_USAGE_INPUT_ATTACHMENT_BIT_KHR`/`_MND` swapped which one is the alias (same value, 0x80), and `XR_BD_spatial_sensing_SPEC_VERSION` went 2 → 3; none of these are used here. The arm64-v8a `libopenxr_loader.so` has three `PT_LOAD` segments, all aligned `0x4000`. 1.1.65 adds a loader fix for `uint32_t` manifest-version parsing; 1.1.63 and 1.1.65 add registry entries such as `XR_BD_motion_tracker`, `XR_BD_camera_image`, `XR_EXT_spatial_mesh_tracking` and `XR_EXT_spatial_object_tracking`, none of which Viro enables yet.
 
 ## v3.5.0 — 12 December 2026
 
@@ -554,7 +602,44 @@ Web-only: iOS and Android behave as in 3.2.2. The one shared change is a new set
 
 ---
 
+## v2.56.0-pico.1 — mikevocalz/virocore fork (pico-support)
+
+Fork of ReactVision/virocore v2.56.0 adding PICO OS 5.9+ / OS 6 / Swan support
+to the OpenXR backend. All changes are vendor-neutral OpenXR — Quest behaviour
+is unchanged. See docs/PICO-SUPPORT.md.
+
+### Added
+- **PICO controller input** — `VROInputControllerOpenXR` suggests all ByteDance
+  interaction profiles (Neo3 / 4 / 4 Pro / 4 Ultra `pico4s` / G3) plus
+  `khr/simple_controller` fallback, alongside Oculus Touch. Fixes dead
+  controllers on PICO.
+- **Runtime introspection** — `xrGetInstanceProperties` classifies the bound
+  runtime (name / version / vendor); exposed via `ViroViewOpenXR.getRuntimeInfo()`.
+- **Fixed foveation** (`XR_FB_foveation`) — `ViroViewOpenXR.setFoveationLevel()`,
+  defaulting MEDIUM/dynamic. Major fill-rate win on PICO's high-PPD panels.
+- PICO controller + foveation + spacewarp extensions enabled if enumerated.
+
+### Changed
+- Required extensions split into hard-required (`XR_KHR_opengl_es_enable`) and
+  soft-required (`XR_KHR_android_create_instance`, enabled + chained iff
+  enumerated) so strict PICO firmware degrades cleanly instead of SIGSEGV.
+- `xrCreateInstance` / `xrGetSystem` failures now log the real `XrResult`.
+- **16KB page alignment (Android 15 / SDK 35, fixes ReactVision/viro#485)** —
+  OpenXR loader bumped 1.1.38 → 1.1.60 (Khronos has built the Android loader
+  with 16KB pages since 1.1.48); rebuilt AAR is 16KB-aligned via NDK r27.2 + `-Wl,-z,max-page-size=16384`.
+  `scripts/verify-16kb-alignment.py` gates the build/CI so a misaligned AAR can
+  never be published.
+
+### Not yet wired (flagged, follow-up)
+- Eye-tracked foveation (`XR_META_foveation_eye_tracked`) — detected only;
+  permission-gated.
+- Spacewarp (`XR_FB_space_warp`) — enabled + flagged; per-frame motion-vector
+  submission is a follow-up.
+
+---
+
 ## v2.56.0 — 04 June 2026
+
 
 ### Added
 

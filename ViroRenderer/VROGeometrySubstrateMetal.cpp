@@ -40,434 +40,323 @@
 #include "VROLog.h"
 #include "VROSharedStructures.h"
 #include "VROMetalUtils.h"
-#include "VROConcurrentBuffer.h"
+#include "VROVertexBufferMetal.h"
 #include "VROBoneUBOMetal.h"
 #include "VROParticleUBOMetal.h"
 #include "VROSkinner.h"
+#include <algorithm>
 #include <map>
+#include <tuple>
+
+// Vertex buffer indices, matching Shaders.metal.
+static const int kVertexBufferIndex            = 0;
+static const int kViewUniformsIndex            = 1;
+static const int kBoneBufferIndex              = 5;
+static const int kDefaultAttributesBufferIndex = 6;
+static const int kParticleBufferIndex          = 7;
+
+// Constants for the attributes a geometry may lack. Index is the shader attribute.
+struct VRODefaultAttributes {
+    simd_float4 normal;
+    simd_float4 color;
+    simd_float4 texcoord;
+    simd_float4 tangent;
+    simd_float4 boneWeights;
+    simd_uint4  boneIndices;
+};
+
+bool VROGeometrySubstrateMetal::PipelineKey::operator<(const PipelineKey &other) const {
+    return std::tie(vertexArray, vertexFunction, fragmentFunction, formats, blendMode, colorWriteMask) <
+           std::tie(other.vertexArray, other.vertexFunction, other.fragmentFunction, other.formats,
+                    other.blendMode, other.colorWriteMask);
+}
 
 VROGeometrySubstrateMetal::VROGeometrySubstrateMetal(const VROGeometry &geometry,
                                                      VRODriverMetal &driver) :
-    _needsFakeColorBuffer(false),
-    _fakeColorBuffer(nil),
-    _silhouetteDepthState(nil)
+    _device(driver.getDevice()),
+    _defaultAttributes(nil)
 {
-    id <MTLDevice> device = driver.getDevice();
-
-    readGeometryElements(device, geometry.getGeometryElements());
-
     // Augment the source list with bone-index / bone-weight sources when the
     // geometry is skinned, matching the OpenGL path in VROGeometrySubstrateOpenGL.
     std::vector<std::shared_ptr<VROGeometrySource>> sources = geometry.getGeometrySources();
     if (geometry.getSkinner()) {
-        _boneUBO = std::make_unique<VROBoneUBOMetal>(device);
+        _boneUBO = std::make_unique<VROBoneUBOMetal>(_device);
+        _boneUBO->update(geometry.getSkinner());
         if (geometry.getSkinner()->getBoneIndices() != nullptr) {
             sources.push_back(geometry.getSkinner()->getBoneIndices());
             sources.push_back(geometry.getSkinner()->getBoneWeights());
         }
     }
 
-    readGeometrySources(device, sources);
-    updatePipelineStates(geometry, driver);
-
-    _viewUniformsBuffer = new VROConcurrentBuffer(sizeof(VROViewUniforms), @"VROViewUniformBuffer", device);
+    readGeometryElements(geometry.getGeometryElements());
+    readGeometrySources(sources);
 }
 
 VROGeometrySubstrateMetal::~VROGeometrySubstrateMetal() {
-    delete (_viewUniformsBuffer);
-    for (auto &elementCache : _elementPipelineStates) {
-        for (auto &entry : elementCache) {
-            [entry.second release];
-        }
-    }
-    _elementPipelineStates.clear();
-    [_vertexDescriptor release];
-    [_silhouetteDepthState release];
-    for (auto &entry : _silhouettePipelineStates) {
+    for (auto &entry : _pipelineStates) {
         [entry.second release];
     }
-    _silhouettePipelineStates.clear();
+    for (VROVertexArrayMetal &vertexArray : _vertexArrays) {
+        [vertexArray.buffer release];
+        [vertexArray.descriptor release];
+    }
+    for (VROGeometryElementMetal &element : _elements) {
+        [element.buffer release];
+    }
+    [_defaultAttributes release];
 }
 
-void VROGeometrySubstrateMetal::readGeometryElements(id <MTLDevice> device,
-                                                     const std::vector<std::shared_ptr<VROGeometryElement>> &elements) {
-    
-    for (std::shared_ptr<VROGeometryElement> element : elements) {
+#pragma mark - Reading Geometry
+
+void VROGeometrySubstrateMetal::readGeometryElements(const std::vector<std::shared_ptr<VROGeometryElement>> &elements) {
+    for (const std::shared_ptr<VROGeometryElement> &element : elements) {
         VROGeometryElementMetal elementMetal;
-        
-        int indexCount = VROGeometryUtilGetIndicesCount(element->getPrimitiveCount(),
-                                                        element->getPrimitiveType());
-        
-        elementMetal.buffer = [device newBufferWithBytes:element->getData()->getData()
-                                                  length:indexCount * element->getBytesPerIndex()
-                                                 options:0];
+        elementMetal.buffer = nil;
         elementMetal.primitiveType = parsePrimitiveType(element->getPrimitiveType());
-        elementMetal.indexCount = indexCount;
         elementMetal.indexType = (element->getBytesPerIndex() == 2) ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
-        elementMetal.indexBufferOffset = 0;
-        
+        elementMetal.indexCount = 0;
+        elementMetal.indexCapacity = 0;
+        elementMetal.vertexArray = -1;
+
+        // An element without data keeps its place, so that element indices still match the
+        // geometry's, and draws nothing.
+        std::shared_ptr<VROData> data = element->getData();
+        if (data && data->getDataLength() > 0) {
+            // The whole buffer, not only what the primitive count covers now: a dynamic
+            // geometry raises its count later.
+            elementMetal.buffer = [_device newBufferWithBytes:data->getData()
+                                                       length:data->getDataLength()
+                                                      options:MTLResourceStorageModeShared];
+            elementMetal.indexCapacity = data->getDataLength() / element->getBytesPerIndex();
+            elementMetal.indexCount =
+                std::min(VROGeometryUtilGetIndicesCount(element->getPrimitiveCount(), element->getPrimitiveType()),
+                         elementMetal.indexCapacity);
+        }
         _elements.push_back(elementMetal);
     }
 }
 
-void VROGeometrySubstrateMetal::readGeometrySources(id <MTLDevice> device,
-                                                    const std::vector<std::shared_ptr<VROGeometrySource>> &sources) {
+// Metal requires attribute offsets and strides that are multiples of 4.
+static int getInterleavedSize(const std::shared_ptr<VROGeometrySource> &source) {
+    return (source->getComponentsPerVertex() * source->getBytesPerComponent() + 3) & ~3;
+}
 
-    // ARC is off in this target, so the autoreleased descriptor has to be retained.
-    // Without this it survives only until the pool drains — long enough for the pipeline
-    // states built during construction, and a use-after-free for anything that builds a
-    // pipeline later (silhouette passes, a material update on a later frame).
-    _vertexDescriptor = [[MTLVertexDescriptor vertexDescriptor] retain];
-
-    // Partition sources by geometry element index.
-    // Each GLTF primitive becomes one element; sources from different primitives
-    // share buffer views but have different accessor offsets and vertex counts.
-    // We build one interleaved MTL buffer per element so that render(elementIndex)
-    // can bind _vars[elementIndex] at atIndex:0 with no uniform-slot conflicts.
-    std::map<int, std::vector<std::shared_ptr<VROGeometrySource>>> byElement;
-    for (const std::shared_ptr<VROGeometrySource> &src : sources) {
-        byElement[src->getGeometryElementIndex()].push_back(src);
-    }
-
-    bool descriptorBuilt = false;
-
-    for (auto &kv : byElement) {
-        const std::vector<std::shared_ptr<VROGeometrySource>> &elemSrcs = kv.second;
-        int vertexCount = elemSrcs.front()->getVertexCount();
-
-        // Assign each source its own contiguous slot in the interleaved stride.
-        // Each source is copied independently so that sources sharing a VROData
-        // but at different byte offsets (packed-sequential non-interleaved GLTF)
-        // are handled correctly.
-        // The slot is the attribute's own size, not the source stride. getDataStride() is the
-        // step between consecutive vertices in the source buffer — for interleaved data that is
-        // the whole vertex, so using it here reserved (and copied) one full vertex per attribute:
-        // four times the memory, and a read past the end of the source on the last vertex, since
-        // an attribute at offset N still asked for a full stride from N. ASan caught that as a
-        // 48-byte read starting at the end of the skybox's 1152-byte buffer.
-        std::vector<int> srcOffset;
-        std::vector<int> srcSize;
-        int totalStride = 0;
-        for (const std::shared_ptr<VROGeometrySource> &src : elemSrcs) {
-            const int size = src->getComponentsPerVertex() * src->getBytesPerComponent();
-            srcOffset.push_back(totalStride);
-            srcSize.push_back(size);
-            totalStride += size;
-        }
-
-        std::vector<uint8_t> buf(vertexCount * totalStride, 0);
-        for (int si = 0; si < (int)elemSrcs.size(); si++) {
-            const std::shared_ptr<VROGeometrySource> &src = elemSrcs[si];
-            std::shared_ptr<VROData> gData = src->getData();
-            if (!gData || src->getDataStride() == 0) continue;
-            int gStride     = src->getDataStride();
-            int gDataOffset = src->getDataOffset();
-            const uint8_t *pSrc = (const uint8_t *)gData->getData() + gDataOffset;
-            for (int v = 0; v < vertexCount; v++) {
-                memcpy(buf.data() + v * totalStride + srcOffset[si],
-                       pSrc + v * gStride, srcSize[si]);
+/*
+ Interleave the sources into one buffer. Each attribute takes its own size, not the source
+ stride: for interleaved data the stride is the whole vertex, and copying it per attribute
+ would read past the end of the source on the last vertex.
+ */
+static id <MTLBuffer> newInterleavedBuffer(id <MTLDevice> device,
+                                           const std::vector<std::shared_ptr<VROGeometrySource>> &sources,
+                                           int vertexCount, int stride) {
+    std::vector<uint8_t> interleaved((size_t)vertexCount * stride, 0);
+    int offset = 0;
+    for (const std::shared_ptr<VROGeometrySource> &source : sources) {
+        const int size = source->getComponentsPerVertex() * source->getBytesPerComponent();
+        std::shared_ptr<VROData> data = source->getData();
+        const int sourceStride = source->getDataStride();
+        if (data && data->getData() && sourceStride > 0) {
+            const uint8_t *bytes = (const uint8_t *)data->getData() + source->getDataOffset();
+            const int available = data->getDataLength() - source->getDataOffset();
+            for (int v = 0; v < vertexCount && v * sourceStride + size <= available; v++) {
+                memcpy(interleaved.data() + (size_t)v * stride + offset, bytes + (size_t)v * sourceStride, size);
             }
         }
+        offset += getInterleavedSize(source);
+    }
+    id <MTLBuffer> buffer = [device newBufferWithBytes:interleaved.data()
+                                                length:interleaved.size()
+                                               options:MTLResourceStorageModeShared];
+    buffer.label = @"VROGeometryVertexBuffer";
+    return buffer;
+}
 
-        VROVertexArrayMetal var;
-        var.buffer = [device newBufferWithBytes:buf.data() length:buf.size() options:0];
-        var.buffer.label = @"VROGeometryVertexBuffer";
-        _vars.push_back(var);
+static std::vector<uint64_t> getVersions(const std::vector<std::shared_ptr<VROGeometrySource>> &sources) {
+    std::vector<uint64_t> versions;
+    for (const std::shared_ptr<VROGeometrySource> &source : sources) {
+        std::shared_ptr<VROVertexBufferMetal> buffer =
+            std::dynamic_pointer_cast<VROVertexBufferMetal>(source->getVertexBuffer());
+        versions.push_back(buffer ? buffer->getVersion() : 0);
+    }
+    return versions;
+}
 
-        // Build the shared vertex descriptor from the first element.
-        // All elements are assumed to have the same attribute layout.
-        if (!descriptorBuilt) {
-            _vertexDescriptor.layouts[0].stepRate     = 1;
-            _vertexDescriptor.layouts[0].stride       = totalStride;
-            _vertexDescriptor.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+static int getInterleavedStride(const std::vector<std::shared_ptr<VROGeometrySource>> &sources) {
+    int stride = 0;
+    for (const std::shared_ptr<VROGeometrySource> &source : sources) {
+        stride += getInterleavedSize(source);
+    }
+    return stride;
+}
 
-            bool hasColor = false;
-            for (int si = 0; si < (int)elemSrcs.size(); si++) {
-                std::shared_ptr<VROGeometrySource> src = elemSrcs[si];
-                int attrIdx = VROGeometryUtilParseAttributeIndex(src->getSemantic());
-                _vertexDescriptor.attributes[attrIdx].format      = parseVertexFormat(src);
-                _vertexDescriptor.attributes[attrIdx].offset      = srcOffset[si];
-                _vertexDescriptor.attributes[attrIdx].bufferIndex = 0;
-                if (src->getSemantic() == VROGeometrySourceSemantic::Color) {
-                    hasColor = true;
-                }
-            }
+static void setDefaultAttribute(MTLVertexDescriptor *descriptor, int attribute, MTLVertexFormat format, size_t offset) {
+    if (descriptor.attributes[attribute].format != MTLVertexFormatInvalid) {
+        return;
+    }
+    descriptor.attributes[attribute].format      = format;
+    descriptor.attributes[attribute].offset      = offset;
+    descriptor.attributes[attribute].bufferIndex = kDefaultAttributesBufferIndex;
+}
 
-            // Phong shaders require attribute(2) = float4 color. Geometries without
-            // per-vertex colors (VROBox, VROSphere, VROSurface) get a constant white
-            // injected via a single-element buffer at vertex slot 1.
-            if (!hasColor) {
-                _needsFakeColorBuffer = true;
-                _vertexDescriptor.attributes[2].format      = MTLVertexFormatFloat4;
-                _vertexDescriptor.attributes[2].offset      = 0;
-                _vertexDescriptor.attributes[2].bufferIndex = 6;
-                _vertexDescriptor.layouts[6].stride         = sizeof(simd_float4);
-                _vertexDescriptor.layouts[6].stepFunction   = MTLVertexStepFunctionConstant;
-                _vertexDescriptor.layouts[6].stepRate       = 0;
-                simd_float4 white = {1.0f, 1.0f, 1.0f, 1.0f};
-                _fakeColorBuffer = [device newBufferWithBytes:&white
-                                                       length:sizeof(white)
-                                                      options:MTLResourceStorageModeShared];
-                _fakeColorBuffer.label = @"VROFakeColorBuffer";
-            }
-            descriptorBuilt = true;
+void VROGeometrySubstrateMetal::readGeometrySources(const std::vector<std::shared_ptr<VROGeometrySource>> &sources) {
+    // Each glTF primitive becomes one element, with its own sources: they may share buffer
+    // views but have different accessor offsets and vertex counts. A source with element
+    // index -1 belongs to every element that has none of its own.
+    std::map<int, std::vector<std::shared_ptr<VROGeometrySource>>> sourcesByElement;
+    for (const std::shared_ptr<VROGeometrySource> &source : sources) {
+        sourcesByElement[source->getGeometryElementIndex()].push_back(source);
+    }
+
+    std::map<int, int> vertexArrayByElement;
+    for (auto &entry : sourcesByElement) {
+        const std::vector<std::shared_ptr<VROGeometrySource>> &elementSources = entry.second;
+        const int stride = getInterleavedStride(elementSources);
+        const int vertexCount = elementSources.front()->getVertexCount();
+        if (vertexCount <= 0) {
+            continue;
+        }
+
+        VROVertexArrayMetal vertexArray;
+        vertexArray.buffer = newInterleavedBuffer(_device, elementSources, vertexCount, stride);
+
+        // ARC is off, and pipelines are built from the descriptor long after this call.
+        MTLVertexDescriptor *descriptor = [[MTLVertexDescriptor alloc] init];
+        int offset = 0;
+        for (const std::shared_ptr<VROGeometrySource> &source : elementSources) {
+            const int attribute = VROGeometryUtilParseAttributeIndex(source->getSemantic());
+            descriptor.attributes[attribute].format      = parseVertexFormat(source);
+            descriptor.attributes[attribute].offset      = offset;
+            descriptor.attributes[attribute].bufferIndex = kVertexBufferIndex;
+            offset += getInterleavedSize(source);
+        }
+        descriptor.layouts[kVertexBufferIndex].stride       = stride;
+        descriptor.layouts[kVertexBufferIndex].stepFunction = MTLVertexStepFunctionPerVertex;
+        descriptor.layouts[kVertexBufferIndex].stepRate     = 1;
+
+        setDefaultAttribute(descriptor, 1, MTLVertexFormatFloat3, offsetof(VRODefaultAttributes, normal));
+        setDefaultAttribute(descriptor, 2, MTLVertexFormatFloat4, offsetof(VRODefaultAttributes, color));
+        setDefaultAttribute(descriptor, 3, MTLVertexFormatFloat2, offsetof(VRODefaultAttributes, texcoord));
+        setDefaultAttribute(descriptor, 4, MTLVertexFormatFloat4, offsetof(VRODefaultAttributes, tangent));
+        setDefaultAttribute(descriptor, 7, MTLVertexFormatFloat4, offsetof(VRODefaultAttributes, boneWeights));
+        setDefaultAttribute(descriptor, 8, MTLVertexFormatUInt4,  offsetof(VRODefaultAttributes, boneIndices));
+        descriptor.layouts[kDefaultAttributesBufferIndex].stride       = sizeof(VRODefaultAttributes);
+        descriptor.layouts[kDefaultAttributesBufferIndex].stepFunction = MTLVertexStepFunctionConstant;
+        descriptor.layouts[kDefaultAttributesBufferIndex].stepRate     = 0;
+        vertexArray.descriptor = descriptor;
+
+        // Kept only where the data can change.
+        const bool isDynamic = std::any_of(elementSources.begin(), elementSources.end(),
+                                           [](const std::shared_ptr<VROGeometrySource> &source) {
+            return source->getVertexBuffer() &&
+                   source->getVertexBuffer()->getUsage() != VROVertexBufferUsage::Static;
+        });
+        if (isDynamic) {
+            vertexArray.sources  = elementSources;
+            vertexArray.versions = getVersions(elementSources);
+        }
+
+        vertexArrayByElement[entry.first] = (int)_vertexArrays.size();
+        _vertexArrays.push_back(vertexArray);
+    }
+
+    const VRODefaultAttributes defaults = {
+        { 0.0f, 0.0f, 1.0f, 0.0f },
+        { 1.0f, 1.0f, 1.0f, 1.0f },
+        { 0.0f, 0.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 0.0f, 0.0f },
+        { 0, 0, 0, 0 },
+    };
+    _defaultAttributes = [_device newBufferWithBytes:&defaults
+                                              length:sizeof(defaults)
+                                             options:MTLResourceStorageModeShared];
+    _defaultAttributes.label = @"VRODefaultAttributes";
+
+    auto shared = vertexArrayByElement.find(-1);
+    for (int i = 0; i < (int)_elements.size(); i++) {
+        auto own = vertexArrayByElement.find(i);
+        if (own != vertexArrayByElement.end()) {
+            _elements[i].vertexArray = own->second;
+        }
+        else if (shared != vertexArrayByElement.end()) {
+            _elements[i].vertexArray = shared->second;
         }
     }
 }
 
-void VROGeometrySubstrateMetal::updatePipelineStates(const VROGeometry &geometry,
-                                                     VRODriverMetal &driver) {
-    
-    id <MTLDevice> device = driver.getDevice();
-    const std::vector<std::shared_ptr<VROMaterial>> &materials = geometry.getMaterials();
-    
-    // Pipelines are built on first draw, once the target being rendered into is known:
-    // its attachment configuration is part of the pipeline and is not knowable here.
-    for (int i = 0; i < _elements.size(); i++) {
-        const std::shared_ptr<VROMaterial> &material = materials[i % materials.size()];
-
-        _elementPipelineStates.push_back({});
-
-        id <MTLDepthStencilState> depthStencilState = createDepthStencilState(material, device);
-        _elementDepthStates.push_back(depthStencilState);
+void VROGeometrySubstrateMetal::update(const VROGeometry &geometry,
+                                       std::shared_ptr<VRODriver> &driver) {
+    if (_boneUBO && geometry.getSkinner()) {
+        _boneUBO->update(geometry.getSkinner());
     }
-}
 
-VROGeometrySubstrateMetal::TargetConfig
-VROGeometrySubstrateMetal::currentTargetConfig(VRODriverMetal &metal) {
-    TargetConfig config;
-    config.colorFormat   = metal.getColorPixelFormat();
-    config.depthFormat   = metal.getDepthPixelFormat();
-    config.stencilFormat = metal.getStencilPixelFormat();
+    bool isDynamic = false;
+    for (VROVertexArrayMetal &vertexArray : _vertexArrays) {
+        if (vertexArray.sources.empty()) {
+            continue;
+        }
+        isDynamic = true;
+        std::vector<uint64_t> versions = getVersions(vertexArray.sources);
+        if (versions == vertexArray.versions) {
+            continue;
+        }
+        [vertexArray.buffer release];
+        vertexArray.buffer = newInterleavedBuffer(_device, vertexArray.sources,
+                                                  vertexArray.sources.front()->getVertexCount(),
+                                                  getInterleavedStride(vertexArray.sources));
+        vertexArray.versions = versions;
+    }
 
-    std::shared_ptr<VRORenderTarget> bound = metal.getRenderTarget();
-    VRORenderTargetMetal *target = dynamic_cast<VRORenderTargetMetal *>(bound.get());
-    if (target && !target->isDisplay()) {
-        config.colorAttachmentCount = target->getColorAttachmentCount();
-        id <MTLTexture> color = target->getMetalTexture(0);
-        id <MTLTexture> depth = target->getMetalDepthTexture();
-        if (color) { config.colorFormat = color.pixelFormat; }
-        config.depthFormat = depth ? depth.pixelFormat : MTLPixelFormatInvalid;
-        config.stencilFormat = (depth && depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
-                                   ? depth.pixelFormat : MTLPixelFormatInvalid;
-    }
-    if (config.colorAttachmentCount < 1) {
-        config.colorAttachmentCount = 1;
-    }
-    return config;
-}
-
-id <MTLRenderPipelineState>
-VROGeometrySubstrateMetal::pipelineStateForElement(int elementIndex,
-                                                  const std::shared_ptr<VROMaterial> &material,
-                                                  VRODriverMetal &metal,
-                                                  const TargetConfig &config) {
-    if (elementIndex < 0 || elementIndex >= (int)_elementPipelineStates.size()) {
-        return nil;
-    }
-    auto &cache = _elementPipelineStates[elementIndex];
-    const uint64_t key = config.key();
-    auto it = cache.find(key);
-    if (it != cache.end()) {
-        return it->second;
-    }
-    id <MTLRenderPipelineState> state = createRenderPipelineState(material, config, metal);
-    cache[key] = state;
-    return state;
-}
-
-id <MTLRenderPipelineState> VROGeometrySubstrateMetal::createRenderPipelineState(const std::shared_ptr<VROMaterial> &material,
-                                                                                 const TargetConfig &config,
-                                                                                 VRODriverMetal &driver) {
-    
-    id <MTLDevice> device = driver.getDevice();
-    // Non-owning shared_ptr: driver is managed externally (e.g. by VROViewMetal or
-    // the CompositorServices render loop). The null deleter prevents double-free.
-    std::shared_ptr<VRODriver> driverPtr(static_cast<VRODriver *>(&driver), [](VRODriver *) {});
-    VROMaterialSubstrateMetal *substrate = static_cast<VROMaterialSubstrateMetal *>(material->getSubstrate(driverPtr));
-
-    MTLRenderPipelineDescriptor *pipelineStateDescriptor = [[MTLRenderPipelineDescriptor alloc] init];
-    pipelineStateDescriptor.label = @"VROLayerPipeline";
-    pipelineStateDescriptor.sampleCount = driver.getSampleCount();
-    pipelineStateDescriptor.vertexFunction = substrate->getVertexProgram();
-    id <MTLFunction> fragmentFunction =
-        substrate->getFragmentProgramForAttachments(config.colorAttachmentCount);
-    if (!fragmentFunction) {
-        [pipelineStateDescriptor release];
-        return nil;
-    }
-    pipelineStateDescriptor.fragmentFunction = fragmentFunction;
-    pipelineStateDescriptor.vertexDescriptor = _vertexDescriptor;
-    pipelineStateDescriptor.colorAttachments[0].pixelFormat = config.colorFormat;
-    {
-        MTLRenderPipelineColorAttachmentDescriptor *ca = pipelineStateDescriptor.colorAttachments[0];
-        switch (material->getBlendMode()) {
-            case VROBlendMode::None:
-                ca.blendingEnabled = NO;
-                break;
-            case VROBlendMode::Alpha:
-                ca.blendingEnabled = YES;
-                ca.rgbBlendOperation   = MTLBlendOperationAdd;
-                ca.alphaBlendOperation = MTLBlendOperationAdd;
-                ca.sourceRGBBlendFactor        = MTLBlendFactorSourceAlpha;
-                ca.sourceAlphaBlendFactor      = MTLBlendFactorSourceAlpha;
-                ca.destinationRGBBlendFactor   = MTLBlendFactorOneMinusSourceAlpha;
-                ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                break;
-            case VROBlendMode::Add:
-                ca.blendingEnabled = YES;
-                ca.rgbBlendOperation   = MTLBlendOperationAdd;
-                ca.alphaBlendOperation = MTLBlendOperationAdd;
-                ca.sourceRGBBlendFactor        = MTLBlendFactorSourceAlpha;
-                ca.sourceAlphaBlendFactor      = MTLBlendFactorSourceAlpha;
-                ca.destinationRGBBlendFactor   = MTLBlendFactorOne;
-                ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
-                break;
-            case VROBlendMode::Multiply:
-                ca.blendingEnabled = YES;
-                ca.rgbBlendOperation   = MTLBlendOperationAdd;
-                ca.alphaBlendOperation = MTLBlendOperationAdd;
-                ca.sourceRGBBlendFactor        = MTLBlendFactorDestinationColor;
-                ca.sourceAlphaBlendFactor      = MTLBlendFactorDestinationAlpha;
-                ca.destinationRGBBlendFactor   = MTLBlendFactorZero;
-                ca.destinationAlphaBlendFactor = MTLBlendFactorZero;
-                break;
-            case VROBlendMode::Subtract:
-                ca.blendingEnabled = YES;
-                ca.rgbBlendOperation   = MTLBlendOperationReverseSubtract;
-                ca.alphaBlendOperation = MTLBlendOperationReverseSubtract;
-                ca.sourceRGBBlendFactor        = MTLBlendFactorSourceAlpha;
-                ca.sourceAlphaBlendFactor      = MTLBlendFactorSourceAlpha;
-                ca.destinationRGBBlendFactor   = MTLBlendFactorOne;
-                ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
-                break;
-            case VROBlendMode::Screen:
-                ca.blendingEnabled = YES;
-                ca.rgbBlendOperation   = MTLBlendOperationAdd;
-                ca.alphaBlendOperation = MTLBlendOperationAdd;
-                ca.sourceRGBBlendFactor        = MTLBlendFactorOne;
-                ca.sourceAlphaBlendFactor      = MTLBlendFactorOne;
-                ca.destinationRGBBlendFactor   = MTLBlendFactorOneMinusSourceColor;
-                ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                break;
-            case VROBlendMode::PremultiplyAlpha:
-                ca.blendingEnabled = YES;
-                ca.rgbBlendOperation   = MTLBlendOperationAdd;
-                ca.alphaBlendOperation = MTLBlendOperationAdd;
-                ca.sourceRGBBlendFactor        = MTLBlendFactorOne;
-                ca.sourceAlphaBlendFactor      = MTLBlendFactorOne;
-                ca.destinationRGBBlendFactor   = MTLBlendFactorOneMinusSourceAlpha;
-                ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                break;
+    // The primitive count goes with the vertices, so both change in the same frame.
+    if (isDynamic) {
+        const std::vector<std::shared_ptr<VROGeometryElement>> &elements = geometry.getGeometryElements();
+        for (size_t i = 0; i < _elements.size() && i < elements.size(); i++) {
+            _elements[i].indexCount =
+                std::min(VROGeometryUtilGetIndicesCount(elements[i]->getPrimitiveCount(),
+                                                        elements[i]->getPrimitiveType()),
+                         _elements[i].indexCapacity);
         }
     }
-    // The mask / bloom attachments carry the same blend state as the colour attachment,
-    // so a tone-mapped transparent surface blends its mask the same way it blends its
-    // colour. That is what the OpenGL path relies on to fade between tone-mapped and
-    // untone-mapped regions.
-    for (int i = 1; i < config.colorAttachmentCount; i++) {
-        MTLRenderPipelineColorAttachmentDescriptor *extra = pipelineStateDescriptor.colorAttachments[i];
-        MTLRenderPipelineColorAttachmentDescriptor *base  = pipelineStateDescriptor.colorAttachments[0];
-        extra.pixelFormat                 = config.colorFormat;
-        extra.blendingEnabled             = base.blendingEnabled;
-        extra.rgbBlendOperation           = base.rgbBlendOperation;
-        extra.alphaBlendOperation         = base.alphaBlendOperation;
-        extra.sourceRGBBlendFactor        = base.sourceRGBBlendFactor;
-        extra.sourceAlphaBlendFactor      = base.sourceAlphaBlendFactor;
-        extra.destinationRGBBlendFactor   = base.destinationRGBBlendFactor;
-        extra.destinationAlphaBlendFactor = base.destinationAlphaBlendFactor;
-    }
-
-    pipelineStateDescriptor.depthAttachmentPixelFormat = config.depthFormat;
-    pipelineStateDescriptor.stencilAttachmentPixelFormat = config.stencilFormat;
-    
-    NSError *error = NULL;
-    id <MTLRenderPipelineState> pipelineState = [device newRenderPipelineStateWithDescriptor:pipelineStateDescriptor
-                                                                                       error:&error];
-    if (!pipelineState) {
-        NSLog(@"Failed to created pipeline state, error %@", error);
-    }
-    return  pipelineState;
 }
 
-id <MTLDepthStencilState> VROGeometrySubstrateMetal::createDepthStencilState(const std::shared_ptr<VROMaterial> &material,
-                                                                             id <MTLDevice> device) {
-    
-    MTLDepthStencilDescriptor *depthStateDesc = [[MTLDepthStencilDescriptor alloc] init];
-    depthStateDesc.depthWriteEnabled = material->getWritesToDepthBuffer();
-    
-    if (material->getReadsFromDepthBuffer()) {
-        /*
-         Using LessEqual ensures that outgoing material transitions work correctly,
-         in that we can render the same face twice (once outgoing, once incoming), and
-         the incoming will not fail the depth test despite having the same depth as
-         the outgoing.
-         */
-        depthStateDesc.depthCompareFunction = MTLCompareFunctionLessEqual;
+MTLVertexFormat VROGeometrySubstrateMetal::parseVertexFormat(const std::shared_ptr<VROGeometrySource> &source) {
+    const int components = source->getComponentsPerVertex();
+    if (components < 1 || components > 4) {
+        pabort("Vertex attributes have 1 to 4 components, not %d", components);
     }
-    else {
-        depthStateDesc.depthCompareFunction = MTLCompareFunctionAlways;
-    }
-    
-    return [device newDepthStencilStateWithDescriptor:depthStateDesc];
-}
 
-MTLVertexFormat VROGeometrySubstrateMetal::parseVertexFormat(std::shared_ptr<VROGeometrySource> &source) {
+    static const MTLVertexFormat kFloat[]  = { MTLVertexFormatFloat, MTLVertexFormatFloat2,
+                                               MTLVertexFormatFloat3, MTLVertexFormatFloat4 };
+    static const MTLVertexFormat kHalf[]   = { MTLVertexFormatHalf, MTLVertexFormatHalf2,
+                                               MTLVertexFormatHalf3, MTLVertexFormatHalf4 };
+    static const MTLVertexFormat kUChar[]  = { MTLVertexFormatUChar, MTLVertexFormatUChar2,
+                                               MTLVertexFormatUChar3, MTLVertexFormatUChar4 };
+    static const MTLVertexFormat kUShort[] = { MTLVertexFormatUShort, MTLVertexFormatUShort2,
+                                               MTLVertexFormatUShort3, MTLVertexFormatUShort4 };
+    static const MTLVertexFormat kUInt[]   = { MTLVertexFormatUInt, MTLVertexFormatUInt2,
+                                               MTLVertexFormatUInt3, MTLVertexFormatUInt4 };
+    static const MTLVertexFormat kUCharNormalized[]  = {
+        MTLVertexFormatUCharNormalized, MTLVertexFormatUChar2Normalized,
+        MTLVertexFormatUChar3Normalized, MTLVertexFormatUChar4Normalized };
+    static const MTLVertexFormat kUShortNormalized[] = {
+        MTLVertexFormatUShortNormalized, MTLVertexFormatUShort2Normalized,
+        MTLVertexFormatUShort3Normalized, MTLVertexFormatUShort4Normalized };
+
+    // Integers reach the shader as they are only for bone indices, the one attribute it
+    // declares as integers. Any other integer attribute is a normalized fraction.
+    const bool isInteger = source->getSemantic() == VROGeometrySourceSemantic::BoneIndices;
     switch (source->getBytesPerComponent()) {
-        // 1-byte integer components (e.g. JOINTS_0 stored as UNSIGNED_BYTE)
         case 1:
-            switch (source->getComponentsPerVertex()) {
-                case 4: return MTLVertexFormatUChar4;
-                default: pabort(); return MTLVertexFormatUChar4;
-            }
-
+            return (isInteger ? kUChar : kUCharNormalized)[components - 1];
         case 2:
-            if (!source->isFloatComponents()) {
-                // 2-byte unsigned integer (e.g. JOINTS_0 stored as UNSIGNED_SHORT)
-                switch (source->getComponentsPerVertex()) {
-                    case 4: return MTLVertexFormatUShort4;
-                    default: pabort(); return MTLVertexFormatUShort4;
-                }
+            if (source->isFloatComponents()) {
+                return kHalf[components - 1];
             }
-            switch (source->getComponentsPerVertex()) {
-                case 1:
-                    return MTLVertexFormatFloat;
-
-                case 2:
-                    return MTLVertexFormatFloat2;
-
-                case 3:
-                    return MTLVertexFormatFloat3;
-
-                case 4:
-                    return MTLVertexFormatFloat4;
-
-                default:
-                    pabort();
-                    return MTLVertexFormatFloat;
-            }
-            
+            return (isInteger ? kUShort : kUShortNormalized)[components - 1];
         case 4:
-            switch (source->getComponentsPerVertex()) {
-                case 1:
-                    return MTLVertexFormatFloat;
-                    
-                case 2:
-                    return MTLVertexFormatFloat2;
-                    
-                case 3:
-                    return MTLVertexFormatFloat3;
-                    
-                case 4:
-                    return MTLVertexFormatFloat4;
-                    
-                default:
-                    pabort();
-                    return MTLVertexFormatFloat;
-            }
-            
+            return (isInteger && !source->isFloatComponents() ? kUInt : kFloat)[components - 1];
         default:
-            pabort();
+            pabort("Vertex attributes have 1, 2 or 4 bytes per component, not %d", source->getBytesPerComponent());
             return MTLVertexFormatFloat;
     }
 }
@@ -476,19 +365,119 @@ MTLPrimitiveType VROGeometrySubstrateMetal::parsePrimitiveType(VROGeometryPrimit
     switch (primitive) {
         case VROGeometryPrimitiveType::Triangle:
             return MTLPrimitiveTypeTriangle;
-            
         case VROGeometryPrimitiveType::TriangleStrip:
             return MTLPrimitiveTypeTriangleStrip;
-            
         case VROGeometryPrimitiveType::Line:
             return MTLPrimitiveTypeLine;
-            
         case VROGeometryPrimitiveType::Point:
             return MTLPrimitiveTypePoint;
-            
-        default:
-            break;
     }
+    return MTLPrimitiveTypeTriangle;
+}
+
+#pragma mark - Pipelines
+
+id <MTLRenderPipelineState> VROGeometrySubstrateMetal::pipelineState(const VROGeometryElementMetal &element,
+                                                                     id <MTLFunction> vertexFunction,
+                                                                     id <MTLFunction> fragmentFunction,
+                                                                     const VROMetalTargetFormats &formats,
+                                                                     VROBlendMode blendMode,
+                                                                     MTLColorWriteMask colorWriteMask) {
+    PipelineKey key;
+    key.vertexArray      = element.vertexArray;
+    key.vertexFunction   = (const void *)vertexFunction;
+    key.fragmentFunction = (const void *)fragmentFunction;
+    key.formats          = formats;
+    key.blendMode        = (int)blendMode;
+    key.colorWriteMask   = colorWriteMask;
+
+    auto it = _pipelineStates.find(key);
+    if (it != _pipelineStates.end()) {
+        return it->second;
+    }
+
+    MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+    descriptor.label = @"VROGeometry";
+    descriptor.vertexFunction   = vertexFunction;
+    descriptor.fragmentFunction = fragmentFunction;
+    descriptor.vertexDescriptor = _vertexArrays[element.vertexArray].descriptor;
+    descriptor.sampleCount      = formats.sampleCount;
+    descriptor.depthAttachmentPixelFormat   = formats.depth;
+    descriptor.stencilAttachmentPixelFormat = formats.stencil;
+
+    // The mask and bloom attachments blend as the colour does, so a tone-mapped transparent
+    // surface fades its mask the same way it fades its colour. OpenGL has one blend state
+    // and one colour mask for all of them too.
+    for (int i = 0; i < formats.colorAttachmentCount; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *attachment = descriptor.colorAttachments[i];
+        attachment.pixelFormat = formats.color;
+        attachment.writeMask   = colorWriteMask;
+        VROMetalApplyBlendMode(attachment, blendMode);
+    }
+
+    NSError *error = nil;
+    id <MTLRenderPipelineState> state = [_device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    [descriptor release];
+    if (!state) {
+        // Cached all the same: building it again on every draw would only fail again.
+        perr("Metal pipeline state for %s failed: %s",
+             vertexFunction ? [vertexFunction.name UTF8String] : "a missing vertex function",
+             error ? [[error localizedDescription] UTF8String] : "unknown error");
+    }
+    _pipelineStates[key] = state;
+    return state;
+}
+
+#pragma mark - Drawing
+
+void VROGeometrySubstrateMetal::bindVertexStage(const VROGeometry &geometry,
+                                                const VROGeometryElementMetal &element,
+                                                const VROMatrix4f &transform,
+                                                const VROMatrix4f &normalMatrix,
+                                                const VRORenderContext &context,
+                                                id <MTLRenderCommandEncoder> encoder) {
+    VROMatrix4f viewMatrix = context.getViewMatrix();
+    VROMatrix4f projectionMatrix = context.getProjectionMatrix();
+    if (geometry.isCameraEnclosure()) {
+        viewMatrix = context.getEnclosureViewMatrix();
+    }
+    if (geometry.isScreenSpace()) {
+        // Screen space geometry is specified in viewport coordinates: it does not respond
+        // to the camera, and uses an orthographic projection.
+        viewMatrix = VROMatrix4f();
+        projectionMatrix = context.getOrthographicMatrix();
+    }
+    const VROMatrix4f modelview = viewMatrix.multiply(transform);
+
+    // Copied into the command buffer, because one geometry can be drawn several times in a
+    // frame with different matrices: from a light for the shadow map, once per eye, once
+    // per node that shares it.
+    VROViewUniforms uniforms = {};
+    uniforms.normal_matrix               = toMatrixFloat4x4(normalMatrix);
+    uniforms.model_matrix                = toMatrixFloat4x4(transform);
+    uniforms.modelview_matrix            = toMatrixFloat4x4(modelview);
+    uniforms.modelview_projection_matrix = toMatrixFloat4x4(projectionMatrix.multiply(modelview));
+    uniforms.view_matrix                 = toMatrixFloat4x4(viewMatrix);
+    uniforms.projection_matrix           = toMatrixFloat4x4(projectionMatrix);
+    uniforms.camera_position             = toVectorFloat3(context.getCamera().getPosition());
+    [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:kViewUniformsIndex];
+
+    [encoder setVertexBuffer:_vertexArrays[element.vertexArray].buffer offset:0 atIndex:kVertexBufferIndex];
+    [encoder setVertexBuffer:_defaultAttributes offset:0 atIndex:kDefaultAttributesBufferIndex];
+    if (_boneUBO) {
+        [encoder setVertexBuffer:_boneUBO->getBuffer() offset:0 atIndex:kBoneBufferIndex];
+    }
+}
+
+void VROGeometrySubstrateMetal::drawElement(const VROGeometryElementMetal &element,
+                                            id <MTLRenderCommandEncoder> encoder,
+                                            int instanceCount) {
+    [encoder drawIndexedPrimitives:element.primitiveType
+                        indexCount:element.indexCount
+                         indexType:element.indexType
+                       indexBuffer:element.buffer
+                 indexBufferOffset:0
+                     instanceCount:instanceCount];
 }
 
 void VROGeometrySubstrateMetal::render(const VROGeometry &geometry,
@@ -499,260 +488,163 @@ void VROGeometrySubstrateMetal::render(const VROGeometry &geometry,
                                        const std::shared_ptr<VROMaterial> &material,
                                        const VRORenderContext &context,
                                        std::shared_ptr<VRODriver> &driver) {
-    
+    drawMaterial(geometry, elementIndex, transform, normalMatrix, opacity, material, context, driver);
+}
+
+void VROGeometrySubstrateMetal::drawMaterial(const VROGeometry &geometry,
+                                             int elementIndex,
+                                             const VROMatrix4f &transform,
+                                             const VROMatrix4f &normalMatrix,
+                                             float opacity,
+                                             const std::shared_ptr<VROMaterial> &material,
+                                             const VRORenderContext &context,
+                                             std::shared_ptr<VRODriver> &driver) {
     VRODriverMetal &metal = (VRODriverMetal &)(*driver);
-    id <MTLRenderCommandEncoder> renderEncoder = metal.getActiveEncoder();
-    
-    int frame = context.getFrame();
-    VROEyeType eyeType = context.getEyeType();
-    
-    VROMatrix4f viewMatrix = context.getViewMatrix();
-    VROMatrix4f projectionMatrix = context.getProjectionMatrix();
-    
-    if (geometry.isCameraEnclosure()) {
-        viewMatrix = context.getEnclosureViewMatrix();
+    id <MTLRenderCommandEncoder> encoder = metal.getActiveEncoder();
+    if (!encoder || elementIndex < 0 || elementIndex >= (int)_elements.size()) {
+        return;
     }
-    
-    [renderEncoder pushDebugGroup:@"VROGeometry"];
-    VROGeometryElementMetal element = _elements[elementIndex];
-    
-    /*
-     Configure the view uniforms.
-     */
-    VROMatrix4f modelview = viewMatrix.multiply(transform);
-    VROViewUniforms *viewUniforms = (VROViewUniforms *)_viewUniformsBuffer->getWritableContents(eyeType, frame);
-    
-    viewUniforms->normal_matrix = toMatrixFloat4x4(normalMatrix);
-    viewUniforms->model_matrix = toMatrixFloat4x4(transform);
-    viewUniforms->modelview_matrix = toMatrixFloat4x4(modelview);
-    viewUniforms->modelview_projection_matrix = toMatrixFloat4x4(projectionMatrix.multiply(modelview));
-    viewUniforms->view_matrix = toMatrixFloat4x4(viewMatrix);
-    viewUniforms->projection_matrix = toMatrixFloat4x4(projectionMatrix);
-    viewUniforms->camera_position = toVectorFloat3(context.getCamera().getPosition());
-    
-    [renderEncoder setVertexBuffer:_viewUniformsBuffer->getMTLBuffer(eyeType)
-                            offset:_viewUniformsBuffer->getWriteOffset(frame) atIndex:1];
-    
-    /*
-     Determine if the material has been updated. If so, we need to update our pipeline and
-     depth states.
-     */
-    if (material->isUpdated()) {
-        for (auto &entry : _elementPipelineStates[elementIndex]) {
-            [entry.second release];
-        }
-        _elementPipelineStates[elementIndex].clear();
-        _elementDepthStates[elementIndex] = createDepthStencilState(material, metal.getDevice());
+    const VROGeometryElementMetal &element = _elements[elementIndex];
+    if (element.indexCount <= 0 || element.vertexArray < 0) {
+        return;
     }
 
     VROMaterialSubstrateMetal *substrate = static_cast<VROMaterialSubstrateMetal *>(material->getSubstrate(driver));
-    const TargetConfig config = currentTargetConfig(metal);
-    id <MTLRenderPipelineState> pipelineState = pipelineStateForElement(elementIndex, material, metal, config);
-    id <MTLDepthStencilState> depthState = _elementDepthStates[elementIndex];
-    
-    if (elementIndex < (int)_vars.size()) {
-        [renderEncoder setVertexBuffer:_vars[elementIndex].buffer offset:0 atIndex:0];
+    const VROMetalTargetFormats formats = metal.getTargetFormats();
+    const VROMetalRasterState &raster = metal.getRasterState();
+    id <MTLFunction> fragmentFunction = substrate->getFragmentProgramForAttachments(formats.colorAttachmentCount);
+    if (!substrate->getVertexProgram() || !fragmentFunction) {
+        return;
     }
-    if (_needsFakeColorBuffer) {
-        [renderEncoder setVertexBuffer:_fakeColorBuffer offset:0 atIndex:6];
-    }
-
-    // Upload latest bone transforms and bind at buffer(5) for skinned geometry.
-    if (_boneUBO && geometry.getSkinner()) {
-        _boneUBO->update(geometry.getSkinner());
-        [renderEncoder setVertexBuffer:_boneUBO->getBuffer() offset:0 atIndex:5];
+    id <MTLRenderPipelineState> state = pipelineState(element, substrate->getVertexProgram(), fragmentFunction,
+                                                      formats, raster.blendMode, raster.colorWriteMask());
+    if (!state) {
+        return;
     }
 
-    // Instanced draw path for particle emitters (VROParticleUBOMetal).
-    // Each draw call covers a window of up to kMaxParticlesPerUBO particles.
-    const std::shared_ptr<VROInstancedUBO> &instancedUBO = geometry.getInstancedUBO();
-    if (instancedUBO) {
-        if (VROParticleUBOMetal *metalUBO = dynamic_cast<VROParticleUBOMetal *>(instancedUBO.get())) {
-            metalUBO->setEncoder(renderEncoder);
-            int numDrawCalls = metalUBO->getNumberOfDrawCalls();
-            if (numDrawCalls > 0) {
-                for (int i = 0; i < numDrawCalls; i++) {
-                    int instances = metalUBO->bindDrawData(i);
-                    if (instances > 0) {
-                        renderMaterial(substrate, element, pipelineState, depthState,
-                                       renderEncoder, opacity, context, driver, instances);
-                    }
-                }
-                [renderEncoder popDebugGroup];
-                return;
+    [encoder pushDebugGroup:@"VROGeometry"];
+    [encoder setRenderPipelineState:state];
+    metal.applyRasterState(encoder, formats);
+    bindVertexStage(geometry, element, transform, normalMatrix, context, encoder);
+    substrate->bindMaterialUniforms(opacity, geometry, *driver, encoder);
+    bindTextures(substrate, encoder, driver);
+
+    VROParticleUBOMetal *particles = dynamic_cast<VROParticleUBOMetal *>(geometry.getInstancedUBO().get());
+    if (particles) {
+        // Each draw covers a window of up to kMaxParticlesPerUBO particles.
+        particles->setEncoder(encoder);
+        const int numDrawCalls = particles->getNumberOfDrawCalls();
+        for (int i = 0; i < numDrawCalls; i++) {
+            const int instances = particles->bindDrawData(i);
+            if (instances > 0) {
+                drawElement(element, encoder, instances);
             }
         }
     }
-
-    // Bind dummy buffers at slot 7 to satisfy Metal validation for any shader compiled
-    // from ViroShadersSource.txt, which declares particle_transforms/particle_colors params
-    // in all lighting functions. The particle path overrides these with real data via
-    // bindDrawData() above; this covers every other draw call.
-    // 64 bytes: large enough for float4x4 (vertex slot) and float4 (fragment slot).
-    static id<MTLBuffer> sParticleDummyBuffer = nil;
-    if (!sParticleDummyBuffer) {
-        uint8_t z[64] = {};
-        sParticleDummyBuffer = [metal.getDevice() newBufferWithBytes:z
-                                                              length:64
-                                                             options:MTLResourceStorageModeShared];
-        sParticleDummyBuffer.label = @"VRODummyParticleBuffer";
+    else {
+        // Every lighting function declares the particle buffers, and Metal requires a buffer
+        // for each declared argument. Large enough for one transform.
+        static const float kNoParticles[16] = {};
+        [encoder setVertexBytes:kNoParticles length:sizeof(kNoParticles) atIndex:kParticleBufferIndex];
+        [encoder setFragmentBytes:kNoParticles length:sizeof(kNoParticles) atIndex:kParticleBufferIndex];
+        drawElement(element, encoder);
     }
-    [renderEncoder setVertexBuffer:sParticleDummyBuffer offset:0 atIndex:7];
-    [renderEncoder setFragmentBuffer:sParticleDummyBuffer offset:0 atIndex:7];
-
-    /*
-     Note that outgoing materials share the same pipeline state as their counterparts. This is because
-     they always have the same shaders and vertex layouts.
-     */
-    renderMaterial(substrate, element, pipelineState, depthState, renderEncoder, opacity,
-                   context, driver);
-
-    [renderEncoder popDebugGroup];
+    [encoder popDebugGroup];
 }
 
-// ── Silhouette rendering ─────────────────────────────────────────────────────
-//
-// Used by the shadow-map pass (depth-only target) and the portal stencil passes
-// (colour target with the write mask disabled). Both cases write depth and nothing
-// else, so the plain pipeline has no fragment stage at all and the textured one has a
-// void fragment stage that only discards cut-out fragments.
-
-id <MTLDepthStencilState> VROGeometrySubstrateMetal::silhouetteDepthState(VRODriverMetal &metal) {
-    if (_silhouetteDepthState) {
-        return _silhouetteDepthState;
+/*
+ Bind a texture and its own sampler at the given fragment index. The blank texture stands
+ in for one that is not available yet, such as a video before its first frame.
+ */
+static void bindFragmentTexture(const std::shared_ptr<VROTexture> &texture, int index,
+                                id <MTLRenderCommandEncoder> encoder, std::shared_ptr<VRODriver> &driver) {
+    VROTextureSubstrateMetal *substrate =
+        texture ? (VROTextureSubstrateMetal *)texture->getSubstrate(0, driver, true) : nullptr;
+    if (!substrate || substrate->getTexture() == nil) {
+        std::shared_ptr<VROTexture> blank =
+            getBlankTexture(texture ? texture->getType() : VROTextureType::Texture2D);
+        substrate = blank ? (VROTextureSubstrateMetal *)blank->getSubstrate(0, driver, true) : nullptr;
     }
-    MTLDepthStencilDescriptor *descriptor = [MTLDepthStencilDescriptor new];
-    descriptor.depthCompareFunction = MTLCompareFunctionLess;
-    descriptor.depthWriteEnabled    = YES;
-    _silhouetteDepthState = [metal.getDevice() newDepthStencilStateWithDescriptor:descriptor];
-    [descriptor release];
-    return _silhouetteDepthState;
+    if (!substrate) {
+        return;
+    }
+    // Texture n pairs with sampler n (VRO_MATERIAL_TEXTURE_SLOTS in VROSharedStructures.h).
+    [encoder setFragmentTexture:substrate->getTexture() atIndex:index];
+    [encoder setFragmentSamplerState:substrate->getSampler() atIndex:index];
 }
 
-id <MTLRenderPipelineState> VROGeometrySubstrateMetal::silhouettePipelineState(VRODriverMetal &metal,
-                                                                              bool skinned,
-                                                                              bool textured) {
-    // A silhouette is drawn into whatever target is bound: the shadow map's depth-only
-    // target, or a colour target during a portal pass. The pipeline's attachment
-    // formats have to match that target, so they are part of the cache key.
-    MTLPixelFormat colorFormat = MTLPixelFormatInvalid;
-    MTLPixelFormat depthFormat = metal.getDepthPixelFormat();
-
-    std::shared_ptr<VRORenderTarget> boundTarget = metal.getRenderTarget();
-    VRORenderTargetMetal *target = dynamic_cast<VRORenderTargetMetal *>(boundTarget.get());
-    if (target && !target->isDisplay()) {
-        id <MTLTexture> color = target->getMetalTexture(0);
-        id <MTLTexture> depth = target->getMetalDepthTexture();
-        colorFormat = color ? color.pixelFormat : MTLPixelFormatInvalid;
-        depthFormat = depth ? depth.pixelFormat : MTLPixelFormatInvalid;
-    } else {
-        colorFormat = metal.getColorPixelFormat();
+void VROGeometrySubstrateMetal::bindTextures(VROMaterialSubstrateMetal *material,
+                                             id <MTLRenderCommandEncoder> encoder,
+                                             std::shared_ptr<VRODriver> &driver) {
+    const std::vector<std::shared_ptr<VROTexture>> &textures = material->getTextures();
+    for (int i = 0; i < (int)textures.size(); i++) {
+        bindFragmentTexture(textures[i], i, encoder, driver);
     }
-
-    const uint64_t key = (uint64_t)(skinned ? 1 : 0)
-                       | ((uint64_t)(textured ? 1 : 0) << 1)
-                       | ((uint64_t)colorFormat << 8)
-                       | ((uint64_t)depthFormat << 32);
-    auto it = _silhouettePipelineStates.find(key);
-    if (it != _silhouettePipelineStates.end()) {
-        return it->second;
+    // The PBR maps, at 8-11.
+    for (const std::pair<int, std::shared_ptr<VROTexture>> &indexed : material->getIndexedTextures()) {
+        bindFragmentTexture(indexed.second, indexed.first, encoder, driver);
     }
-
-    id <MTLLibrary> library = metal.getLibrary();
-    if (!library) {
-        return nil;
-    }
-    id <MTLFunction> vertexFunction =
-        [library newFunctionWithName:skinned ? @"silhouette_skinned_vertex" : @"silhouette_vertex"];
-    id <MTLFunction> fragmentFunction =
-        textured ? [library newFunctionWithName:@"silhouette_fragment_textured"] : nil;
-    if (!vertexFunction || (textured && !fragmentFunction)) {
-        pinfo("VROGeometrySubstrateMetal: missing silhouette shader (skinned=%d textured=%d)",
-              skinned, textured);
-        [vertexFunction release];
-        [fragmentFunction release];
-        return nil;
-    }
-
-    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
-    descriptor.vertexFunction   = vertexFunction;
-    descriptor.fragmentFunction = fragmentFunction;
-    descriptor.vertexDescriptor = _vertexDescriptor;
-    descriptor.sampleCount      = 1;
-    descriptor.depthAttachmentPixelFormat = depthFormat;
-    if (depthFormat == MTLPixelFormatDepth32Float_Stencil8) {
-        descriptor.stencilAttachmentPixelFormat = depthFormat;
-    }
-    if (colorFormat != MTLPixelFormatInvalid) {
-        descriptor.colorAttachments[0].pixelFormat = colorFormat;
-        // Depth (and stencil) only — leave the colour buffer untouched. This is the
-        // Metal equivalent of VRODriver::setRenderTargetColorWritingMask(VROColorMaskNone),
-        // which cannot be encoder state here because Metal bakes the mask into the pipeline.
-        descriptor.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
-    }
-
-    NSError *error = nil;
-    id <MTLRenderPipelineState> state =
-        [metal.getDevice() newRenderPipelineStateWithDescriptor:descriptor error:&error];
-    [descriptor release];
-    [vertexFunction release];
-    [fragmentFunction release];
-
-    if (!state) {
-        pinfo("VROGeometrySubstrateMetal: silhouette pipeline failed: %s",
-              error ? [[error localizedDescription] UTF8String] : "unknown");
-        return nil;
-    }
-    _silhouettePipelineStates[key] = state;
-    return state;
 }
 
-id <MTLRenderPipelineState> VROGeometrySubstrateMetal::trackingAreaPipelineState(VRODriverMetal &metal,
-                                                                                bool skinned,
-                                                                                MTLPixelFormat colorFormat,
-                                                                                MTLPixelFormat depthFormat) {
-    const uint64_t key = (uint64_t)(skinned ? 1 : 0)
-                       | ((uint64_t)colorFormat << 8)
-                       | ((uint64_t)depthFormat << 32);
-    auto it = _trackingAreaPipelineStates.find(key);
-    if (it != _trackingAreaPipelineStates.end()) {
-        return it->second;
-    }
+#pragma mark - Silhouettes
 
-    id <MTLLibrary> library = metal.getLibrary();
-    if (!library) {
-        return nil;
+/*
+ Used by the shadow pass, into a depth-only target. The caller has bound the material's
+ properties, so depth, culling and colour mask come from the driver as for any draw. With
+ no fragment stage nothing could write colour, so that mask is always off.
+ */
+void VROGeometrySubstrateMetal::renderSilhouette(const VROGeometry &geometry,
+                                                 VROMatrix4f transform,
+                                                 std::shared_ptr<VROMaterial> &material,
+                                                 const VRORenderContext &context,
+                                                 std::shared_ptr<VRODriver> &driver) {
+    VRODriverMetal &metal = (VRODriverMetal &)(*driver);
+    id <MTLRenderCommandEncoder> encoder = metal.getActiveEncoder();
+    if (!encoder) {
+        return;
     }
-    id <MTLFunction> vertexProgram = [library newFunctionWithName:
-        skinned ? @"tracking_area_skinned_vertex" : @"tracking_area_vertex"];
-    id <MTLFunction> fragmentProgram = [library newFunctionWithName:@"tracking_area_fragment"];
-    if (!vertexProgram || !fragmentProgram) {
-        pinfo("VROGeometrySubstrateMetal: tracking area shaders missing from the library");
-        return nil;
+    // The material is built by shared code that knows nothing of MSL, so the skinned
+    // variant is a second vertex function rather than a shader modifier.
+    id <MTLFunction> vertexFunction = VROMaterialSubstrateMetal::getPooledFunction(
+        _boneUBO ? "silhouette_skinned_vertex" : "silhouette_vertex", metal.getLibrary());
+    if (!vertexFunction) {
+        return;
     }
+    const VROMetalTargetFormats formats = metal.getTargetFormats();
 
-    MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
-    descriptor.label = @"VROTrackingArea";
-    descriptor.vertexFunction = vertexProgram;
-    descriptor.fragmentFunction = fragmentProgram;
-    descriptor.vertexDescriptor = _vertexDescriptor;
-    descriptor.colorAttachments[0].pixelFormat = colorFormat;
-    descriptor.depthAttachmentPixelFormat = depthFormat;
-    // No blending: this is an id, not a colour. Blending two ids would produce a third that
-    // belongs to nothing.
-    descriptor.colorAttachments[0].blendingEnabled = NO;
-
-    NSError *error = nil;
-    id <MTLRenderPipelineState> pipelineState =
-        [metal.getDevice() newRenderPipelineStateWithDescriptor:descriptor error:&error];
-    if (!pipelineState) {
-        pinfo("VROGeometrySubstrateMetal: tracking area pipeline failed: %s",
-              error.localizedDescription.UTF8String);
-        return nil;
+    [encoder pushDebugGroup:@"VROSilhouette"];
+    metal.applyRasterState(encoder, formats);
+    for (const VROGeometryElementMetal &element : _elements) {
+        if (element.indexCount <= 0 || element.vertexArray < 0) {
+            continue;
+        }
+        id <MTLRenderPipelineState> state = pipelineState(element, vertexFunction, nil, formats,
+                                                          VROBlendMode::None, MTLColorWriteMaskNone);
+        if (!state) {
+            continue;
+        }
+        [encoder setRenderPipelineState:state];
+        // Silhouettes ignore lighting, so the normal matrix can be identity.
+        bindVertexStage(geometry, element, transform, VROMatrix4f(), context, encoder);
+        drawElement(element, encoder);
     }
-    _trackingAreaPipelineStates[key] = pipelineState;
-    return pipelineState;
+    [encoder popDebugGroup];
 }
+
+/*
+ Used by the portal passes to write the stencil. The material's shader decides, from the
+ texture's alpha, which fragments survive.
+ */
+void VROGeometrySubstrateMetal::renderSilhouetteTextured(const VROGeometry &geometry,
+                                                         int element,
+                                                         VROMatrix4f transform,
+                                                         std::shared_ptr<VROMaterial> &material,
+                                                         const VRORenderContext &context,
+                                                         std::shared_ptr<VRODriver> &driver) {
+    drawMaterial(geometry, element, transform, VROMatrix4f(), 1.0, material, context, driver);
+}
+
+#pragma mark - Tracking Areas
 
 void VROGeometrySubstrateMetal::renderTrackingArea(const VROGeometry &geometry,
                                                    const VROMatrix4f &transform,
@@ -760,242 +652,40 @@ void VROGeometrySubstrateMetal::renderTrackingArea(const VROGeometry &geometry,
                                                    const VRORenderContext &context,
                                                    std::shared_ptr<VRODriver> &driver) {
     VRODriverMetal &metal = (VRODriverMetal &)(*driver);
-    id <MTLRenderCommandEncoder> renderEncoder = metal.getActiveEncoder();
-    if (!renderEncoder) {
+    id <MTLRenderCommandEncoder> encoder = metal.getActiveEncoder();
+    if (!encoder) {
         return;
     }
-
-    std::shared_ptr<VRORenderTarget> boundTarget = metal.getRenderTarget();
-    VRORenderTargetMetal *target = dynamic_cast<VRORenderTargetMetal *>(boundTarget.get());
-    if (!target) {
+    id <MTLFunction> vertexFunction = VROMaterialSubstrateMetal::getPooledFunction(
+        _boneUBO ? "tracking_area_skinned_vertex" : "tracking_area_vertex", metal.getLibrary());
+    id <MTLFunction> fragmentFunction = VROMaterialSubstrateMetal::getPooledFunction(
+        "tracking_area_fragment", metal.getLibrary());
+    if (!vertexFunction || !fragmentFunction) {
         return;
     }
-    id <MTLTexture> color = target->getMetalTexture(0);
-    id <MTLTexture> depth = target->getMetalDepthTexture();
-    if (!color) {
-        return;
-    }
+    const VROMetalTargetFormats formats = metal.getTargetFormats();
+    const bool hasDepth = formats.depth != MTLPixelFormatInvalid;
 
-    const bool skinned = geometry.getSkinner() != nullptr;
-    id <MTLRenderPipelineState> pipelineState =
-        trackingAreaPipelineState(metal, skinned, color.pixelFormat,
-                                  depth ? depth.pixelFormat : MTLPixelFormatInvalid);
-    if (!pipelineState) {
-        return;
-    }
-
-    VROMatrix4f viewMatrix = context.getViewMatrix();
-    const VROMatrix4f projectionMatrix = context.getProjectionMatrix();
-    if (geometry.isCameraEnclosure()) {
-        viewMatrix = context.getEnclosureViewMatrix();
-    }
-    const VROMatrix4f modelview = viewMatrix.multiply(transform);
-
-    // setVertexBytes rather than the shared uniforms buffer, for the reason documented on the
-    // silhouette path: this is a second draw of the same geometry within one frame, and a shared
-    // slot would be overwritten before the command buffer executes.
-    VROViewUniforms viewUniforms = {};
-    viewUniforms.normal_matrix = toMatrixFloat4x4(transform.invert().transpose());
-    viewUniforms.model_matrix = toMatrixFloat4x4(transform);
-    viewUniforms.modelview_matrix = toMatrixFloat4x4(modelview);
-    viewUniforms.modelview_projection_matrix = toMatrixFloat4x4(projectionMatrix.multiply(modelview));
-    viewUniforms.view_matrix = toMatrixFloat4x4(viewMatrix);
-    viewUniforms.projection_matrix = toMatrixFloat4x4(projectionMatrix);
-    viewUniforms.camera_position = toVectorFloat3(context.getCamera().getPosition());
-
-    [renderEncoder pushDebugGroup:@"VROTrackingArea"];
-    [renderEncoder setRenderPipelineState:pipelineState];
-    [renderEncoder setDepthStencilState:silhouetteDepthState(metal)];
-    [renderEncoder setVertexBytes:&viewUniforms length:sizeof(viewUniforms) atIndex:1];
-
-    const uint32_t value = renderValue;
-    [renderEncoder setFragmentBytes:&value length:sizeof(value) atIndex:2];
-
-    if (skinned && _boneUBO) {
-        _boneUBO->update(geometry.getSkinner());
-        [renderEncoder setVertexBuffer:_boneUBO->getBuffer() offset:0 atIndex:5];
-    }
-
-    for (int i = 0; i < (int)_elements.size(); i++) {
-        if (i < (int)_vars.size()) {
-            [renderEncoder setVertexBuffer:_vars[i].buffer offset:0 atIndex:0];
+    [encoder pushDebugGroup:@"VROTrackingArea"];
+    [encoder setCullMode:MTLCullModeNone];
+    [encoder setDepthStencilState:metal.getDepthStencilState(hasDepth, hasDepth)];
+    [encoder setFragmentBytes:&renderValue length:sizeof(renderValue) atIndex:2];
+    for (const VROGeometryElementMetal &element : _elements) {
+        if (element.indexCount <= 0 || element.vertexArray < 0) {
+            continue;
         }
-        VROGeometryElementMetal &metalElement = _elements[i];
-        [renderEncoder drawIndexedPrimitives:metalElement.primitiveType
-                                  indexCount:metalElement.indexCount
-                                   indexType:metalElement.indexType
-                                 indexBuffer:metalElement.buffer
-                           indexBufferOffset:0];
-    }
-    [renderEncoder popDebugGroup];
-}
-
-void VROGeometrySubstrateMetal::drawSilhouette(const VROGeometry &geometry,
-                                               int element,
-                                               VROMatrix4f transform,
-                                               std::shared_ptr<VROMaterial> &material,
-                                               bool textured,
-                                               const VRORenderContext &context,
-                                               std::shared_ptr<VRODriver> &driver) {
-    VRODriverMetal &metal = (VRODriverMetal &)(*driver);
-    id <MTLRenderCommandEncoder> renderEncoder = metal.getActiveEncoder();
-    if (!renderEncoder) {
-        return;
-    }
-
-    const bool skinned = geometry.getSkinner() != nullptr;
-    id <MTLRenderPipelineState> pipelineState = silhouettePipelineState(metal, skinned, textured);
-    if (!pipelineState) {
-        return;
-    }
-
-    // The silhouette is rendered from the light's point of view, so the projection and
-    // view matrices here are the shadow pass's, not the camera's.
-    VROMatrix4f viewMatrix = context.getViewMatrix();
-    const VROMatrix4f projectionMatrix = context.getProjectionMatrix();
-    if (geometry.isCameraEnclosure()) {
-        viewMatrix = context.getEnclosureViewMatrix();
-    }
-    const VROMatrix4f modelview = viewMatrix.multiply(transform);
-
-    // Deliberately NOT _viewUniformsBuffer: that buffer has a single slot per
-    // (eye, frame), so the silhouette pass and the main pass would share it. Metal
-    // executes the command buffer after both have written, so the shadow map would be
-    // rendered with whichever matrices were written last — the camera's, not the
-    // light's. setVertexBytes copies into the command buffer at encode time, which is
-    // what a second draw of the same geometry in one frame needs. VROViewUniforms is a
-    // few hundred bytes, far below the setVertexBytes limit.
-    VROViewUniforms viewUniforms = {};
-    viewUniforms.normal_matrix = toMatrixFloat4x4(transform.invert().transpose());
-    viewUniforms.model_matrix = toMatrixFloat4x4(transform);
-    viewUniforms.modelview_matrix = toMatrixFloat4x4(modelview);
-    viewUniforms.modelview_projection_matrix = toMatrixFloat4x4(projectionMatrix.multiply(modelview));
-    viewUniforms.view_matrix = toMatrixFloat4x4(viewMatrix);
-    viewUniforms.projection_matrix = toMatrixFloat4x4(projectionMatrix);
-    viewUniforms.camera_position = toVectorFloat3(context.getCamera().getPosition());
-
-    [renderEncoder pushDebugGroup:@"VROSilhouette"];
-    [renderEncoder setRenderPipelineState:pipelineState];
-    [renderEncoder setDepthStencilState:silhouetteDepthState(metal)];
-    [renderEncoder setVertexBytes:&viewUniforms length:sizeof(viewUniforms) atIndex:1];
-
-    if (skinned && _boneUBO) {
-        _boneUBO->update(geometry.getSkinner());
-        [renderEncoder setVertexBuffer:_boneUBO->getBuffer() offset:0 atIndex:5];
-    }
-
-    if (textured && material) {
-        VROMaterialSubstrateMetal *substrate =
-            static_cast<VROMaterialSubstrateMetal *>(material->getSubstrate(driver));
-        const std::vector<std::shared_ptr<VROTexture>> &textures = substrate->getTextures();
-        if (!textures.empty() && textures[0]) {
-            VROTextureSubstrateMetal *textureSubstrate =
-                (VROTextureSubstrateMetal *)textures[0]->getSubstrate(0, driver, true);
-            if (textureSubstrate) {
-                [renderEncoder setFragmentTexture:textureSubstrate->getTexture() atIndex:0];
-            }
+        // No blending: this is an id, and blending two would give a third that belongs to
+        // nothing.
+        id <MTLRenderPipelineState> state = pipelineState(element, vertexFunction, fragmentFunction, formats,
+                                                          VROBlendMode::None, MTLColorWriteMaskAll);
+        if (!state) {
+            continue;
         }
+        [encoder setRenderPipelineState:state];
+        bindVertexStage(geometry, element, transform, VROMatrix4f(), context, encoder);
+        drawElement(element, encoder);
     }
-
-    const int first = (element < 0) ? 0 : element;
-    const int last  = (element < 0) ? (int)_elements.size() : (element + 1);
-    for (int i = first; i < last && i < (int)_elements.size(); i++) {
-        if (i < (int)_vars.size()) {
-            [renderEncoder setVertexBuffer:_vars[i].buffer offset:0 atIndex:0];
-        }
-        VROGeometryElementMetal &metalElement = _elements[i];
-        [renderEncoder drawIndexedPrimitives:metalElement.primitiveType
-                                  indexCount:metalElement.indexCount
-                                   indexType:metalElement.indexType
-                                 indexBuffer:metalElement.buffer
-                           indexBufferOffset:0];
-    }
-    [renderEncoder popDebugGroup];
-}
-
-void VROGeometrySubstrateMetal::renderSilhouette(const VROGeometry &geometry,
-                                                 VROMatrix4f transform,
-                                                 std::shared_ptr<VROMaterial> &material,
-                                                 const VRORenderContext &context,
-                                                 std::shared_ptr<VRODriver> &driver) {
-    drawSilhouette(geometry, -1, transform, material, false, context, driver);
-}
-
-void VROGeometrySubstrateMetal::renderSilhouetteTextured(const VROGeometry &geometry,
-                                                         int element,
-                                                         VROMatrix4f transform,
-                                                         std::shared_ptr<VROMaterial> &material,
-                                                         const VRORenderContext &context,
-                                                         std::shared_ptr<VRODriver> &driver) {
-    drawSilhouette(geometry, element, transform, material, true, context, driver);
-}
-
-void VROGeometrySubstrateMetal::renderMaterial(VROMaterialSubstrateMetal *material,
-                                               VROGeometryElementMetal &element,
-                                               id <MTLRenderPipelineState> pipelineState,
-                                               id <MTLDepthStencilState> depthStencilState,
-                                               id <MTLRenderCommandEncoder> renderEncoder,
-                                               float opacity,
-                                               const VRORenderContext &renderContext,
-                                               std::shared_ptr<VRODriver> &driver,
-                                               int instanceCount) {
-    
-    int frame = renderContext.getFrame();
-    VROEyeType eyeType = renderContext.getEyeType();
-    
-    if (!pipelineState) {
-        NSLog(@"[Viro] nil pipelineState for element, skipping draw call");
-        return;
-    }
-    [renderEncoder setRenderPipelineState:pipelineState];
-    [renderEncoder setDepthStencilState:depthStencilState];
-    
-    VROConcurrentBuffer &materialBuffer = material->bindMaterialUniforms(opacity, eyeType, frame);
-    [renderEncoder setVertexBuffer:materialBuffer.getMTLBuffer(eyeType)
-                            offset:materialBuffer.getWriteOffset(frame)
-                           atIndex:2];
-    [renderEncoder setFragmentBuffer:materialBuffer.getMTLBuffer(eyeType)
-                              offset:materialBuffer.getWriteOffset(frame)
-                             atIndex:2];
-    
-    // Bind custom uniforms at index 3
-    VROConcurrentBuffer *customBuffer = material->getCustomUniformsBuffer();
-    if (customBuffer) {
-        [renderEncoder setVertexBuffer:customBuffer->getMTLBuffer(eyeType)
-                                offset:customBuffer->getWriteOffset(frame)
-                               atIndex:3];
-        [renderEncoder setFragmentBuffer:customBuffer->getMTLBuffer(eyeType)
-                                  offset:customBuffer->getWriteOffset(frame)
-                                 atIndex:3];
-    }
-    
-    const std::vector<std::shared_ptr<VROTexture>> &textures = material->getTextures();
-    for (int j = 0; j < textures.size(); ++j) {
-        VROTextureSubstrateMetal *substrate = (VROTextureSubstrateMetal *) textures[j]->getSubstrate(0, driver, true);
-        if (!substrate) {
-            // Use a blank placeholder if a texture is not yet available (i.e.
-            // during video texture loading)
-            std::shared_ptr<VROTexture> blank = getBlankTexture(VROTextureType::Texture2D);
-            substrate = (VROTextureSubstrateMetal *) blank->getSubstrate(0, driver, true);
-        }
-        
-        [renderEncoder setFragmentTexture:substrate->getTexture() atIndex:j];
-    }
-    for (const std::pair<int, std::shared_ptr<VROTexture>> &indexed : material->getIndexedTextures()) {
-        VROTextureSubstrateMetal *substrate = (VROTextureSubstrateMetal *) indexed.second->getSubstrate(0, driver, true);
-        if (!substrate) {
-            std::shared_ptr<VROTexture> blank = getBlankTexture(VROTextureType::Texture2D);
-            substrate = (VROTextureSubstrateMetal *) blank->getSubstrate(0, driver, true);
-        }
-        [renderEncoder setFragmentTexture:substrate->getTexture() atIndex:indexed.first];
-    }
-    
-    [renderEncoder drawIndexedPrimitives:element.primitiveType
-                              indexCount:element.indexCount
-                               indexType:element.indexType
-                             indexBuffer:element.buffer
-                       indexBufferOffset:0
-                           instanceCount:instanceCount];
+    [encoder popDebugGroup];
 }
 
 #endif

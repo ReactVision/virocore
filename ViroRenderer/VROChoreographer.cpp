@@ -113,6 +113,7 @@ void VROChoreographer::createRenderTargets() {
         };
         std::shared_ptr<VROShaderProgram> blitShader = VROImageShaderProgram::create(blitSamplers, blitCode, driver);
         _blitPostProcess = driver->newImagePostProcess(blitShader);
+        _blitPostProcess->setBlendMode(VROBlendMode::PremultiplyAlpha);
         _blitTarget = driver->newRenderTarget(colorType, 1, 1, false, true);
         _rttTarget = driver->newRenderTarget(VRORenderTargetType::ColorTexture, 1, 1, false, true);
 
@@ -132,7 +133,11 @@ void VROChoreographer::createRenderTargets() {
 
         // Depth-only target for capturing scene depth after the base render pass.
         // DepthTextureRaw creates a plain depth texture without PCF compare mode.
+        // Not on Metal, where shader modifiers cannot sample the scene depth: nothing
+        // would read the copy.
+#if !VRO_METAL
         _sceneDepthTarget = driver->newRenderTarget(VRORenderTargetType::DepthTextureRaw, 1, 1, false, false);
+#endif
 
         // Configure the number of render targets.
         // TODO: Consider making the assignment of render target attachments more dynamic.
@@ -157,9 +162,9 @@ void VROChoreographer::createRenderTargets() {
                 "uniform sampler2D hdr_texture;",
                 "uniform sampler2D bloom_texture;",
                 
-                // The HDR input is not premultiplied, so multiply its RGB by its alpha
+                // The HDR input is premultiplied: scene blending writes coverage
+                // to alpha (see VRODriverOpenGL::applyBlendFunction)
                 "highp vec4 base = texture(hdr_texture, v_texcoord);",
-                "base.rgb *= base.a;",
 
                 // The bloom input is already premultiplied (see VROGaussianBlurRenderPass)
                 "highp vec4 bloom = texture(bloom_texture, v_texcoord);",
@@ -307,6 +312,9 @@ void VROChoreographer::renderScene(std::shared_ptr<VROScene> scene,
             // Render the scene + bloom to the floating point HDR MRT target
             inputs.outputTarget = _hdrTarget;
             _baseRenderPass->render(scene, outgoingScene, inputs, context, driver);
+            if (_customPostOpaquePass) {
+                _customPostOpaquePass->render(scene, outgoingScene, inputs, context, driver);
+            }
 
             // Capture scene depth from the HDR target's depth renderbuffer into the
             // depth texture target, so the next frame can sample it.
@@ -358,6 +366,9 @@ void VROChoreographer::renderScene(std::shared_ptr<VROScene> scene,
             // Render the scene to the floating point HDR target
             inputs.outputTarget = _hdrTarget;
             _baseRenderPass->render(scene, outgoingScene, inputs, context, driver);
+            if (_customPostOpaquePass) {
+                _customPostOpaquePass->render(scene, outgoingScene, inputs, context, driver);
+            }
 
             // Capture scene depth for the next frame
             if (_sceneDepthTarget && _sceneDepthTarget->getWidth() == _hdrTarget->getWidth()) {
@@ -398,6 +409,9 @@ void VROChoreographer::renderScene(std::shared_ptr<VROScene> scene,
     else if (_toneMappingPass && _blitTarget) {
         inputs.outputTarget = _blitTarget;
         _baseRenderPass->render(scene, outgoingScene, inputs, context, driver);
+        if (_customPostOpaquePass) {
+            _customPostOpaquePass->render(scene, outgoingScene, inputs, context, driver);
+        }
 
         // Both slots get the same texture. With tone mapping Disabled the mask
         // only ever selects between two identical values, and leaving its
@@ -422,12 +436,18 @@ void VROChoreographer::renderScene(std::shared_ptr<VROScene> scene,
         
         inputs.outputTarget = _rttTarget;
         _baseRenderPass->render(scene, outgoingScene, inputs, context, driver);
+        if (_customPostOpaquePass) {
+            _customPostOpaquePass->render(scene, outgoingScene, inputs, context, driver);
+        }
         renderToTextureAndDisplay(_rttTarget, driver);
     }
     else {
         // Render to the display directly
         inputs.outputTarget = driver->getDisplay();
         _baseRenderPass->render(scene, outgoingScene, inputs, context, driver);
+        if (_customPostOpaquePass) {
+            _customPostOpaquePass->render(scene, outgoingScene, inputs, context, driver);
+        }
     }
 }
 

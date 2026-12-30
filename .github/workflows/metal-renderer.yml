@@ -1,0 +1,155 @@
+name: Metal renderer
+
+on:
+  pull_request:
+    paths:
+      - "ViroRenderer/**"
+      - "ios/ViroKit/**"
+      - "ios/ViroKitVisionOSTest/**"
+      - "ios/ViroRenderer.xcodeproj/**"
+      - "ios/add_visionos_target.rb"
+      - "ios/build_visionos.sh"
+      - "ios/generate_shader_source.rb"
+      - "desktop/**"
+      - "apple/rive/**"
+      - "scripts/build-rive-runtime-apple.sh"
+      - "scripts/test-sound-voice.sh"
+      - "tests/metal/**"
+      - "tests/host_shims/**"
+      - ".github/workflows/metal-renderer.yml"
+  workflow_dispatch:
+
+# A new push supersedes the older run instead of queueing another macOS job.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sound-voice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sound attenuation, rolloff and rooms
+        run: scripts/test-sound-voice.sh
+
+  # Draws scenes with the driver on the runner's GPU and reads the pixels back. The same
+  # driver sources go into ViroKitVisionOS.
+  macos:
+    name: macos (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+          # Builds the same targets for Intel Macs. It draws too when its image has a GPU that
+          # Metal can use; the arm64 job always has to.
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install freetype and ninja
+        run: |
+          for formula in freetype ninja; do
+            brew list "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+      - name: Get the Metal compiler
+        # Xcode 26 downloads it separately, and not every runner image has it.
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Find the Rive runtime
+        id: rive
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            apple/rive/out
+            apple/rive/dependencies
+          key: apple-rive-macos-${{ runner.arch }}-${{ hashFiles('android/rive/RIVE_RUNTIME_COMMIT', 'apple/rive/premake5.lua', 'scripts/build-rive-runtime-apple.sh') }}
+      - name: Build the Rive runtime
+        if: steps.rive.outputs.cache-hit != 'true'
+        run: scripts/build-rive-runtime-apple.sh macos
+      - name: Keep the Rive runtime
+        if: steps.rive.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            apple/rive/out
+            apple/rive/dependencies
+          key: ${{ steps.rive.outputs.cache-primary-key }}
+      - name: Build the renderer and its tests
+        run: |
+          cmake -S tests/metal -B build/metal-tests -G Ninja -DVIRO_WITH_RIVE=ON
+          cmake --build build/metal-tests -- -k 0
+      - name: Look for a Metal GPU
+        id: gpu
+        run: |
+          system_profiler SPDisplaysDataType
+          name=$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()?.name ?? "")')
+          echo "Metal device: ${name:-none}"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Test the renderer on Metal
+        if: matrix.arch == 'arm64' || steps.gpu.outputs.name != ''
+        env:
+          MTL_DEBUG_LAYER: "1"
+        run: build/metal-tests/viro_metal_tests
+      - name: Build the OpenXR host
+        run: |
+          cmake -S desktop -B build/desktop -G Ninja
+          cmake --build build/desktop --target viro_sim_host -- -k 0
+
+  # Builds ViroKit.xcframework for the visionOS device and simulator, and links the test app
+  # and viro's visionOS host against it.
+  visionos:
+    # The test app's deployment target is visionOS 26. Nothing runs here, so an Intel host
+    # cross-compiles the slices, and the arm64 Macs are left to the job that needs their GPU.
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: virocore
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/viro
+          path: viro
+          sparse-checkout: ios/ViroReact/VisionOS
+      - name: The target lists every source
+        run: |
+          gem list -i xcodeproj >/dev/null || gem install xcodeproj
+          ruby virocore/ios/add_visionos_target.rb --check
+      - name: Get the Metal compiler
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Find the Rive runtimes
+        id: rive
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            virocore/apple/rive/out
+            virocore/apple/rive/dependencies
+          key: apple-rive-visionos-${{ runner.os }}26-${{ runner.arch }}-${{ hashFiles('virocore/android/rive/RIVE_RUNTIME_COMMIT', 'virocore/apple/rive/premake5.lua', 'virocore/scripts/build-rive-runtime-apple.sh') }}
+      - name: Build the Rive runtimes
+        if: steps.rive.outputs.cache-hit != 'true'
+        run: virocore/scripts/build-rive-runtime-apple.sh visionos-device visionos-simulator
+      - name: Keep the Rive runtimes
+        if: steps.rive.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            virocore/apple/rive/out
+            virocore/apple/rive/dependencies
+          key: ${{ steps.rive.outputs.cache-primary-key }}
+      - name: Build ViroKit.xcframework
+        run: virocore/ios/build_visionos.sh Release
+      - name: Link the test app for the device and the simulator
+        run: |
+          for sdk in xros xrsimulator; do
+            xcodebuild \
+              -project virocore/ios/ViroKitVisionOSTest/ViroKitVisionOSTest.xcodeproj \
+              -target ViroKitVisionOSTest \
+              -sdk "$sdk" \
+              -configuration Release \
+              ARCHS=arm64 \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+          done

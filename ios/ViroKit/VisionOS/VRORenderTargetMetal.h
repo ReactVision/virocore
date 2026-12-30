@@ -19,13 +19,10 @@
 //    a new one against those textures, so the choreographer's render-to-texture
 //    passes (bloom, shadows, tone mapping, IBL) work the way they do on OpenGL.
 //
-//  Clearing works differently than in OpenGL and the difference leaks into the API.
-//  Metal clears as part of beginning a pass (loadAction = Clear), not as a command
-//  inside one, so clearColor() / clearDepth() / clearStencil() record intent and the
-//  next bind() consumes it. A clear requested *after* bind() cannot be honoured
-//  without ending and restarting the pass, which would discard what was drawn — so
-//  those calls are recorded for the following bind, matching how the choreographer
-//  actually sequences them (clear, then bind, then draw).
+//  Binding clears, as VRORenderTargetOpenGL::bind() does: Metal clears when a pass
+//  begins (loadAction = Clear), so clearColor(), clearDepth() and clearStencil() have
+//  nothing left to do. A pass that was interrupted is reopened with resume(), which keeps
+//  what was drawn.
 
 #ifndef VRORenderTargetMetal_h
 #define VRORenderTargetMetal_h
@@ -36,6 +33,7 @@
 #include "VRORenderTarget.h"
 #include "VROViewport.h"
 #include "VROMetalRenderPassHost.h"
+#include "VROMetalRasterState.h"
 #include <Metal/Metal.h>
 #include <vector>
 #include <memory>
@@ -97,11 +95,17 @@ public:
     id <MTLTexture> getMetalDepthTexture() const { return _depthTexture; }
 
     /*
-     How many colour attachments this target actually has. A pipeline rendering into it
-     must declare exactly this many, and the lighting fragment functions are specialised
-     against it.
+     The attachments a pipeline drawing into this target has to declare. Returns false
+     while the target has none: the display between passes, or an offscreen target that is
+     not hydrated.
      */
-    int getColorAttachmentCount() const { return (int)_colorTextures.size(); }
+    bool getFormats(VROMetalTargetFormats *outFormats) const;
+
+    /*
+     Open a new encoder on this target without clearing it, after something else needed
+     the command buffer in the middle of its pass.
+     */
+    void resume();
 
     bool isDisplay() const { return _type == VRORenderTargetType::Display; }
 
@@ -152,18 +156,11 @@ public:
     void setPortalStencilPassFunction(VROFace face, VROStencilFunc func, int ref) override;
 
     /*
-     Stencil state the portal passes asked for, read by VROGeometrySubstrateMetal
-     when it builds a depth-stencil state. Metal bakes stencil operations into
-     MTLDepthStencilState rather than setting them as encoder state, so the target
-     records what was requested and the substrate applies it at pipeline time.
+     The stencil state set by the calls above. Metal bakes it into MTLDepthStencilState
+     objects, so it is recorded here and VRODriverMetal::applyRasterState uses it for each
+     draw.
      */
-    struct StencilState {
-        bool writing        = false;   // write _stencilRef into the buffer
-        bool removal        = false;   // write 0 (portal removal pass)
-        MTLCompareFunction compareFunc = MTLCompareFunctionAlways;
-        int  reference      = 0;
-    };
-    const StencilState &getStencilState() const { return _stencil; }
+    const VROMetalStencilState &getStencilState() const { return _stencil; }
 
 private:
 
@@ -171,7 +168,14 @@ private:
     bool           typeHasColor() const;
     bool           typeHasDepth() const;
     MTLTextureType metalTextureType() const;
-    void           rebuildPassDescriptor();
+    void           rebuildPassDescriptor(MTLLoadAction loadAction);
+    void           beginPass(MTLLoadAction loadAction);
+    void           resetStateForNewPass();
+    int            mipDimension(int size) const;
+    void           attachDisplayStencil();
+    template <typename Change>
+    void           changeStencil(VROFace face, Change change);
+    MTLRenderPassColorAttachmentDescriptor *colorAttachment(int index) const;
     void           releaseTextures();
 
     VROMetalRenderPassHost *_host;
@@ -186,15 +190,14 @@ private:
     std::vector<std::shared_ptr<VROTexture>> _textureWrappers;
     MTLRenderPassDescriptor *_passDescriptor;
 
+    // Display target only: stencil for portals. CompositorServices and OpenXR drawables
+    // have none.
+    id <MTLTexture> _displayStencil;
+
     int  _numImages;
     bool _enableMipmaps;
     bool _needsDepthStencil;
     bool _hydrated;
-
-    // Pending clears, consumed by the next bind().
-    bool _clearColorPending;
-    bool _clearDepthPending;
-    bool _clearStencilPending;
 
     // Which slice / face / mip the next pass writes to.
     int _imageIndex;
@@ -202,17 +205,15 @@ private:
     int _mipLevel;
     bool _attachmentSelectionDirty = false;
 
-    bool _invalidated;
-
-    // Display target: has this eye's pass been opened once already? A reopen after
-    // an offscreen detour must Load rather than Clear.
+    // Display target: has this eye's pass been opened once already? Binding it again
+    // after an offscreen detour must keep what was drawn.
     bool _displayPassStarted;
 
     MTLViewport _metalViewport;
     bool _viewportSet;
     int  _width, _height;
 
-    StencilState _stencil;
+    VROMetalStencilState _stencil;
 };
 
 #endif  // VRO_METAL
