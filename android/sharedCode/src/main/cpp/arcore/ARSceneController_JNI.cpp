@@ -2379,6 +2379,22 @@ VRO_METHOD(void, nativeSetWorldMeshFusion)(VRO_ARGS
     });
 }
 
+VRO_METHOD(void, nativeSetWorldMeshDebugDrawColor)(VRO_ARGS
+                                                  VRO_REF(VROARSceneController) sceneController_j,
+                                                  VRO_FLOAT red,
+                                                  VRO_FLOAT green,
+                                                  VRO_FLOAT blue) {
+    std::weak_ptr<VROARScene> scene_w = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    VROPlatformDispatchAsyncRenderer([scene_w, red, green, blue] {
+        std::shared_ptr<VROARScene> scene = scene_w.lock();
+        if (!scene) return;
+        VROWorldMeshConfig config = scene->getWorldMeshConfig();
+        config.debugDrawColor = { red, green, blue };
+        scene->setWorldMeshConfig(config);
+    });
+}
+
 VRO_METHOD(void, nativeResetWorldMesh)(VRO_ARGS
                                       VRO_REF(VROARSceneController) sceneController_j) {
     std::weak_ptr<VROARScene> scene_w = std::dynamic_pointer_cast<VROARScene>(
@@ -2411,7 +2427,7 @@ VRO_METHOD(void, nativeSetWorldMeshConfig)(VRO_ARGS
                                       friction, restitution, collisionTag, debugDrawEnabled] {
         std::shared_ptr<VROARScene> scene = scene_w.lock();
         if (scene) {
-            // Not a default one: the fields missing here belong to nativeSetWorldMeshFusion, and
+            // Not a default one: the fields missing here have setters of their own, and
             // resetting them for a moment would throw the fused room away.
             VROWorldMeshConfig config = scene->getWorldMeshConfig();
             config.stride = stride;

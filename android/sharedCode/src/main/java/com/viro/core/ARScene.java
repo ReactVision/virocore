@@ -27,6 +27,7 @@ package com.viro.core;
 import com.viro.core.internal.ARDeclarativeNode;
 //#ENDIF
 import android.content.Context;
+import android.graphics.Color;
 import android.net.Uri;
 import android.util.Log;
 
@@ -2731,6 +2732,17 @@ public class ARScene extends Scene {
     }
 
     /**
+     * Sets the color of the world mesh wireframe drawn with debugDrawEnabled. Red by default.
+     *
+     * @param color the color as an ARGB int; its alpha is ignored
+     */
+    public void setWorldMeshDebugDrawColor(int color) {
+        if (mNativeRef == 0) return;
+        nativeSetWorldMeshDebugDrawColor(mNativeRef, Color.red(color) / 255.0f,
+                Color.green(color) / 255.0f, Color.blue(color) / 255.0f);
+    }
+
+    /**
      * Clears the world mesh, so the next scan starts from an empty room instead of carrying the
      * last one into it.
      *
@@ -2926,6 +2938,7 @@ public class ARScene extends Scene {
     private native boolean nativeRvLoadWorldMesh(long sceneControllerRef, byte[] meshBytes, String resolvedTransformCsv);
     private native void nativeResetWorldMesh(long sceneControllerRef);
     private native void nativeSetWorldMeshFusion(long sceneControllerRef, boolean accumulate, float voxelSize, int maxMemoryMB);
+    private native void nativeSetWorldMeshDebugDrawColor(long sceneControllerRef, float red, float green, float blue);
     private native void nativeSetWorldMeshConfig(long sceneControllerRef,
                                                   int stride,
                                                   float minConfidence,

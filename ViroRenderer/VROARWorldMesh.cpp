@@ -870,6 +870,7 @@ void VROARWorldMesh::debugDraw(std::shared_ptr<VROPencil> pencil) {
 
     pencil->setDepthTestEnabled(_config.debugDrawDepthTest);
     pencil->setBrushThickness(_config.debugDrawLineThickness);
+    pencil->setBrushColor(_config.debugDrawColor);
     pencil->draw(_wireframe);
 }
 

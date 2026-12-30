@@ -49,12 +49,14 @@ void VROPencil::clear() {
     _points.clear();
     _segments.clear();
     _lineSets.clear();
+    _brushColor = { 1, 0, 0 };
 }
 
 void VROPencil::render(const VRORenderContext &context, std::shared_ptr<VRODriver> &driver) {
     if (!_material) {
         _material = std::make_shared<VROMaterial>();
-        _material->getDiffuse().setColor({1.0, 0, 0, 1.0});
+        _material->getDiffuse().setColor(VROVector4f(_brushColor.x, _brushColor.y, _brushColor.z, 1.0));
+        _materialColor = _brushColor;
         _material->setCullMode(VROCullMode::None);
         _material->setLightingModel(VROLightingModel::Constant);
         _material->setWritesToDepthBuffer(false);
@@ -62,6 +64,10 @@ void VROPencil::render(const VRORenderContext &context, std::shared_ptr<VRODrive
     }
     if (_material->getReadsFromDepthBuffer() != _depthTestEnabled) {
         _material->setReadsFromDepthBuffer(_depthTestEnabled);
+    }
+    if (!_materialColor.isEqual(_brushColor)) {
+        _material->getDiffuse().setColor(VROVector4f(_brushColor.x, _brushColor.y, _brushColor.z, 1.0));
+        _materialColor = _brushColor;
     }
 
     std::vector<std::shared_ptr<VROPolyline>> polylines;
