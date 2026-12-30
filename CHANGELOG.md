@@ -43,6 +43,8 @@
 - **Android: an AR view that outlives a newer one keeps working (`VROPlatformUtil`, `ViroViewARCore`).** Native code calls back into the newest renderer's `PlatformUtil`, which went away with that renderer, and the next frame of the older AR view aborted the app.
 - **Android: closing an AR view no longer crashes now and then (`VROARSessionARCore`).** The session is deleted on a background thread, which read its address from an object that could already be gone.
 - **iOS: taking a screenshot no longer freezes the camera for several frames (`VROViewRecorder`).** The full-screen picture was compressed and written to disk on the main thread, which also draws the view; that now happens in the background. The completion handler is still called on the main thread, but always after `takeScreenshot` has returned.
+- **iOS: taps, drags, pinches and rotations in an AR view land under the finger in landscape (`VROViewAR`, viro#518).** Their position was read in the window's coordinates, not the view's, so in landscape, or in an AR view that does not fill the window, the scene was hit at another point.
+- **iOS and Android: a `ViroARCamera` no longer pins the AR world to the phone (`VRORenderer::moveDevicePointOfView`, viro#636).** The device's position was only given to the view's own camera, so once the scene set another one the view turned but did not move. The scene's camera now follows the device, with what is attached to it, and removing it gives the view back to the device.
 
 ## v3.6.0 — 22 December 2026
 
