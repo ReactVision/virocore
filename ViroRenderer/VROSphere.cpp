@@ -112,7 +112,9 @@ void VROSphere::updateSphere() {
             var[index].x = px;
             var[index].y = py;
             var[index].z = pz;
-            var[index].u = 1 - u;
+            // The texture reads left to right from the side the sphere faces: from outside a
+            // globe, from inside a 360 picture (viro#511).
+            var[index].u = _facesOutward ? u : 1 - u;
             var[index].v = v;
             var[index].nx = normal.x;
             var[index].ny = normal.y;

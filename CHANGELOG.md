@@ -45,6 +45,7 @@
 - **iOS: taking a screenshot no longer freezes the camera for several frames (`VROViewRecorder`).** The full-screen picture was compressed and written to disk on the main thread, which also draws the view; that now happens in the background. The completion handler is still called on the main thread, but always after `takeScreenshot` has returned.
 - **iOS: taps, drags, pinches and rotations in an AR view land under the finger in landscape (`VROViewAR`, viro#518).** Their position was read in the window's coordinates, not the view's, so in landscape, or in an AR view that does not fill the window, the scene was hit at another point.
 - **iOS and Android: a `ViroARCamera` no longer pins the AR world to the phone (`VRORenderer::moveDevicePointOfView`, viro#636).** The device's position was only given to the view's own camera, so once the scene set another one the view turned but did not move. The scene's camera now follows the device, with what is attached to it, and removing it gives the view back to the device.
+- **All platforms: a texture on a sphere that faces outward is no longer mirrored (`VROSphere`, viro#511).** The texture was laid out to be read from inside, so a globe showed its continents reversed. A sphere with `facesOutward` false, 360 images and videos and portal backgrounds look the same. An app that mirrored its picture to make up for this has to stop, and one that looks at a texture from inside a sphere that faces outward (a material with `cullMode` `None` or `Front`) should set `facesOutward` to false.
 
 ## v3.6.0 — 22 December 2026
 
