@@ -90,6 +90,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     VROViewport _viewport;
 
     CADisplayLink *_displayLink;
+    NSInteger _preferredFrameRate;
     VROScreenAwakeHold *_awakeHold;
     int _frame;
     VROWorldAlignment _worldAlignment;
@@ -227,6 +228,8 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     VROWeakProxy *proxy = [VROWeakProxy weakProxyForObject:self];
     _displayLink = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(display)];
     [_displayLink addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
+
+    [self setPreferredFrameRate:_preferredFrameRate];
 
 #if VRO_POSEMOJI
     VRODeviceUtil *device = [[VRODeviceUtil alloc] init];
@@ -521,6 +524,18 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 
     if (switchContext) {
         [EAGLContext setCurrentContext:previousContext];
+    }
+}
+
+- (void)setPreferredFrameRate:(NSInteger)framesPerSecond {
+    _preferredFrameRate = MAX(0, framesPerSecond);
+    if (@available(iOS 15.0, *)) {
+        float rate = MIN(_preferredFrameRate, UIScreen.mainScreen.maximumFramesPerSecond);
+        // Apple asks for 80 to 120 to reach 120.
+        _displayLink.preferredFrameRateRange =
+            rate > 0 ? CAFrameRateRangeMake(MIN(rate, 80), rate, rate) : CAFrameRateRangeDefault;
+    } else {
+        _displayLink.preferredFramesPerSecond = _preferredFrameRate;
     }
 }
 
@@ -1241,7 +1256,18 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     if (!session) return;
 
     session->setFrontCameraEnabled(enabled); // also calls updateTrackingType internally
+    [self runChangedConfiguration:session];
+}
 
+- (void)setBodyTrackingEnabled:(BOOL)enabled {
+    std::shared_ptr<VROARSessioniOS> session = std::dynamic_pointer_cast<VROARSessioniOS>([self getARSession]);
+    if (!session) return;
+
+    session->setBodyTrackingEnabled(enabled); // also calls updateTrackingType internally
+    [self runChangedConfiguration:session];
+}
+
+- (void)runChangedConfiguration:(std::shared_ptr<VROARSessioniOS>)session {
     // If session already running, hot-swap the config via ARKit directly.
     // ARKit supports calling runWithConfiguration: on a live session.
     // Do NOT call session->run() here — that recreates the delegate and

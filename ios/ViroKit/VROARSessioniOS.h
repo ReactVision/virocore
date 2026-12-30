@@ -297,6 +297,27 @@ public:
      */
     std::shared_ptr<VROARNode> createAnchoredNode(VROVector3f position);
     void removeAnchoredNode(std::shared_ptr<VROARNode> node);
+    // Body tracking (ARBodyTrackingConfiguration, A12 and later): a person's skeleton
+    // in the rear camera. While it is on the session has no LiDAR depth, scene mesh or
+    // object detection. Takes effect on the next run.
+    static bool isBodyTrackingSupported();
+    void setBodyTrackingEnabled(bool enabled);
+
+    // The bodies of the session's newest frame. Joints are in world space, scaled to
+    // the height ARKit estimates for the person.
+    struct BodyJoint {
+        const char *name;
+        const char *parent; // null for the hips
+        VROMatrix4f transform;
+    };
+    struct Body {
+        std::string id;
+        bool tracked;
+        float scale;
+        std::vector<BodyJoint> joints;
+    };
+    std::vector<Body> getBodies() const;
+
     ARConfiguration *getSessionConfiguration() const { return _sessionConfiguration; }
     bool isPaused() const { return _sessionPaused; }
 
@@ -307,6 +328,10 @@ private:
      */
     ARSession *_session;
     ARConfiguration *_sessionConfiguration;
+
+    bool _bodyTrackingEnabled = false;
+    // The planes asked for, kept for the next configuration.
+    ARPlaneDetection _planeDetection = ARPlaneDetectionNone;
     VROARKitSessionDelegate *_delegateAR;
     std::unique_ptr<VROARSessionRecorderIOS> _recorder;
 
