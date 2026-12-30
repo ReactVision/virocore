@@ -41,6 +41,7 @@
 - **Android: switching from one AR view to another does not open the camera twice (`ViroViewARCore`).** When a screen with an AR view replaced another one, both ran until the old one was gone. The new view opened the camera, Android took it away from the old one, and ARCore then crashed the app: "Session has been closed; further changes are illegal", or a segfault on one of ARCore's own threads. A view now pauses the one that has the camera before it starts, so the old view shows its last picture while the screens change. If the older view outlives the newer one, it gets the camera back.
 - **Android: an AR view that outlives a newer one keeps working (`VROPlatformUtil`, `ViroViewARCore`).** Native code calls back into the newest renderer's `PlatformUtil`, which went away with that renderer, and the next frame of the older AR view aborted the app.
 - **Android: closing an AR view no longer crashes now and then (`VROARSessionARCore`).** The session is deleted on a background thread, which read its address from an object that could already be gone.
+- **iOS: taking a screenshot no longer freezes the camera for several frames (`VROViewRecorder`).** The full-screen picture was compressed and written to disk on the main thread, which also draws the view; that now happens in the background. The completion handler is still called on the main thread, but always after `takeScreenshot` has returned.
 
 ## v3.6.0 — 22 December 2026
 
