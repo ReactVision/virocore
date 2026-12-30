@@ -2066,6 +2066,20 @@ public class ARScene extends Scene {
         nativeGetCameraIntrinsics(mNativeRef, key);
     }
 
+    /**
+     * Turn the camera's torch on or off. Answers {"success": true}, or false with an "error". ARCore is
+     * reconfigured, which stops the camera image for a moment.
+     */
+    public void setTorchEnabled(boolean enabled, RvScanJsonCallback callback) {
+        if (mNativeRef == 0) {
+            if (callback != null) callback.onResult("{\"success\":false,\"error\":\"AR scene not available\"}");
+            return;
+        }
+        String key = java.util.UUID.randomUUID().toString();
+        mRvScanJsonCallbacks.put(key, callback);
+        nativeSetTorchEnabled(mNativeRef, key, enabled);
+    }
+
     /** The numbers behind the last scan-based host, as JSON. */
     public void rvGetScanDiagnostics(RvScanJsonCallback callback) {
         if (mNativeRef == 0) {
@@ -2895,6 +2909,7 @@ public class ARScene extends Scene {
     private native void nativeRvCancelOperations(long sceneControllerRef);
     private native void nativeRvGetWorldMeshStats(long sceneControllerRef, String key);
     private native void nativeGetCameraIntrinsics(long sceneControllerRef, String key);
+    private native void nativeSetTorchEnabled(long sceneControllerRef, String key, boolean enabled);
     private native void nativeRvGetScanStatus(long sceneControllerRef, String key);
     private native void nativeRvGetScanDiagnostics(long sceneControllerRef, String key);
     private native void nativeRvFinishScan(long sceneControllerRef, String key, int ttlDays);

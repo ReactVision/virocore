@@ -144,7 +144,8 @@ private:
     std::shared_ptr<VROShaderModifier> createYCbCrTextureModifier(bool linearizeColor);
     std::shared_ptr<VROShaderModifier> createEGLImageModifier(bool linearizeColor);
     std::shared_ptr<VROShaderModifier> createEmissiveEGLImageModifier();
-    std::shared_ptr<VROShaderModifier> createChromaKeyModifier(int r, int g, int b);
+    std::shared_ptr<VROShaderModifier> createChromaKeyModifier(int r, int g, int b,
+                                                               int threshold, int smoothing);
     std::shared_ptr<VROShaderModifier> createStereoTextureModifier(VROStereoMode currentStereoMode);
     std::shared_ptr<VROShaderModifier> createBloomModifier();
     std::shared_ptr<VROShaderModifier> createPostProcessMaskModifier();

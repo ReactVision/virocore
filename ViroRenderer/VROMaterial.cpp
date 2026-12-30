@@ -36,6 +36,7 @@
 #include "VROShaderModifier.h"
 #include <atomic>
 #include <algorithm>
+#include <cmath>
 
 static std::atomic_int sMaterialId;
 
@@ -115,6 +116,8 @@ VROMaterial::VROMaterial(std::shared_ptr<VROMaterial> material) : VROThreadRestr
  _castsShadows(material->_castsShadows),
  _chromaKeyFilteringEnabled(material->_chromaKeyFilteringEnabled),
  _chromaKeyFilteringColor(material->_chromaKeyFilteringColor),
+ _chromaKeyFilteringThreshold(material->_chromaKeyFilteringThreshold),
+ _chromaKeyFilteringSmoothing(material->_chromaKeyFilteringSmoothing),
  _needsToneMapping(material->needsToneMapping()),
  _renderingOrder(material->_renderingOrder),
  _substrate(nullptr),
@@ -190,6 +193,8 @@ void VROMaterial::copyFrom(std::shared_ptr<VROMaterial> material) {
     _castsShadows = material->_castsShadows;
     _chromaKeyFilteringEnabled = material->_chromaKeyFilteringEnabled;
     _chromaKeyFilteringColor = material->_chromaKeyFilteringColor;
+    _chromaKeyFilteringThreshold = material->_chromaKeyFilteringThreshold;
+    _chromaKeyFilteringSmoothing = material->_chromaKeyFilteringSmoothing;
     _needsToneMapping = material->_needsToneMapping;
     _renderingOrder = material->_renderingOrder;
     
@@ -388,6 +393,13 @@ void VROMaterial::setChromaKeyFilteringEnabled(bool enabled) {
 
 void VROMaterial::setChromaKeyFilteringColor(VROVector3f color) {
     _chromaKeyFilteringColor = color;
+    updateSubstrate();
+}
+
+void VROMaterial::setChromaKeyFilteringRange(float threshold, float smoothing) {
+    // smoothstep is undefined when its two edges are the same, hence the least fade.
+    _chromaKeyFilteringThreshold = std::isfinite(threshold) ? std::max(0.f, std::min(threshold, 2.f)) : 0.1f;
+    _chromaKeyFilteringSmoothing = std::isfinite(smoothing) ? std::max(0.001f, std::min(smoothing, 2.f)) : 0.1f;
     updateSubstrate();
 }
 

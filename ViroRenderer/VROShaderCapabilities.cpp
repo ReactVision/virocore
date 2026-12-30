@@ -175,8 +175,13 @@ VROMaterialShaderCapabilities VROShaderCapabilities::deriveMaterialCapabilitiesK
         cap.chromaKeyRed   = (int) (chromaKey.x * 255.0);
         cap.chromaKeyGreen = (int) (chromaKey.y * 255.0);
         cap.chromaKeyBlue  = (int) (chromaKey.z * 255.0);
+        cap.chromaKeyThreshold = (int) roundf(material.getChromaKeyFilteringThreshold() * 1000.f);
+        cap.chromaKeySmoothing = (int) roundf(material.getChromaKeyFilteringSmoothing() * 1000.f);
     } else {
-        cap.chromaKeyFiltering = 0;
+        // The rest is part of the shader's key, so it must not be left as it was in memory.
+        cap.chromaKeyFiltering = false;
+        cap.chromaKeyRed = cap.chromaKeyGreen = cap.chromaKeyBlue = 0;
+        cap.chromaKeyThreshold = cap.chromaKeySmoothing = 0;
     }
 
     return cap;

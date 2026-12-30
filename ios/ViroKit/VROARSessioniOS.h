@@ -267,6 +267,7 @@ public:
     void startRecording(const VROARRecordingConfig &config,
                          std::function<void()> onSuccess,
                          std::function<void(std::string error)> onFailure) override;
+    bool setTorchEnabled(bool enabled, std::string *outError) override;
     using VROARSession::stopRecording;
     void stopRecording(std::function<void(const VROARRecordingResult &result)> onStopped) override;
     VROARRecordingStatus getRecordingStatus() const override;
@@ -335,6 +336,16 @@ private:
      torch through ARKit's configurable capture device. iOS 16 and later.
      */
     void applyCaptureSettings(double maxExposureSeconds, bool torch);
+
+    /*
+     The torch as the app wants it, and as the running recording does. ARKit restarts
+     the camera when the session runs again, which puts the torch out, so
+     maintainTorch() checks it about once a second.
+     */
+    std::atomic<bool> _torchRequested{false};
+    std::atomic<bool> _recordingTorch{false};
+    int _torchCheckFrames = 0;
+    void maintainTorch();
     double currentISO() const;
     void updateCaptureConditions(ARFrame *frame, double iso);
     void maybeCaptureStill(ARFrame *frame);

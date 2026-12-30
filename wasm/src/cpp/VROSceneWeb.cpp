@@ -1507,6 +1507,9 @@ static void viroSetMaterialChromaKey(int material, bool enabled, float r, float 
     m->setChromaKeyFilteringEnabled(enabled);
     markAuthored(m, kAuthoredChromaKey);
 }
+static void viroSetMaterialChromaKeyRange(int material, float threshold, float smoothing) {
+    if (auto m = getMaterial(material)) m->setChromaKeyFilteringRange(threshold, smoothing);
+}
 
 // entryPoint: "geometry"|"vertex"|"surface"|"fragment"|"lightingModel"|"image".
 // Mirrors parseShaderEntryPoint in capi/Material_JNI.cpp (kept local rather than
@@ -1974,6 +1977,8 @@ static void mergeShaderOverride(const std::shared_ptr<VROMaterial> &source,
     if (authored & kAuthoredBloom) dest->setBloomThreshold(source->getBloomThreshold());
     if (authored & kAuthoredChromaKey) {
         dest->setChromaKeyFilteringColor(source->getChromaKeyFilteringColor());
+        dest->setChromaKeyFilteringRange(source->getChromaKeyFilteringThreshold(),
+                                         source->getChromaKeyFilteringSmoothing());
         dest->setChromaKeyFilteringEnabled(source->isChromaKeyFilteringEnabled());
     }
     // Twice over, a modifier declares its uniforms twice and the program fails to
@@ -3455,6 +3460,7 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroSetMaterialBloomThreshold", &viroSetMaterialBloomThreshold);
     emscripten::function("viroSetMaterialColorWriteMask", &viroSetMaterialColorWriteMask);
     emscripten::function("viroSetMaterialChromaKey", &viroSetMaterialChromaKey);
+    emscripten::function("viroSetMaterialChromaKeyRange", &viroSetMaterialChromaKeyRange);
     emscripten::function("viroAddMaterialShaderModifier", &viroAddMaterialShaderModifier);
     emscripten::function("viroRemoveAllMaterialShaderModifiers", &viroRemoveAllMaterialShaderModifiers);
     emscripten::function("viroSetMaterialShaderUniformFloat", &viroSetMaterialShaderUniformFloat);
