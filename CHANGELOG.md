@@ -10,6 +10,7 @@
 - **The torch can be turned on in AR (`VROARSession::setTorchEnabled`, `ARScene.setTorchEnabled`, viro#470).** It was only on during a recording that asked for it. iOS 16 and later, and Android. A recording that used the torch leaves it as the app had it.
 - **How much a chroma key removes can be set (`VROMaterial::setChromaKeyFilteringRange`, `Material.setChromaKeyFilteringRange`, `viroSetMaterialChromaKeyRange`, viro#76).** The threshold and the fade were fixed at 0.1, which is still the default.
 - **The camera image can be read with its pose (`VROARScene::captureCameraFrame`, `ARScene.captureCameraFrame`, viro#21, viro#471).** The latest AR frame in RGBA, without the scene, at the size asked for, with its intrinsics, its pose and its time. The conversion runs off the render thread. iOS and Android.
+- **The AR camera can zoom in (`VROARSession::setCameraZoom`, `ARScene.setCameraZoom`, viro#219).** From 1 to 10 times, around the center of the screen. It enlarges the camera image and the scene together, and taps, hit tests, occlusion and projections follow it. The image is cropped, so tracking does not change. iOS and Android.
 
 ### Changed
 

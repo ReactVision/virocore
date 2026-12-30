@@ -193,6 +193,10 @@ void VROSceneRendererARCore::updateARBackground(std::unique_ptr<VROARFrame> &fra
     }
 
     bool geometryChanged = ((VROARFrameARCore *) frame.get())->hasDisplayGeometryChanged();
+    float zoom = ((VROARFrameARCore *) frame.get())->getZoom();
+    if (zoom != _lastCameraZoom) {
+        geometryChanged = true;
+    }
 
     if (forceReset || geometryChanged) {
         VROVector3f BL, BR, TL, TR;
@@ -243,7 +247,9 @@ void VROSceneRendererARCore::updateARBackground(std::unique_ptr<VROARFrame> &fra
             "setTextureCoordinates [%s]: BL(%.3f,%.3f) TL(%.3f,%.3f) BR(%.3f,%.3f) TR(%.3f,%.3f)",
             isFrontCamera ? "FRONT" : "BACK",
             BL.x, BL.y, TL.x, TL.y, BR.x, BR.y, TR.x, TR.y);
+        VROARFrameARCore::zoomTexcoords(zoom, &BL, &BR, &TL, &TR);
         _cameraBackground->setTextureCoordinates(BL, BR, TL, TR);
+        _lastCameraZoom = zoom;
         _lastFrontCameraEnabled = isFrontCamera;
 
         if (!_sceneController->getScene()->getRootNode()->getBackground()) {
@@ -317,6 +323,7 @@ void VROSceneRendererARCore::renderWithTracking(const std::shared_ptr<VROARCamer
         // We use the background texture coordinates which match the camera image orientation
         VROVector3f BL, BR, TL, TR;
         ((VROARFrameARCore *)frame.get())->getBackgroundTexcoords(&BL, &BR, &TL, &TR);
+        VROARFrameARCore::zoomTexcoords(((VROARFrameARCore *)frame.get())->getZoom(), &BL, &BR, &TL, &TR);
 
         // Construct affine transform:
         // (0,0) -> TL

@@ -51,9 +51,11 @@ VROARFrameiOS::VROARFrameiOS(ARFrame *frame, VROViewport viewport, VROCameraOrie
     _frame(frame),
     _viewport(viewport),
     _orientation(orientation),
-    _session(session) {
+    _session(session),
+    _zoom(session ? session->getCameraZoom() : 1) {
 
     _camera = std::make_shared<VROARCameraiOS>(frame.camera, orientation);
+    _camera->setZoom(_zoom);
     for (ARAnchor *anchor in frame.anchors) {
         // Try to get the existing anchor from the session's anchor map first
         // This ensures we use anchors with properly set IDs that can be used for cloud anchors
@@ -301,10 +303,17 @@ bool VROARFrameiOS::unprojectToWorld(VROVector3f cameraImagePoint, float depthMe
     return true;
 }
 
-VROMatrix4f VROARFrameiOS::getViewportToCameraImageTransform() const {
+CGAffineTransform VROARFrameiOS::getScreenToImageTransform() const {
     CGSize viewportSize = CGSizeMake(_viewport.getWidth()  / _viewport.getContentScaleFactor(),
                                      _viewport.getHeight() / _viewport.getContentScaleFactor());
-    UIInterfaceOrientation orientation = VROConvert::toDeviceOrientation(_orientation);
+    CGAffineTransform image = CGAffineTransformInvert(
+        [_frame displayTransformForOrientation:VROConvert::toDeviceOrientation(_orientation) viewportSize:viewportSize]);
+    // The point of the unzoomed screen each point of the screen shows
+    CGFloat margin = 0.5 * (1 - 1 / _zoom);
+    return CGAffineTransformConcat(CGAffineTransformMake(1 / _zoom, 0, 0, 1 / _zoom, margin, margin), image);
+}
+
+VROMatrix4f VROARFrameiOS::getViewportToCameraImageTransform() const {
     
     /*
      The display transform converts from the camera's image space (normalized image space) to
@@ -314,7 +323,7 @@ VROMatrix4f VROARFrameiOS::getViewportToCameraImageTransform() const {
      two are equivalent. We do the latter, since our camera background uses a fixed orthographic
      projection.
      */
-    CGAffineTransform transform = CGAffineTransformInvert([_frame displayTransformForOrientation:orientation viewportSize:viewportSize]);
+    CGAffineTransform transform = getScreenToImageTransform();
     
     VROMatrix4f matrix;
     matrix[0] = transform.a;
@@ -666,12 +675,8 @@ VROMatrix4f VROARFrameiOS::getDepthTextureTransform() const {
      For monocular: depth texture is 518x518 (ScaleFill crop of camera image), so we
      need to compose the ARKit inverse with a crop correction.
      */
-    UIInterfaceOrientation orientation = VROConvert::toDeviceOrientation(_orientation);
-    CGSize viewportSize = CGSizeMake(_viewport.getWidth()  / _viewport.getContentScaleFactor(),
-                                     _viewport.getHeight() / _viewport.getContentScaleFactor());
 
-    CGAffineTransform arkitInverse = CGAffineTransformInvert(
-        [_frame displayTransformForOrientation:orientation viewportSize:viewportSize]);
+    CGAffineTransform arkitInverse = getScreenToImageTransform();
 
     // Check if monocular depth is active
     std::shared_ptr<VROARSessioniOS> session = _session.lock();
@@ -793,12 +798,8 @@ VROMatrix4f VROARFrameiOS::getDepthTextureTransform() const {
 }
 
 VROMatrix4f VROARFrameiOS::getDepthDebugTextureTransform() const {
-    UIInterfaceOrientation orientation = VROConvert::toDeviceOrientation(_orientation);
-    CGSize viewportSize = CGSizeMake(_viewport.getWidth()  / _viewport.getContentScaleFactor(),
-                                     _viewport.getHeight() / _viewport.getContentScaleFactor());
 
-    CGAffineTransform arkitInverse = CGAffineTransformInvert(
-        [_frame displayTransformForOrientation:orientation viewportSize:viewportSize]);
+    CGAffineTransform arkitInverse = getScreenToImageTransform();
 
     std::shared_ptr<VROARSessioniOS> session = _session.lock();
     bool isMonocular = session && session->isPreferMonocularDepth();
