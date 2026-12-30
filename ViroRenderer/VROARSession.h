@@ -1035,14 +1035,14 @@ public:
 
     /*
      How much the camera image and the scene over it are enlarged around the
-     center of the screen, from 1 (not at all) to kMaxCameraZoom. The image is
+     center of the screen, from 1 (not at all) to maxCameraZoom(). The image is
      cropped, not taken with another lens, so tracking, the camera image handed to
      the app and the scene's sizes do not change. Hit tests, occlusion and
      projections follow it. Render thread.
      */
-    static constexpr float kMaxCameraZoom = 10;
+    static float maxCameraZoom() { return 10; }
     void setCameraZoom(float zoom) {
-        _cameraZoom = std::isfinite(zoom) ? std::max(1.f, std::min(kMaxCameraZoom, zoom)) : 1.f;
+        _cameraZoom = std::isfinite(zoom) ? std::max(1.f, std::min(maxCameraZoom(), zoom)) : 1.f;
     }
     float getCameraZoom() const { return _cameraZoom; }
 
