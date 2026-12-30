@@ -968,7 +968,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     // real per-pixel confidence for smooth alpha blend at segmentation boundaries.
     _renderer->setSemanticConfidenceTexture(_arSession->getSemanticConfidenceTexture());
 
-    _pointOfView->getCamera()->setPosition(position);
+    _renderer->moveDevicePointOfView(_pointOfView, position);
     _renderer->prepareFrame(_frame, viewport, fov, rotation, projection, _driver);
 
     _renderer->renderEye(VROEyeType::Monocular, _renderer->getLookAtMatrix(), projection, viewport, _driver);

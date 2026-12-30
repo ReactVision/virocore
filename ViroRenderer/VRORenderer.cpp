@@ -332,6 +332,31 @@ void VRORenderer::setPointOfView(std::shared_ptr<VRONode> node) {
     _pointOfView = node;
 }
 
+void VRORenderer::moveDevicePointOfView(std::shared_ptr<VRONode> deviceNode, VROVector3f position) {
+    // Removing the scene's camera leaves no point of view: go back to the device's.
+    if (!_pointOfView) {
+        _pointOfView = deviceNode;
+    }
+    if (_pointOfView == deviceNode) {
+        deviceNode->getCamera()->setPosition(position);
+        return;
+    }
+
+    // updateCamera() adds the node camera's own position to the node's.
+    const std::shared_ptr<VRONodeCamera> &camera = _pointOfView->getCamera();
+    if (camera) {
+        if (camera->getRotationType() != VROCameraRotationType::Standard) {
+            return;
+        }
+        position = position - camera->getPosition();
+    }
+    std::shared_ptr<VRONode> parent = _pointOfView->getParentNode();
+    if (parent) {
+        position = parent->getWorldTransform().invert().multiply(position);
+    }
+    _pointOfView->setPosition(position);
+}
+
 VROMatrix4f VRORenderer::getLookAtMatrix() const {
     return _context->getCamera().getLookAtMatrix();
 }

@@ -334,7 +334,7 @@ void VROSceneRendererARCore::renderWithTracking(const std::shared_ptr<VROARCamer
     /*
      Render the 3D scene.
      */
-    _pointOfView->getCamera()->setPosition(position);
+    _renderer->moveDevicePointOfView(_pointOfView, position);
     _renderer->prepareFrame(_frame, viewport, fov, rotation, projection, _driver);
 
     // Set occlusion info on the render context
