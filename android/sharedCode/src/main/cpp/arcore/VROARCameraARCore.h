@@ -76,6 +76,7 @@ public:
     void getImageData(uint8_t *outImageData);
     VROVector3f getImageSize();
     bool getImageIntrinsics(float *outFx, float *outFy, float *outCx, float *outCy) override;
+    VROVector3f getIntrinsicsImageSize() override;
 
     /*
      Retrieve the rotated camera image data in RGBA, rotated to display orientation but NOT cropped

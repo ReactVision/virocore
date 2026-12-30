@@ -819,6 +819,33 @@ VRO_METHOD(void, nativeRvGetWorldMeshStats)(VRO_ARGS
     });
 }
 
+VRO_METHOD(void, nativeGetCameraIntrinsics)(VRO_ARGS
+                                            VRO_REF(VROARSceneController) arSceneControllerPtr,
+                                            jstring key_j) {
+    std::string keyStr = VRO_STRING_STL(key_j);
+    std::shared_ptr<VROARScene> arScene = std::dynamic_pointer_cast<VROARScene>(
+        VRO_REF_GET(VROARSceneController, arSceneControllerPtr)->getScene());
+    VRO_WEAK weakObj = VRO_NEW_WEAK_GLOBAL_REF(obj);
+    if (!arScene) {
+        rvFireScanJson(weakObj, keyStr, "{\"success\":false,\"error\":\"No AR scene is mounted\"}");
+        return;
+    }
+    arScene->getCameraIntrinsics([weakObj, keyStr](bool ok, float fx, float fy, float cx, float cy,
+                                                   int width, int height) {
+        if (!ok) {
+            rvFireScanJson(weakObj, keyStr,
+                           "{\"success\":false,\"error\":\"No camera frame with intrinsics yet\"}");
+            return;
+        }
+        std::ostringstream ss;
+        ss << "{\"success\":true"
+           << ",\"fx\":" << fx << ",\"fy\":" << fy
+           << ",\"cx\":" << cx << ",\"cy\":" << cy
+           << ",\"width\":" << width << ",\"height\":" << height << "}";
+        rvFireScanJson(weakObj, keyStr, ss.str());
+    });
+}
+
 VRO_METHOD(void, nativeRvStartScan)(VRO_ARGS
                                     VRO_REF(VROARSceneController) arSceneControllerPtr) {
     std::weak_ptr<VROARScene> arScene_w = std::dynamic_pointer_cast<VROARScene>(
