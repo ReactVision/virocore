@@ -11,7 +11,6 @@
 - **How much a chroma key removes can be set (`VROMaterial::setChromaKeyFilteringRange`, `Material.setChromaKeyFilteringRange`, `viroSetMaterialChromaKeyRange`, viro#76).** The threshold and the fade were fixed at 0.1, which is still the default.
 - **The camera image can be read with its pose (`VROARScene::captureCameraFrame`, `ARScene.captureCameraFrame`, viro#21, viro#471).** The latest AR frame in RGBA, without the scene, at the size asked for, with its intrinsics, its pose and its time. The conversion runs off the render thread. iOS and Android.
 - **The AR camera can zoom in (`VROARSession::setCameraZoom`, `ARScene.setCameraZoom`, viro#219).** From 1 to 10 times, around the center of the screen. It enlarges the camera image and the scene together, and taps, hit tests, occlusion and projections follow it. The image is cropped, so tracking does not change. iOS and Android.
-
 - **iOS: a person's body can be tracked (`VROARSessioniOS::setBodyTrackingEnabled`, `getBodies`, viro#220).** ARKit's body tracking, with 17 joints in world space at the person's estimated height. It needs an A12 chip or later. While it is on there is no LiDAR depth, scene mesh or object detection.
 - **iOS: the frame rate can be set (`setPreferredFrameRate:` in `VROViewAR` and `VROViewScene`, viro#489).** iOS draws at 60 frames a second on a 120 Hz screen unless the app asks for more. The default does not change. The AR camera gives 60 images a second at most.
 

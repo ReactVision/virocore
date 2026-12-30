@@ -1,26 +1,46 @@
 # Release Notes
 
-## v3.6.0
+## v3.7.0 (unreleased)
 
-**Android records AR sessions and feeds camera listeners without costing camera frames, VPS localisation reports the location's frame for co-location across device families, the phone auto-locks again after a Viro view closes on iOS, and Android 17 reports a camera refused for good.**
+**The AR camera gains a torch, zoom, images with their pose and intrinsics; iOS gains body tracking and a frame rate setting; glTF models with Draco meshes load. The world mesh on Android is more accurate and costs less, and closing AR views on Android no longer crashes.**
 
-### Performance
+### AR camera
 
-- **Android: AR session recording runs off the render thread.** The render thread copies each camera image into a pooled buffer; a recorder thread encodes it and drops a frame rather than stall the camera. A Pixel 6 Pro records at 30 fps in a release build (26 to 27 before) and in a debuggable one (6 before).
-- **Android: camera images for a `CameraImageListener` are converted off the render thread**, one frame in flight. The new default method `CameraImageListener.isReadyForCameraImage()` lets a listener skip frames it would not use, so they are never copied or converted.
-- **Android: the recording's encoder is built before the first frame**, so a recording from a cold start loses no frames near its start.
+- **`VROARSession::setTorchEnabled`** turns the torch on in AR, on iOS 16 and later and Android.
+- **`VROARSession::setCameraZoom`** zooms from 1 to 10 times, with taps, hit tests, occlusion and projections following.
+- **`VROARScene::captureCameraFrame`** gives the latest AR frame in RGBA with its intrinsics, pose and time, converted off the render thread.
+- **`VROARScene::getCameraIntrinsics`** gives the focal length and principal point, with the size of the image they belong to.
+- **iOS: `VROARSessioniOS::setBodyTrackingEnabled` and `getBodies`** give 17 joints in world space, on an A12 chip or later.
 
-### VPS and co-location
+### Rendering and models
 
-- **`rvGetVPSLocalizationJson()` reports `worldFromMap`** on iOS and Android once the localiser has converged: the location's map frame in this session's world, which devices of different families share when they meet in a VPS location.
+- **`KHR_draco_mesh_compression`** on Android, Quest, iOS, visionOS and the web, decoded on the loading thread. The decoder is Draco 1.5.9, in its own namespace.
+- **iOS: `setPreferredFrameRate:`** in `VROViewAR` and `VROViewScene`. The default stays at 60.
+- **`VROMaterial::setChromaKeyFilteringRange`** sets the threshold and the fade of a chroma key.
+- **iOS and Android: a model's pictures are decoded off the render thread:** 2 ms on it instead of about half a second for four 4096 px textures.
+- **The scene's depth is copied only when a shader reads it.**
 
-### Recording
+### World mesh and physics
 
-- **Android: a repeated ARCore frame is not recorded twice,** and encoder, muxer and sidecar failures are handled without leaving partial files.
-- **Android: a scene torn down mid-recording stops its own recording,** Java and native (the torch goes off), and `stopRecording()` no longer races `dispose()` on the scene's native reference. **Binding change:** `ARScene.onRecordingStartSuccess` now takes the camera image size, `(ZII)V`; it is called only from native.
+- **Android: the whole depth image is fused,** and doubtful depth needs a second image to agree. On a recorded walk through one room (Pixel 6 Pro), the points within 10 cm of the mesh went from 52% to 85%.
+- **Fusing takes 26 ms instead of 88** for a room of 120,000 vertices on a Pixel 6 Pro, with the same result.
+- **The wireframe stays on the GPU,** with up to 30,000 lines (`debugDrawMaxEdges`), any color (`debugDrawColor`) and a grid that holds still.
+- **The physics shape is built in the background, one at a time,** so the mesh collides on slower devices too.
+- **Fast and small bodies stop at static and kinematic bodies** instead of passing through.
+- **A mesh saved from depth is simplified** and can be saved without blocking (`ARScene.rvSnapshotWorldMeshAsync`).
 
 ### Fixes
 
-- **iOS: the phone auto-locks again after a Viro view closes** (`VROScreenAwakeHold`). Auto-lock is off only while a Viro view is in a window, and the app's own setting is put back after the last one leaves.
-- **A geometry's cached bounds are cleared when its sources change** (`VROGeometry::setSources`), on every platform. On Android a `ViroGeometry` was culled as soon as its node's origin left the view.
-- **Android 17: a camera refused for good is reported** through the activity's `ActivityResultRegistry`, so `StartupListener.onFailure` is called instead of the view staying black. Needs `androidx.activity` 1.2 or later in the app, which React Native apps have; the renderer now depends on `androidx.activity:activity:1.7.0`.
+- **Android: AR views.** Only one uses the camera at a time, and one can be closed right after it is paused, or outlive a newer one, without crashing.
+- **Android: depth comes back after ARCore loses tracking,** and an old depth image is not used again.
+- **Android: a plane's outline and centre match its anchor.**
+- **Android: textures and models disposed while they load no longer crash,** copies of one bundled model load at once, and downloaded models do not stay in the cache.
+- **iOS: gestures land under the finger in landscape,** a screenshot no longer freezes the camera, and planes and targets survive a change of AR configuration.
+- **iOS and Android: the scene's camera follows the device in AR,** so a `ViroARCamera` no longer pins the world to the phone.
+- **Damaged, empty or cut-off model files report an error** instead of crashing.
+
+### Check when upgrading
+
+- **A texture on a sphere that faces outward is no longer mirrored.** An app that mirrored its picture has to stop, and one that looks at the texture from inside should set `facesOutward` to false.
+- **Android: `stride` and `minConfidence` of `VROWorldMeshConfig` do not apply to the depth image any more;** `maxDepth` does.
+- **The vertices of a mesh saved from depth are no longer evenly spread.** Weigh by area to measure a room from them.
