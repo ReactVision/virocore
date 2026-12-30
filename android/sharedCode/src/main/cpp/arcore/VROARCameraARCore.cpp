@@ -135,6 +135,15 @@ bool VROARCameraARCore::getImageIntrinsics(float *outFx, float *outFy, float *ou
     return true;
 }
 
+VROVector3f VROARCameraARCore::getIntrinsicsImageSize() {
+    if (!_session.lock()) {
+        return { 0, 0, 0 };
+    }
+    int width = 0, height = 0;
+    _frame->getImageDimensions(&width, &height);
+    return { (float) width, (float) height, 0 };
+}
+
 VROMatrix4f VROARCameraARCore::getRotation() const {
     return _rotation;
 }

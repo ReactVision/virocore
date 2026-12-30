@@ -161,6 +161,7 @@ void VROARScene::updateParticles(const VRORenderContext &context) {
     updateWorldMesh();
     updateVPSPlacement();
     serviceVPSQueryFrameRequests();
+    serviceCameraIntrinsicsRequests();
     VROScene::updateParticles(context);
 }
 
@@ -697,4 +698,54 @@ void VROARScene::serviceVPSQueryFrameRequests() {
         });
     }
     _vpsQueryFrameRequests.swap(pending);
+}
+
+#pragma mark - Camera intrinsics
+
+void VROARScene::getCameraIntrinsics(CameraIntrinsicsCallback callback) {
+    std::weak_ptr<VROARScene> weakSelf = std::dynamic_pointer_cast<VROARScene>(shared_from_this());
+    VROPlatformDispatchAsyncRenderer([weakSelf, callback]() {
+        auto self = weakSelf.lock();
+        if (!self) {
+            callback(false, 0, 0, 0, 0, 0, 0);
+            return;
+        }
+        // About a second at 60 fps for a frame with intrinsics to show up.
+        self->_cameraIntrinsicsRequests.push_back({ 60, callback });
+    });
+}
+
+void VROARScene::serviceCameraIntrinsicsRequests() {
+    if (_cameraIntrinsicsRequests.empty()) {
+        return;
+    }
+    float fx = 0, fy = 0, cx = 0, cy = 0;
+    int width = 0, height = 0;
+    bool have = false;
+    std::shared_ptr<VROARSession> session = _arSession.lock();
+    if (session) {
+        std::unique_ptr<VROARFrame> &frame = session->getLastFrame();
+        if (frame) {
+            const std::shared_ptr<VROARCamera> &cam = frame->getCamera();
+            if (cam && cam->getImageIntrinsics(&fx, &fy, &cx, &cy) && fx > 1.f && fy > 1.f) {
+                VROVector3f size = cam->getIntrinsicsImageSize();
+                width = (int) size.x;
+                height = (int) size.y;
+                have = width > 0 && height > 0;
+            }
+        }
+    }
+
+    std::vector<CameraIntrinsicsRequest> pending;
+    for (auto &request : _cameraIntrinsicsRequests) {
+        if (!have && --request.framesLeft > 0) {
+            pending.push_back(request);
+            continue;
+        }
+        CameraIntrinsicsCallback callback = request.callback;
+        VROPlatformDispatchAsyncBackground([have, fx, fy, cx, cy, width, height, callback]() {
+            callback(have, fx, fy, cx, cy, width, height);
+        });
+    }
+    _cameraIntrinsicsRequests.swap(pending);
 }

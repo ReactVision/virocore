@@ -2052,6 +2052,20 @@ public class ARScene extends Scene {
         nativeRvGetWorldMeshStats(mNativeRef, key);
     }
 
+    /**
+     * The camera image's focal length (fx, fy) and principal point (cx, cy) in pixels, with the size
+     * of that image, as JSON. The image has the sensor's orientation, not the display's.
+     */
+    public void getCameraIntrinsics(RvScanJsonCallback callback) {
+        if (mNativeRef == 0) {
+            if (callback != null) callback.onResult("{\"success\":false,\"error\":\"AR scene not available\"}");
+            return;
+        }
+        String key = java.util.UUID.randomUUID().toString();
+        mRvScanJsonCallbacks.put(key, callback);
+        nativeGetCameraIntrinsics(mNativeRef, key);
+    }
+
     /** The numbers behind the last scan-based host, as JSON. */
     public void rvGetScanDiagnostics(RvScanJsonCallback callback) {
         if (mNativeRef == 0) {
@@ -2880,6 +2894,7 @@ public class ARScene extends Scene {
     private native void nativeRvStartScan(long sceneControllerRef);
     private native void nativeRvCancelOperations(long sceneControllerRef);
     private native void nativeRvGetWorldMeshStats(long sceneControllerRef, String key);
+    private native void nativeGetCameraIntrinsics(long sceneControllerRef, String key);
     private native void nativeRvGetScanStatus(long sceneControllerRef, String key);
     private native void nativeRvGetScanDiagnostics(long sceneControllerRef, String key);
     private native void nativeRvFinishScan(long sceneControllerRef, String key, int ttlDays);
