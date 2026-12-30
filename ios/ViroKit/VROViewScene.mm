@@ -50,6 +50,7 @@ static VROVector3f const kZeroVector = VROVector3f();
     std::shared_ptr<VROInputControllerAR> _inputController;
     
     CADisplayLink *_displayLink;
+    NSInteger _preferredFrameRate;
     VROScreenAwakeHold *_awakeHold;
     int _frame;
 }
@@ -120,6 +121,7 @@ static VROVector3f const kZeroVector = VROVector3f();
     VROWeakProxy *proxy = [VROWeakProxy weakProxyForObject:self];
     _displayLink = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(display)];
     [_displayLink addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
+    [self setPreferredFrameRate:_preferredFrameRate];
 
     /*
      Setup notifications.
@@ -302,6 +304,18 @@ static VROVector3f const kZeroVector = VROVector3f();
     }
     if (switchContext) {
         [EAGLContext setCurrentContext:previousContext];
+    }
+}
+
+- (void)setPreferredFrameRate:(NSInteger)framesPerSecond {
+    _preferredFrameRate = MAX(0, framesPerSecond);
+    if (@available(iOS 15.0, *)) {
+        float rate = MIN(_preferredFrameRate, UIScreen.mainScreen.maximumFramesPerSecond);
+        // Apple asks for 80 to 120 to reach 120.
+        _displayLink.preferredFrameRateRange =
+            rate > 0 ? CAFrameRateRangeMake(MIN(rate, 80), rate, rate) : CAFrameRateRangeDefault;
+    } else {
+        _displayLink.preferredFramesPerSecond = _preferredFrameRate;
     }
 }
 

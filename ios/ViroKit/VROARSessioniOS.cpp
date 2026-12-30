@@ -395,6 +395,35 @@ void VROARSessioniOS::updateTrackingType(VROTrackingType trackingType) {
     }
   }
 
+  if (_bodyTrackingEnabled && getTrackingType() == VROTrackingType::DOF6) {
+    if (@available(iOS 14.0, *)) {
+      if (ARBodyTrackingConfiguration.isSupported) {
+        ARBodyTrackingConfiguration *config = [[ARBodyTrackingConfiguration alloc] init];
+        config.planeDetection = _planeDetection;
+        config.lightEstimationEnabled = YES;
+        config.automaticSkeletonScaleEstimationEnabled = YES;
+        config.worldAlignment =
+            getWorldAlignment() == VROWorldAlignment::Camera ? ARWorldAlignmentCamera
+            : getWorldAlignment() == VROWorldAlignment::GravityAndHeading ? ARWorldAlignmentGravityAndHeading
+            : ARWorldAlignmentGravity;
+        if (!_arKitImageDetectionSet) {
+          _arKitImageDetectionSet = [[NSMutableSet alloc] init];
+        }
+        config.detectionImages = _arKitImageDetectionSet;
+        // Explicit for the reason given below for world tracking.
+        if (@available(iOS 26.0, *)) {
+          NSArray<ARVideoFormat *> *formats = ARBodyTrackingConfiguration.supportedVideoFormats;
+          if (formats.count > 0) {
+            config.videoFormat = formats.firstObject;
+          }
+        }
+        _sessionConfiguration = config;
+        return;
+      }
+    }
+    NSLog(@"Body tracking is not supported on this device: world tracking instead");
+  }
+
   if (getTrackingType() == VROTrackingType::DOF3) {
     NSLog(@"DOF3 tracking configuration");
 
@@ -403,12 +432,11 @@ void VROARSessioniOS::updateTrackingType(VROTrackingType trackingType) {
   } else {
     NSLog(@"DOF6 tracking configuration");
 
-    // Note that default anchor detection gets overwritten by VROARScene when
-    // the session is injected into the scene (the scene will propagate whatever
-    // anchor detection setting it has over to this session).
+    // The scene sets its anchor detection when the session is injected into it. The
+    // planes and targets already asked for carry over to a new configuration.
     ARWorldTrackingConfiguration *config =
         [[ARWorldTrackingConfiguration alloc] init];
-    config.planeDetection = ARPlaneDetectionNone;
+    config.planeDetection = _planeDetection;
     config.lightEstimationEnabled = YES;
     switch (getWorldAlignment()) {
     case VROWorldAlignment::Camera:
@@ -425,14 +453,18 @@ void VROARSessioniOS::updateTrackingType(VROTrackingType trackingType) {
 
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 110300
     if (@available(iOS 11.3, *)) {
-      _arKitImageDetectionSet = [[NSMutableSet alloc] init];
+      if (!_arKitImageDetectionSet) {
+        _arKitImageDetectionSet = [[NSMutableSet alloc] init];
+      }
       config.detectionImages = _arKitImageDetectionSet;
     }
 #endif
 
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 120000
     if (@available(iOS 12.0, *)) {
-      _arKitObjectDetectionSet = [[NSMutableSet alloc] init];
+      if (!_arKitObjectDetectionSet) {
+        _arKitObjectDetectionSet = [[NSMutableSet alloc] init];
+      }
       config.detectionObjects = _arKitObjectDetectionSet;
     }
 #endif
@@ -623,6 +655,10 @@ void VROARSessioniOS::setNumberOfTrackedImages(int numImages) {
         ((ARWorldTrackingConfiguration *)_sessionConfiguration)
             .maximumNumberOfTrackedImages = numImages;
       } else if ([_sessionConfiguration
+                     isKindOfClass:[ARBodyTrackingConfiguration class]]) {
+        ((ARBodyTrackingConfiguration *)_sessionConfiguration)
+            .maximumNumberOfTrackedImages = numImages;
+      } else if ([_sessionConfiguration
                      isKindOfClass:[ARImageTrackingConfiguration class]]) {
         ((ARImageTrackingConfiguration *)_sessionConfiguration)
             .maximumNumberOfTrackedImages = numImages;
@@ -636,34 +672,100 @@ void VROARSessioniOS::setNumberOfTrackedImages(int numImages) {
 #pragma mark - Anchors
 
 bool VROARSessioniOS::setAnchorDetection(std::set<VROAnchorDetection> types) {
-  if (types.size() == 0) {
-    if ([_sessionConfiguration
-            isKindOfClass:[ARWorldTrackingConfiguration class]]) {
-      ((ARWorldTrackingConfiguration *)_sessionConfiguration).planeDetection =
-          ARPlaneDetectionNone;
-    }
-  } else {
-    if ([_sessionConfiguration
-            isKindOfClass:[ARWorldTrackingConfiguration class]]) {
-      NSUInteger detectionTypes = ARPlaneDetectionNone; // default
-
-      if (types.find(VROAnchorDetection::PlanesHorizontal) != types.end()) {
-        detectionTypes = detectionTypes | ARPlaneDetectionHorizontal;
-      }
+  _planeDetection = ARPlaneDetectionNone;
+  if (types.find(VROAnchorDetection::PlanesHorizontal) != types.end()) {
+    _planeDetection |= ARPlaneDetectionHorizontal;
+  }
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 110300
-      if (@available(iOS 11.3, *)) {
-        if (types.find(VROAnchorDetection::PlanesVertical) != types.end()) {
-          detectionTypes = detectionTypes | ARPlaneDetectionVertical;
-        }
-      }
-#endif
-      ((ARWorldTrackingConfiguration *)_sessionConfiguration).planeDetection =
-          detectionTypes;
+  if (@available(iOS 11.3, *)) {
+    if (types.find(VROAnchorDetection::PlanesVertical) != types.end()) {
+      _planeDetection |= ARPlaneDetectionVertical;
     }
+  }
+#endif
+
+  // World and body tracking detect planes.
+  if ([_sessionConfiguration respondsToSelector:@selector(setPlaneDetection:)]) {
+    ((ARWorldTrackingConfiguration *)_sessionConfiguration).planeDetection = _planeDetection;
   }
 
   rerunIfRunning();
   return true;
+}
+
+#pragma mark - Body tracking
+
+bool VROARSessioniOS::isBodyTrackingSupported() {
+  if (@available(iOS 14.0, *)) {
+    return ARBodyTrackingConfiguration.isSupported;
+  }
+  return false;
+}
+
+void VROARSessioniOS::setBodyTrackingEnabled(bool enabled) {
+  if (enabled == _bodyTrackingEnabled) {
+    return;
+  }
+  _bodyTrackingEnabled = enabled;
+  updateTrackingType(_trackingType);
+}
+
+std::vector<VROARSessioniOS::Body> VROARSessioniOS::getBodies() const {
+  std::vector<Body> bodies;
+  if (!_bodyTrackingEnabled) {
+    return bodies;
+  }
+  if (@available(iOS 14.0, *)) {
+    // The joints a stick figure needs, of the 91 ARKit has: the rest are the points in
+    // between and the fingers and face, which it does not track.
+    static const struct { const char *name; const char *parent; const char *native; } kJoints[] = {
+      { "hips", nullptr, "hips_joint" },
+      { "spine", "hips", "spine_4_joint" },
+      { "chest", "spine", "spine_7_joint" },
+      { "neck", "chest", "neck_1_joint" },
+      { "head", "neck", "head_joint" },
+      { "leftShoulder", "chest", "left_arm_joint" },
+      { "leftElbow", "leftShoulder", "left_forearm_joint" },
+      { "leftHand", "leftElbow", "left_hand_joint" },
+      { "rightShoulder", "chest", "right_arm_joint" },
+      { "rightElbow", "rightShoulder", "right_forearm_joint" },
+      { "rightHand", "rightElbow", "right_hand_joint" },
+      { "leftHip", "hips", "left_upLeg_joint" },
+      { "leftKnee", "leftHip", "left_leg_joint" },
+      { "leftFoot", "leftKnee", "left_foot_joint" },
+      { "rightHip", "hips", "right_upLeg_joint" },
+      { "rightKnee", "rightHip", "right_leg_joint" },
+      { "rightFoot", "rightKnee", "right_foot_joint" },
+    };
+    for (ARAnchor *anchor in _session.currentFrame.anchors) {
+      if (![anchor isKindOfClass:[ARBodyAnchor class]]) {
+        continue;
+      }
+      ARBodyAnchor *native = (ARBodyAnchor *)anchor;
+      Body body;
+      body.id = std::string(native.identifier.UUIDString.UTF8String);
+      body.tracked = native.isTracked;
+      body.scale = native.estimatedScaleFactor;
+      ARSkeleton3D *skeleton = native.skeleton;
+      NSArray<NSString *> *names = skeleton.definition.jointNames;
+      for (const auto &joint : kJoints) {
+        NSUInteger index = [names indexOfObject:@(joint.native)];
+        if (index == NSNotFound || index >= skeleton.jointCount) {
+          continue;
+        }
+        // The skeleton keeps ARKit's default height, so the person's scale goes on the
+        // joint's offset from the hips.
+        simd_float4x4 model = skeleton.jointModelTransforms[index];
+        model.columns[3].x *= body.scale;
+        model.columns[3].y *= body.scale;
+        model.columns[3].z *= body.scale;
+        body.joints.push_back({ joint.name, joint.parent,
+            VROConvert::toMatrix4f(simd_mul(native.transform, model)) });
+      }
+      bodies.push_back(body);
+    }
+  }
+  return bodies;
 }
 
 void VROARSessioniOS::setCloudAnchorProvider(VROCloudAnchorProvider provider) {
@@ -1348,8 +1450,10 @@ void VROARSessioniOS::addARImageTarget(
       // ARKit 1.5/iOS 11.3 preview, but it doesn't hurt and the "examples" that
       // they have do call it, so let's be safe.
       [_arKitImageDetectionSet addObject:refImage];
-      ((ARWorldTrackingConfiguration *)_sessionConfiguration).detectionImages =
-          _arKitImageDetectionSet;
+      if ([_sessionConfiguration respondsToSelector:@selector(setDetectionImages:)]) {
+        ((ARWorldTrackingConfiguration *)_sessionConfiguration).detectionImages =
+            _arKitImageDetectionSet;
+      }
       rerunIfRunning();
     }
   } else {
@@ -1390,8 +1494,10 @@ void VROARSessioniOS::removeARImageTarget(
         // delete the ARReferenceImage from the set of images to detect
         [_arKitImageDetectionSet removeObject:refImage];
 
-        ((ARWorldTrackingConfiguration *)_sessionConfiguration)
-            .detectionImages = _arKitImageDetectionSet;
+        if ([_sessionConfiguration respondsToSelector:@selector(setDetectionImages:)]) {
+          ((ARWorldTrackingConfiguration *)_sessionConfiguration)
+              .detectionImages = _arKitImageDetectionSet;
+        }
         rerunIfRunning();
       }
     }
@@ -1427,9 +1533,12 @@ void VROARSessioniOS::addARObjectTarget(
       // the ARSession to start detecting the new target (not just modifying the
       // set).
       [_arKitObjectDetectionSet addObject:refObject];
-      ((ARWorldTrackingConfiguration *)_sessionConfiguration).detectionObjects =
-          _arKitObjectDetectionSet;
-      rerunIfRunning();
+      // Only world tracking detects objects; the set waits for it.
+      if ([_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
+        ((ARWorldTrackingConfiguration *)_sessionConfiguration).detectionObjects =
+            _arKitObjectDetectionSet;
+        rerunIfRunning();
+      }
     }
   }
 #endif
@@ -1464,9 +1573,11 @@ void VROARSessioniOS::removeARObjectTarget(
         // delete the ARReferenceImage from the set of images to detect
         [_arKitObjectDetectionSet removeObject:refObject];
 
-        ((ARWorldTrackingConfiguration *)_sessionConfiguration)
-            .detectionObjects = _arKitObjectDetectionSet;
-        rerunIfRunning();
+        if ([_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
+          ((ARWorldTrackingConfiguration *)_sessionConfiguration)
+              .detectionObjects = _arKitObjectDetectionSet;
+          rerunIfRunning();
+        }
       }
     }
   }

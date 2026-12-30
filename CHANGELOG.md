@@ -12,6 +12,9 @@
 - **The camera image can be read with its pose (`VROARScene::captureCameraFrame`, `ARScene.captureCameraFrame`, viro#21, viro#471).** The latest AR frame in RGBA, without the scene, at the size asked for, with its intrinsics, its pose and its time. The conversion runs off the render thread. iOS and Android.
 - **The AR camera can zoom in (`VROARSession::setCameraZoom`, `ARScene.setCameraZoom`, viro#219).** From 1 to 10 times, around the center of the screen. It enlarges the camera image and the scene together, and taps, hit tests, occlusion and projections follow it. The image is cropped, so tracking does not change. iOS and Android.
 
+- **iOS: a person's body can be tracked (`VROARSessioniOS::setBodyTrackingEnabled`, `getBodies`, viro#220).** ARKit's body tracking, with 17 joints in world space at the person's estimated height. It needs an A12 chip or later. While it is on there is no LiDAR depth, scene mesh or object detection.
+- **iOS: the frame rate can be set (`setPreferredFrameRate:` in `VROViewAR` and `VROViewScene`, viro#489).** iOS draws at 60 frames a second on a 120 Hz screen unless the app asks for more. The default does not change. The AR camera gives 60 images a second at most.
+
 ### Changed
 
 - **The world mesh's physics body stays in the world until its replacement is built (`VROARWorldMesh`).** It used to be removed as soon as a new mesh arrived, so nothing was there to collide with while the next one was built.
@@ -28,6 +31,7 @@
 
 ### Fixed
 
+- **iOS: planes, image targets and object targets survive a change of AR configuration (`VROARSessioniOS`).** Turning the front camera on or off, or changing the world alignment, forgot them. Adding an object target while the front camera was on crashed.
 - **The world mesh wireframe no longer slows the camera feed (`VROPencil`, `VROPolyline`, `VROARWorldMesh`).** With `debugDrawEnabled`, the line geometry of up to 6,000 edges was built and uploaded again on every frame, and each new mesh was simplified on the render thread. On a Pixel 6 Pro a room-sized mesh ran at about 5 frames a second. The wireframe is now built on a background thread and stays on the GPU until the mesh changes, and the same mesh runs at the camera's 30. A new mesh's lines show a few frames after the mesh itself. `VROPencil::draw` takes a set of lines (`VROPolylineSegments`) for this; single lines work as before.
 - **Fusing depth into the world mesh takes less time (`VROTSDFVolume`).** Every update put the whole surface together again from hash lookups: on a Pixel 6 Pro, 88 ms for a room of 120,000 vertices, now 26 ms, so the mesh of a large room updates about 8 times a second instead of 6. The mesh that comes out is identical.
 - **The world mesh's physics shape builds faster (`VROPhysicsShape`, `VROARWorldMesh`).** Bullet removed duplicate vertices by comparing each one with every earlier one, which collisions do not need. Simplifying the mesh for physics moves from the render thread to the background build.
