@@ -268,6 +268,7 @@ public:
                          std::function<void()> onSuccess,
                          std::function<void(std::string error)> onFailure) override;
     bool setTorchEnabled(bool enabled, std::string *outError) override;
+    bool supportsCameraZoom() const override { return true; }
     using VROARSession::stopRecording;
     void stopRecording(std::function<void(const VROARRecordingResult &result)> onStopped) override;
     VROARRecordingStatus getRecordingStatus() const override;

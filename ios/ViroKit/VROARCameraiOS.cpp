@@ -109,6 +109,7 @@ VROMatrix4f VROARCameraiOS::getProjection(VROViewport viewport, float near, floa
                                                                              viewportSize:CGSizeMake(viewport.getWidth() / viewport.getContentScaleFactor(), viewport.getHeight() / viewport.getContentScaleFactor())
                                                                                     zNear:near
                                                                                      zFar:far]);
+    applyZoom(projection);
         
     float fovX = toDegrees(atan(1.0f / projection[0]) * 2.0);
     float fovY = toDegrees(atan(1.0f / projection[5]) * 2.0);

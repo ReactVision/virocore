@@ -317,6 +317,7 @@ public:
     void stopRecording(std::function<void(const VROARRecordingResult &result)> onStopped) override;
     VROARRecordingStatus getRecordingStatus() const override;
     bool setTorchEnabled(bool enabled, std::string *outError) override;
+    bool supportsCameraZoom() const override { return true; }
 
     /*
      Whether the recording started last writes depth: it asked for it and the

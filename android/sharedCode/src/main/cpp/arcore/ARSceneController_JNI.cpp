@@ -865,6 +865,26 @@ VRO_METHOD(void, nativeSetTorchEnabled)(VRO_ARGS
     });
 }
 
+VRO_METHOD(void, nativeSetCameraZoom)(VRO_ARGS
+                                      VRO_REF(VROARSceneController) arSceneControllerPtr,
+                                      jstring key_j, VRO_FLOAT zoom) {
+    std::string keyStr = VRO_STRING_STL(key_j);
+    std::weak_ptr<VROARScene> arScene_w = std::dynamic_pointer_cast<VROARScene>(
+        VRO_REF_GET(VROARSceneController, arSceneControllerPtr)->getScene());
+    VRO_WEAK weakObj = VRO_NEW_WEAK_GLOBAL_REF(obj);
+    VROPlatformDispatchAsyncRenderer([arScene_w, weakObj, keyStr, zoom] {
+        std::shared_ptr<VROARScene> arScene = arScene_w.lock();
+        std::shared_ptr<VROARSession> session = arScene ? arScene->getARSession() : nullptr;
+        if (session && session->supportsCameraZoom()) {
+            session->setCameraZoom(zoom);
+            rvFireScanJson(weakObj, keyStr, "{\"success\":true,\"zoom\":" + std::to_string(session->getCameraZoom()) + "}");
+        } else {
+            rvFireScanJson(weakObj, keyStr, session ? std::string("{\"success\":false,\"error\":\"This AR session has no camera image to enlarge\"}")
+                                                    : std::string("{\"success\":false,\"error\":\"No active AR session\"}"));
+        }
+    });
+}
+
 VRO_METHOD(void, nativeRvStartScan)(VRO_ARGS
                                     VRO_REF(VROARSceneController) arSceneControllerPtr) {
     std::weak_ptr<VROARScene> arScene_w = std::dynamic_pointer_cast<VROARScene>(

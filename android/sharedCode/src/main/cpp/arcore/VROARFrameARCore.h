@@ -59,6 +59,13 @@ public:
     bool hasDisplayGeometryChanged();
     void getBackgroundTexcoords(VROVector3f *BL, VROVector3f *BR, VROVector3f *TL, VROVector3f *TR);
 
+    /*
+     Brings the camera image's coordinates at the corners of the screen nearer their
+     center, for the image to be drawn that much larger.
+     */
+    static void zoomTexcoords(float zoom, VROVector3f *BL, VROVector3f *BR, VROVector3f *TL, VROVector3f *TR);
+    float getZoom() const { return _zoom; }
+
     arcore::Frame *getFrameInternal() {
         return _frame;
     }
@@ -114,6 +121,7 @@ private:
     std::weak_ptr<VROARSessionARCore> _session;
     std::shared_ptr<VROARCamera> _camera;
     VROViewport _viewport;
+    float _zoom; // The session's when the frame was made
     std::vector<std::shared_ptr<VROARAnchor>> _anchors; // Unused in ARCore
     std::shared_ptr<VROARPointCloud> _pointCloud;
 

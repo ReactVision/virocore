@@ -46,10 +46,12 @@ VROARFrameARCore::VROARFrameARCore(arcore::Frame *frame,
                                    VROViewport viewport,
                                    std::shared_ptr<VROARSessionARCore> session) :
     _session(session),
-    _viewport(viewport) {
+    _viewport(viewport),
+    _zoom(session ? session->getCameraZoom() : 1) {
 
     _frame = frame;
     _camera = std::make_shared<VROARCameraARCore>(frame, session);
+    _camera->setZoom(_zoom);
 }
 
 VROARFrameARCore::~VROARFrameARCore() {
@@ -77,7 +79,9 @@ std::vector<std::shared_ptr<VROARHitTestResult>> VROARFrameARCore::hitTest(int x
     arcore::Session *session_arc = session->getSessionInternal();
 
     arcore::HitResultList *hitResultList = session_arc->createHitResultList();
-    _frame->hitTest(x, y, hitResultList);
+    // ARCore knows nothing of the zoom: the point of its screen that shows here
+    float centerX = _viewport.getWidth() / 2.f, centerY = _viewport.getHeight() / 2.f;
+    _frame->hitTest(centerX + (x - centerX) / _zoom, centerY + (y - centerY) / _zoom, hitResultList);
 
     int listSize = hitResultList->size();
     std::vector<std::shared_ptr<VROARHitTestResult>> toReturn;
@@ -231,9 +235,12 @@ VROMatrix4f VROARFrameARCore::getViewportToCameraImageTransform() const {
     float tc[8] = {};
     _frame->getBackgroundTexcoords(tc);
 
-    float blX = tc[0], blY = tc[1];
-    float tlX = tc[2], tlY = tc[3];
-    float brX = tc[4], brY = tc[5];
+    VROVector3f BL(tc[0], tc[1]), TL(tc[2], tc[3]), BR(tc[4], tc[5]), TR(tc[6], tc[7]);
+    zoomTexcoords(_zoom, &BL, &BR, &TL, &TR);
+
+    float blX = BL.x, blY = BL.y;
+    float tlX = TL.x, tlY = TL.y;
+    float brX = BR.x, brY = BR.y;
 
     // Build affine transform M : viewport-UV [0,1]^2  ->  camera-image UV
     //   M * (0,0,0,1)^T = (blX, blY, 0, 1)  (translation)
@@ -280,6 +287,16 @@ bool VROARFrameARCore::hasDisplayGeometryChanged() {
         return false;
     }
     return _frame->hasDisplayGeometryChanged();
+}
+
+void VROARFrameARCore::zoomTexcoords(float zoom, VROVector3f *BL, VROVector3f *BR, VROVector3f *TL, VROVector3f *TR) {
+    if (zoom == 1) {
+        return;
+    }
+    VROVector3f center = (*BL + *BR + *TL + *TR) * 0.25f;
+    for (VROVector3f *corner : { BL, BR, TL, TR }) {
+        *corner = center + (*corner - center) * (1 / zoom);
+    }
 }
 
 void VROARFrameARCore::getBackgroundTexcoords(VROVector3f *BL, VROVector3f *BR, VROVector3f *TL, VROVector3f *TR) {

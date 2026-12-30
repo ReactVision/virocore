@@ -2080,6 +2080,20 @@ public class ARScene extends Scene {
         nativeSetTorchEnabled(mNativeRef, key, enabled);
     }
 
+    /**
+     * Enlarge the camera image and the scene over it around the center of the screen, 1 (not at all) to 10.
+     * Answers {"success": true, "zoom": the one set}, or false with an "error".
+     */
+    public void setCameraZoom(float zoom, RvScanJsonCallback callback) {
+        if (mNativeRef == 0) {
+            if (callback != null) callback.onResult("{\"success\":false,\"error\":\"AR scene not available\"}");
+            return;
+        }
+        String key = java.util.UUID.randomUUID().toString();
+        mRvScanJsonCallbacks.put(key, callback);
+        nativeSetCameraZoom(mNativeRef, key, zoom);
+    }
+
     /** The numbers behind the last scan-based host, as JSON. */
     public void rvGetScanDiagnostics(RvScanJsonCallback callback) {
         if (mNativeRef == 0) {
@@ -2949,6 +2963,7 @@ public class ARScene extends Scene {
     private native void nativeRvGetWorldMeshStats(long sceneControllerRef, String key);
     private native void nativeGetCameraIntrinsics(long sceneControllerRef, String key);
     private native void nativeSetTorchEnabled(long sceneControllerRef, String key, boolean enabled);
+    private native void nativeSetCameraZoom(long sceneControllerRef, String key, float zoom);
     private native void nativeRvGetScanStatus(long sceneControllerRef, String key);
     private native void nativeRvGetScanDiagnostics(long sceneControllerRef, String key);
     private native void nativeRvFinishScan(long sceneControllerRef, String key, int ttlDays);

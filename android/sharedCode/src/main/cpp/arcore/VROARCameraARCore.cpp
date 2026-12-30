@@ -177,6 +177,7 @@ VROMatrix4f VROARCameraARCore::getProjection(VROViewport viewport, float near, f
     float projectionMtx[16];
     _frame->getProjectionMatrix(near, far, projectionMtx);
     VROMatrix4f projection(projectionMtx);
+    applyZoom(projection);
 
     float fovX = toDegrees(atan(1.0f / projection[0]) * 2.0);
     float fovY = toDegrees(atan(1.0f / projection[5]) * 2.0);
