@@ -71,6 +71,8 @@ public:
 
     std::shared_ptr<VROARPointCloud> getPointCloud();
     bool getCameraImageY(const uint8_t** data, int* width, int* height) override;
+    bool copyCameraImage(VROCameraImageYUV *outImage) override;
+    int getCameraImageRotation() const override;
 
     // Depth data support (iOS 14.0+ with LiDAR)
     std::shared_ptr<VROTexture> getDepthTexture() override;

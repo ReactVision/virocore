@@ -25,6 +25,7 @@
 //  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include "VROARScene.h"
+#include "VROCameraImage.h"
 #include "VROARAnchor.h"
 #include "VROPortal.h"
 #include "VROARSession.h"
@@ -162,6 +163,7 @@ void VROARScene::updateParticles(const VRORenderContext &context) {
     updateVPSPlacement();
     serviceVPSQueryFrameRequests();
     serviceCameraIntrinsicsRequests();
+    serviceCameraFrameRequests();
     VROScene::updateParticles(context);
 }
 
@@ -748,4 +750,72 @@ void VROARScene::serviceCameraIntrinsicsRequests() {
         });
     }
     _cameraIntrinsicsRequests.swap(pending);
+}
+
+#pragma mark - Camera frames
+
+void VROARScene::captureCameraFrame(int maxSide, CameraFrameCallback callback) {
+    std::weak_ptr<VROARScene> weakSelf = std::dynamic_pointer_cast<VROARScene>(shared_from_this());
+    VROPlatformDispatchAsyncRenderer([weakSelf, maxSide, callback]() {
+        auto self = weakSelf.lock();
+        if (!self) {
+            callback(nullptr);
+            return;
+        }
+        // About a second at 60 fps for a frame to show up.
+        self->_cameraFrameRequests.push_back({ std::max(maxSide, 16), 60, callback });
+    });
+}
+
+void VROARScene::serviceCameraFrameRequests() {
+    if (_cameraFrameRequests.empty()) {
+        return;
+    }
+    auto image = std::make_shared<VROCameraImageYUV>();
+    VROCameraFrame info;
+    bool have = false;
+    std::shared_ptr<VROARSession> session = _arSession.lock();
+    if (session) {
+        std::unique_ptr<VROARFrame> &frame = session->getLastFrame();
+        if (frame) {
+            const std::shared_ptr<VROARCamera> &cam = frame->getCamera();
+            have = cam && cam->getImageIntrinsics(&info.fx, &info.fy, &info.cx, &info.cy) &&
+                   info.fx > 1.f && info.fy > 1.f && frame->copyCameraImage(image.get());
+            if (have) {
+                info.worldFromCamera = cam->getImageTransform();
+                info.timestamp = frame->getTimestamp();
+                info.displayRotation = frame->getCameraImageRotation();
+            }
+        }
+    }
+
+    std::vector<CameraFrameRequest> pending;
+    for (auto &request : _cameraFrameRequests) {
+        if (!have && --request.framesLeft > 0) {
+            pending.push_back(request);
+            continue;
+        }
+        CameraFrameCallback callback = request.callback;
+        int maxSide = request.maxSide;
+        VROPlatformDispatchAsyncBackground([have, image, info, maxSide, callback]() {
+            if (!have) {
+                callback(nullptr);
+                return;
+            }
+            int w = image->width, h = image->height;
+            float scale = std::min(1.f, (float) maxSide / (float) std::max(w, h));
+            auto out = std::make_shared<VROCameraFrame>(info);
+            out->width = std::max(1, (int) std::lround(w * scale));
+            out->height = std::max(1, (int) std::lround(h * scale));
+            float sx = (float) out->width / (float) w, sy = (float) out->height / (float) h;
+            // Pixel centres: (c + 0.5) * s - 0.5.
+            out->fx *= sx;
+            out->fy *= sy;
+            out->cx = (out->cx + 0.5f) * sx - 0.5f;
+            out->cy = (out->cy + 0.5f) * sy - 0.5f;
+            out->rgba = image->toRGBA(out->width, out->height);
+            callback(out);
+        });
+    }
+    _cameraFrameRequests.swap(pending);
 }

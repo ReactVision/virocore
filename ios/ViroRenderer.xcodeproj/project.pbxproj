@@ -1182,6 +1182,7 @@
 		A1B2C3D40000000000TSDF02 /* VROTSDFVolume.h in Headers */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000TSDF04 /* VROTSDFVolume.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		D5760814549042204554AD9B /* VROMeshSimplifier.h in Headers */ = {isa = PBXBuildFile; fileRef = 883403DC999229057AFAB291 /* VROMeshSimplifier.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		E1B267D62EE5228E00F0718C /* VROARDepthMesh.h in Headers */ = {isa = PBXBuildFile; fileRef = E1B267CF2EE5228E00F0718C /* VROARDepthMesh.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		E1C4A1E62F03000000F0718C /* VROCameraImage.h in Headers */ = {isa = PBXBuildFile; fileRef = E1C4A1E52F03000000F0718C /* VROCameraImage.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		E1B267DA2EE5263A00F0718C /* VROARDepthMesh.mm in Sources */ = {isa = PBXBuildFile; fileRef = E1B267D72EE5263A00F0718C /* VROARDepthMesh.mm */; };
 		E1BD617D2FBBE52A008FDF74 /* VRODynamicGeometry.h in Headers */ = {isa = PBXBuildFile; fileRef = E1BD617B2FBBE52A008FDF74 /* VRODynamicGeometry.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		E1BD617E2FBBE52A008FDF74 /* VRODynamicGeometry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E1BD617C2FBBE52A008FDF74 /* VRODynamicGeometry.cpp */; };
@@ -2477,6 +2478,7 @@
 		E19926012EE3B7F700328B9D /* VROGeospatialAnchor.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROGeospatialAnchor.h; sourceTree = "<group>"; };
 		E1AAAA0000000001BBBBBBBB /* libreactvisioncca.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libreactvisioncca.a; path = Libraries/reactvisioncca/libreactvisioncca.a; sourceTree = "<group>"; };
 		E1B267CF2EE5228E00F0718C /* VROARDepthMesh.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROARDepthMesh.h; sourceTree = "<group>"; };
+		E1C4A1E52F03000000F0718C /* VROCameraImage.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROCameraImage.h; sourceTree = "<group>"; };
 		E1B267D12EE5228E00F0718C /* VROARWorldMesh.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROARWorldMesh.h; sourceTree = "<group>"; };
 		A1B2C3D40000000000TSDF04 /* VROTSDFVolume.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROTSDFVolume.h; sourceTree = "<group>"; };
 		883403DC999229057AFAB291 /* VROMeshSimplifier.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROMeshSimplifier.h; sourceTree = "<group>"; };
@@ -3959,6 +3961,7 @@
 			isa = PBXGroup;
 			children = (
 				E1B267CF2EE5228E00F0718C /* VROARDepthMesh.h */,
+				E1C4A1E52F03000000F0718C /* VROCameraImage.h */,
 				E1B267D12EE5228E00F0718C /* VROARWorldMesh.h */,
 				A1B2C3D40000000000TSDF04 /* VROTSDFVolume.h */,
 				883403DC999229057AFAB291 /* VROMeshSimplifier.h */,
@@ -4155,6 +4158,7 @@
 				E11308292EF0F574008AB6A1 /* VROModelDownloader.h in Headers */,
 				E113082D2EF0F57D008AB6A1 /* VROMonocularDepthEstimator.h in Headers */,
 				E1B267D62EE5228E00F0718C /* VROARDepthMesh.h in Headers */,
+				E1C4A1E62F03000000F0718C /* VROCameraImage.h in Headers */,
 				E1B267D52EE5228E00F0718C /* VROARWorldMesh.h in Headers */,
 				A1B2C3D40000000000TSDF02 /* VROTSDFVolume.h in Headers */,
 				D5760814549042204554AD9B /* VROMeshSimplifier.h in Headers */,

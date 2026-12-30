@@ -65,6 +65,7 @@ public:
 
     std::shared_ptr<VROARPointCloud> getPointCloud();
     bool getCameraImageY(const uint8_t** data, int* width, int* height) override;
+    bool copyCameraImage(VROCameraImageYUV *outImage) override;
 
     /*
      * Depth texture methods for AR occlusion support.
