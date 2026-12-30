@@ -27,6 +27,7 @@
 #include <array>
 #include <cstdlib>
 #include <sstream>
+#include "VROCameraImage.h"
 #include "ARSceneController_JNI.h"
 #include "ARDeclarativePlane_JNI.h"
 #include "ARDeclarativeNode_JNI.h"
@@ -2654,6 +2655,58 @@ VRO_METHOD(void, nativeRemoveVPSAnchorNode)(VRO_ARGS
     if (scene) {
         scene->removeVPSAnchorNode(VRO_REF_GET(VROVPSAnchorNode, node_j));
     }
+}
+
+VRO_METHOD(void, nativeCaptureCameraFrame)(VRO_ARGS
+                                           VRO_REF(VROARSceneController) sceneController_j,
+                                           jstring key_j, jint maxSide) {
+    std::string keyStr = VRO_STRING_STL(key_j);
+    VRO_WEAK weakObj = VRO_NEW_WEAK_GLOBAL_REF(obj);
+    auto fire = [weakObj, keyStr](std::shared_ptr<VROCameraFrame> frame) {
+        VROPlatformDispatchAsyncApplication([weakObj, keyStr, frame] {
+            VRO_ENV env = VROPlatformGetJNIEnv();
+            VRO_OBJECT localObj = VRO_NEW_LOCAL_REF(weakObj);
+            if (VRO_IS_OBJECT_NULL(localObj)) {
+                VRO_DELETE_WEAK_GLOBAL_REF(weakObj);
+                return;
+            }
+            jbyteArray jPixels = nullptr;
+            jfloatArray jIntrinsics = nullptr, jPose = nullptr;
+            if (frame) {
+                jPixels = env->NewByteArray((jsize) frame->rgba.size());
+                if (jPixels) {
+                    env->SetByteArrayRegion(jPixels, 0, (jsize) frame->rgba.size(),
+                                            reinterpret_cast<const jbyte *>(frame->rgba.data()));
+                } else {
+                    env->ExceptionClear(); // Out of memory: reported as no frame
+                }
+                const float intrinsics[4] = { frame->fx, frame->fy, frame->cx, frame->cy };
+                jIntrinsics = env->NewFloatArray(4);
+                env->SetFloatArrayRegion(jIntrinsics, 0, 4, intrinsics);
+                // column-major, VROMatrix4f::getArray() order
+                jPose = env->NewFloatArray(16);
+                env->SetFloatArrayRegion(jPose, 0, 16, frame->worldFromCamera.getArray());
+            }
+            VRO_STRING jKey = VRO_NEW_STRING(keyStr.c_str());
+            VROPlatformCallHostFunction(localObj, "onCameraFrame", "(Ljava/lang/String;[BII[F[FD)V",
+                                        jKey, jPixels, (jint) (frame ? frame->width : 0),
+                                        (jint) (frame ? frame->height : 0), jIntrinsics, jPose,
+                                        (jdouble) (frame ? frame->timestamp / 1e9 : 0)); // ARCore's are nanoseconds
+            VRO_DELETE_LOCAL_REF(jKey);
+            if (jPixels) VRO_DELETE_LOCAL_REF(jPixels);
+            if (jIntrinsics) VRO_DELETE_LOCAL_REF(jIntrinsics);
+            if (jPose) VRO_DELETE_LOCAL_REF(jPose);
+            VRO_DELETE_LOCAL_REF(localObj);
+            VRO_DELETE_WEAK_GLOBAL_REF(weakObj);
+        });
+    };
+    std::shared_ptr<VROARScene> scene = std::dynamic_pointer_cast<VROARScene>(
+            VRO_REF_GET(VROARSceneController, sceneController_j)->getScene());
+    if (!scene) {
+        fire(nullptr);
+        return;
+    }
+    scene->captureCameraFrame((int) maxSide, fire);
 }
 
 VRO_METHOD(void, nativeCaptureVPSQueryFrame)(VRO_ARGS

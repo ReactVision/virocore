@@ -2313,6 +2313,45 @@ public class ARScene extends Scene {
     }
 
     /**
+     * Receives one AR camera image; see {@link #captureCameraFrame}.
+     */
+    public interface CameraFrameCallback {
+        /**
+         * @param rgba  width x height pixels in the sensor's orientation, or null when no frame arrived in time.
+         * @param intrinsics fx, fy, cx, cy in pixels of this image.
+         * @param worldFromCamera the camera's sensor pose, 16 floats column-major (GL camera axes).
+         * @param timestamp when the camera took it, in seconds of the AR session's clock.
+         */
+        void onFrame(byte[] rgba, int width, int height, float[] intrinsics, float[] worldFromCamera,
+                     double timestamp);
+    }
+
+    private Map<String, CameraFrameCallback> mCameraFrameCallbacks = new HashMap<>();
+
+    /**
+     * The latest AR camera image, without the scene, scaled so its longest side is at most maxSide. The
+     * callback runs on the application thread.
+     */
+    public void captureCameraFrame(int maxSide, CameraFrameCallback callback) {
+        if (mNativeRef == 0) {
+            callback.onFrame(null, 0, 0, null, null, 0);
+            return;
+        }
+        String key = java.util.UUID.randomUUID().toString();
+        mCameraFrameCallbacks.put(key, callback);
+        nativeCaptureCameraFrame(mNativeRef, key, maxSide);
+    }
+
+    // Called by native
+    void onCameraFrame(String key, byte[] rgba, int width, int height, float[] intrinsics,
+                       float[] worldFromCamera, double timestamp) {
+        CameraFrameCallback callback = mCameraFrameCallbacks.remove(key);
+        if (callback != null) {
+            callback.onFrame(rgba, width, height, intrinsics, worldFromCamera, timestamp);
+        }
+    }
+
+    /**
      * The latest continuous VPS localisation result, as JSON — a pollable
      * stand-in for an onLocalized event. See
      * {@code VROARSession::rvGetVPSLocalizationJson} for the keys.
@@ -2924,6 +2963,7 @@ public class ARScene extends Scene {
     private native void nativeClearVPSMapMesh(long sceneControllerRef);
     private native void nativeAddVPSAnchorNode(long sceneControllerRef, long nodeRef);
     private native void nativeRemoveVPSAnchorNode(long sceneControllerRef, long nodeRef);
+    private native void nativeCaptureCameraFrame(long sceneControllerRef, String key, int maxSide);
     private native void nativeCaptureVPSQueryFrame(long sceneControllerRef, String key, int maxSide);
     private native void nativeRvGetVPSLocalization(long sceneControllerRef, String key);
     private native void nativeRvCreateSharedFrame(long sceneControllerRef, String key, String groupId);

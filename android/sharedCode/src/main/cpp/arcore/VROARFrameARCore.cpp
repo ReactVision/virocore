@@ -24,6 +24,7 @@
 //  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 //  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+#include "VROCameraImage.h"
 #include "VROARFrameARCore.h"
 #include "VROARSessionARCore.h"
 #include "VROARCameraARCore.h"
@@ -369,6 +370,32 @@ bool VROARFrameARCore::getCameraImageY(const uint8_t** data, int* width, int* he
     if (_lumaData.empty()) return false;
     *data = _lumaData.data(); *width = _lumaW; *height = _lumaH;
     return true;
+}
+
+bool VROARFrameARCore::copyCameraImage(VROCameraImageYUV *out) {
+    arcore::Image *img = nullptr;
+    if (_frame->acquireCameraImage(&img) != arcore::ImageRetrievalStatus::Success || !img) {
+        return false;
+    }
+    // YUV_420_888: the chroma planes are half the size, and usually share one interleaved buffer.
+    const uint8_t *planes[3] = { nullptr, nullptr, nullptr };
+    int length = 0;
+    for (int i = 0; i < 3; ++i) {
+        img->getPlaneData(i, &planes[i], &length);
+    }
+    int w = img->getWidth(), h = img->getHeight();
+    bool ok = planes[0] && planes[1] && planes[2] && w > 1 && h > 1;
+    if (ok) {
+        out->width = w;
+        out->height = h;
+        out->chromaWidth = w / 2;
+        out->chromaHeight = h / 2;
+        VROCameraImageYUV::copyPlane(planes[0], w, h, img->getPlaneRowStride(0), img->getPlanePixelStride(0), out->y);
+        VROCameraImageYUV::copyPlane(planes[1], w / 2, h / 2, img->getPlaneRowStride(1), img->getPlanePixelStride(1), out->u);
+        VROCameraImageYUV::copyPlane(planes[2], w / 2, h / 2, img->getPlaneRowStride(2), img->getPlanePixelStride(2), out->v);
+    }
+    delete img;
+    return ok;
 }
 
 std::shared_ptr<VROARPointCloud> VROARFrameARCore::getPointCloud() {

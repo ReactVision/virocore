@@ -24,6 +24,7 @@
 //  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 //  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+#include "VROCameraImage.h"
 #include "Availability.h"
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 110000
 #include "VROARFrameiOS.h"
@@ -378,6 +379,36 @@ bool VROARFrameiOS::getCameraImageY(const uint8_t** data, int* width, int* heigh
     if (_lumaData.empty()) return false;
     *data = _lumaData.data(); *width = _lumaW; *height = _lumaH;
     return true;
+}
+
+bool VROARFrameiOS::copyCameraImage(VROCameraImageYUV *out) {
+    CVPixelBufferRef buf = _frame.capturedImage;
+    if (!buf || CVPixelBufferGetPlaneCount(buf) < 2) return false;
+    CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *y = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buf, 0);
+    const uint8_t *uv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buf, 1);
+    if (y && uv) {
+        out->width = (int)CVPixelBufferGetWidthOfPlane(buf, 0);
+        out->height = (int)CVPixelBufferGetHeightOfPlane(buf, 0);
+        out->chromaWidth = (int)CVPixelBufferGetWidthOfPlane(buf, 1);
+        out->chromaHeight = (int)CVPixelBufferGetHeightOfPlane(buf, 1);
+        int uvStride = (int)CVPixelBufferGetBytesPerRowOfPlane(buf, 1);
+        VROCameraImageYUV::copyPlane(y, out->width, out->height, (int)CVPixelBufferGetBytesPerRowOfPlane(buf, 0), 1, out->y);
+        VROCameraImageYUV::copyPlane(uv, out->chromaWidth, out->chromaHeight, uvStride, 2, out->u);
+        VROCameraImageYUV::copyPlane(uv + 1, out->chromaWidth, out->chromaHeight, uvStride, 2, out->v);
+    }
+    CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+    return !out->y.empty() && !out->u.empty();
+}
+
+int VROARFrameiOS::getCameraImageRotation() const {
+    // Where the top of the screen is in the image; both have y pointing down.
+    VROMatrix4f m = getViewportToCameraImageTransform();
+    float x = -m[4], y = -m[5];
+    if (fabsf(x) > fabsf(y)) {
+        return x < 0 ? 90 : 270;
+    }
+    return y <= 0 ? 0 : 180;
 }
 
 bool VROARFrameiOS::hasDepthData() const {
