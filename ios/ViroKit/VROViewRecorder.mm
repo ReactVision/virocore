@@ -260,7 +260,7 @@
             
             if (success) {
                 if (self->_saveToCameraRoll) {
-                    [self writeMediaToCameraRoll:videoURL isPhoto:NO gifPath:gifPath withCompletionHandler:completionHandler];
+                    [VROViewRecorder writeMediaToCameraRoll:videoURL isPhoto:NO gifPath:gifPath withCompletionHandler:completionHandler];
                 } else {
                     completionHandler(YES, videoURL, gifPath, kVROViewErrorNone);
                 }
@@ -333,18 +333,36 @@
     }
     
     NSURL *filePath = [self checkAndGetTempFileURL:[fileName stringByAppendingString:kVROViewImageSuffix]];
-    [UIImagePNGRepresentation(view.snapshot) writeToFile:[filePath path] atomically:YES];
-    
-    if (saveToCamera) {
-        [self writeMediaToCameraRoll:filePath isPhoto:YES gifPath:nil withCompletionHandler:completionHandler];
-    } else {
-        completionHandler(YES, filePath, nil, kVROViewErrorNone);
-    }
+    // The snapshot has to be drawn here, on the render thread. Compressing it takes far longer
+    // than a frame, so that part must not hold up the next one.
+    // The blocks must not capture self: the last release would run dealloc off the render thread.
+    UIImage *snapshot = view.snapshot;
+    dispatch_async([VROViewRecorder screenshotQueue], ^{
+        [UIImagePNGRepresentation(snapshot) writeToFile:[filePath path] atomically:YES];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (saveToCamera) {
+                [VROViewRecorder writeMediaToCameraRoll:filePath isPhoto:YES gifPath:nil withCompletionHandler:completionHandler];
+            } else {
+                completionHandler(YES, filePath, nil, kVROViewErrorNone);
+            }
+        });
+    });
+}
+
+// Serial, so two screenshots with the same file name are written in the order they were taken.
++ (dispatch_queue_t)screenshotQueue {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.viromedia.screenshot",
+                                      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    return queue;
 }
 
 #pragma mark - Media Writing
 
-- (void)writeMediaToCameraRoll:(NSURL *)filePath
++ (void)writeMediaToCameraRoll:(NSURL *)filePath
                        isPhoto:(BOOL)isPhoto
                        gifPath:(NSURL *)gifPath
          withCompletionHandler:(VROViewWriteMediaFinishBlock)completionHandler {
