@@ -51,6 +51,7 @@ static constexpr const char *const kOptionalExtensions[] = {
     XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME,     // M3: aim pose + pinch strength from runtime
     XR_EXT_PLANE_DETECTION_EXTENSION_NAME,      // M5: real-time plane detection (cross-vendor)
     XR_FB_SCENE_EXTENSION_NAME,                 // M5: Meta room model (Space Setup) — bbox/boundary/labels
+    XR_ANDROID_TRACKABLES_EXTENSION_NAME,       // Android XR: planes the runtime tracks continuously
     XR_FB_SPATIAL_ENTITY_EXTENSION_NAME,        // M5: spatial entity components
     XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME,  // M5: query stored room entities
     XR_FB_SCENE_CAPTURE_EXTENSION_NAME,         // requestSpaceSetup(): ask Horizon OS to run Space Setup
@@ -364,6 +365,8 @@ bool VROSceneRendererOpenXR::initOpenXR() {
                     _timespecConversionAvailable = true;
                 if (strcmp(optExt, XR_FB_SCENE_EXTENSION_NAME) == 0)
                     _fbSceneAvailable = true;
+                if (strcmp(optExt, XR_ANDROID_TRACKABLES_EXTENSION_NAME) == 0)
+                    _androidTrackablesAvailable = true;
                 if (strcmp(optExt, XR_FB_SPATIAL_ENTITY_EXTENSION_NAME) == 0)
                     _fbSpatialEntityAvailable = true;
                 if (strcmp(optExt, XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME) == 0)
@@ -567,6 +570,9 @@ bool VROSceneRendererOpenXR::createSession() {
 
     // Try to enable passthrough (optional — graceful degradation if unavailable)
     initPassthrough();
+    if (_passthroughLayer == XR_NULL_HANDLE) {
+        queryPassthroughBlendMode();
+    }
     initBoundaryVisibility();
 
     // Create the Quest MR (AR) session if a plane source is available. Two
@@ -574,19 +580,23 @@ bool VROSceneRendererOpenXR::createSession() {
     // the same world frame as rendered content:
     //   • XR_EXT_plane_detection — cross-vendor real-time (absent on Meta runtime)
     //   • XR_FB_scene + spatial_entity(_query) — Meta room model (Space Setup)
+    //   • XR_ANDROID_trackables — Android XR planes, tracked continuously
     bool fbSceneUsable = _fbSceneAvailable && _fbSpatialEntityAvailable &&
                          _fbSpatialQueryAvailable;
-    if (_planeDetectionAvailable || fbSceneUsable) {
+    if (_planeDetectionAvailable || fbSceneUsable || _androidTrackablesAvailable) {
         _arSession = std::make_shared<VROARSessionOpenXR>();
         bool ext = _planeDetectionAvailable &&
                    _arSession->initPlaneDetection(_instance, _session, _stageSpace);
         bool fb  = fbSceneUsable &&
                    _arSession->initSceneDetection(_instance, _session, _stageSpace);
-        if (!ext && !fb) {
-            ALOGW("No usable plane source initialised — AR-on-Quest planes disabled");
+        bool android = _androidTrackablesAvailable &&
+                       _arSession->initTrackablePlanes(_instance, _session, _stageSpace);
+        if (!ext && !fb && !android) {
+            ALOGW("No usable plane source initialised — AR planes disabled");
             _arSession.reset();
         } else {
-            ALOGV("AR plane source: EXT=%d FB_scene=%d", (int)ext, (int)fb);
+            ALOGV("AR plane source: EXT=%d FB_scene=%d ANDROID_trackables=%d",
+                  (int)ext, (int)fb, (int)android);
         }
         // Space Setup on request. Only with the room model: the planes it makes
         // reach the scene through the XR_FB_scene query, and without that query
@@ -763,6 +773,32 @@ bool VROSceneRendererOpenXR::initPassthrough() {
     return true;
 }
 
+// A runtime without XR_FB_passthrough can still show the room: a headset that blends
+// the scene over its cameras offers ALPHA_BLEND (or ADDITIVE) as an environment blend
+// mode, and the frame is then submitted with it instead of with a passthrough layer.
+void VROSceneRendererOpenXR::queryPassthroughBlendMode() {
+    uint32_t count = 0;
+    if (XR_FAILED(xrEnumerateEnvironmentBlendModes(_instance, _systemId,
+                                                   XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                   0, &count, nullptr)) || count == 0) {
+        return;
+    }
+    std::vector<XrEnvironmentBlendMode> modes(count);
+    if (XR_FAILED(xrEnumerateEnvironmentBlendModes(_instance, _systemId,
+                                                   XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                   count, &count, modes.data()))) {
+        return;
+    }
+    for (XrEnvironmentBlendMode preferred : { XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND,
+                                              XR_ENVIRONMENT_BLEND_MODE_ADDITIVE }) {
+        if (std::find(modes.begin(), modes.begin() + count, preferred) != modes.begin() + count) {
+            _passthroughBlendMode = preferred;
+            ALOGV("Passthrough through environment blend mode %d", (int)preferred);
+            return;
+        }
+    }
+}
+
 void VROSceneRendererOpenXR::initBoundaryVisibility() {
     if (!_boundaryVisibilityAvailable) return;
     XrResult r = xrGetInstanceProcAddr(_instance, "xrRequestBoundaryVisibilityMETA",
@@ -803,6 +839,19 @@ void VROSceneRendererOpenXR::updateBoundaryVisibility(bool passthroughSubmitted)
 }
 
 void VROSceneRendererOpenXR::setPassthroughEnabled(bool enabled) {
+    const bool blendPassthrough = _passthroughLayer == XR_NULL_HANDLE &&
+                                  _passthroughBlendMode != XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    if (blendPassthrough) {
+        // No layer to start or pause: the blend mode chosen at xrEndFrame does it.
+        _passthroughEnabled = enabled;
+        if (_openxrDriver) {
+            auto display = _openxrDriver->getOpenXRDisplay();
+            if (display) display->setClearAlpha(enabled ? 0.0f : 1.0f);
+        }
+        ALOGV("setPassthroughEnabled: %s (blend mode %d)", enabled ? "true" : "false",
+              (int)_passthroughBlendMode);
+        return;
+    }
     if (_passthrough == XR_NULL_HANDLE || _passthroughLayer == XR_NULL_HANDLE) {
         ALOGW("setPassthroughEnabled(%s): XR_FB_passthrough not available on this device",
               enabled ? "true" : "false");
@@ -1750,7 +1799,10 @@ void VROSceneRendererOpenXR::renderFrame() {
     // projection layer, so the environment blend mode stays OPAQUE. The projection
     // layer's SOURCE_ALPHA bit + the display's transparent clear (alpha 0 in empty
     // regions) let the passthrough layer show through where there's no geometry.
-    endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    endInfo.environmentBlendMode =
+        (_passthroughEnabled && _passthroughLayer == XR_NULL_HANDLE)
+            ? _passthroughBlendMode
+            : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     endInfo.layerCount  = (uint32_t)layers.size();
     // OpenXR spec: layers must be NULL when layerCount==0
     endInfo.layers      = layers.empty() ? nullptr : layers.data();

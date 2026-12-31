@@ -183,9 +183,44 @@ bool VROInputControllerOpenXR::createActionSet(XrInstance instance, XrSession se
     suggestion.suggestedBindings      = bindings;
     suggestion.countSuggestedBindings = (uint32_t)(sizeof(bindings) / sizeof(bindings[0]));
 
+    // A runtime refuses a profile it does not know (XR_ERROR_PATH_UNSUPPORTED), and
+    // Android XR does not know Meta's Touch profile. That must not end the set-up:
+    // the generic profile below is suggested too, and only when neither is accepted
+    // is there nothing to bind.
     result = xrSuggestInteractionProfileBindings(instance, &suggestion);
-    if (!XR_SUCCEEDED(result)) {
-        ALOGE("xrSuggestInteractionProfileBindings failed: %d", result);
+    const bool touchAccepted = XR_SUCCEEDED(result);
+    if (!touchAccepted) {
+        ALOGW("Touch controller bindings not accepted: %d", result);
+    }
+
+    // Khronos simple controller: one select and one menu button plus grip and aim
+    // poses, supported by every runtime. A boolean binding on a float action reads
+    // as 0 or 1, so select drives the trigger and the grip pose is not needed.
+    XrPath simpleProfile;
+    xrStringToPath(instance, "/interaction_profiles/khr/simple_controller", &simpleProfile);
+    const XrActionSuggestedBinding simpleBindings[] = {
+        { _leftAimPoseAction,  makePath("/user/hand/left/input/aim/pose")    },
+        { _rightAimPoseAction, makePath("/user/hand/right/input/aim/pose")   },
+        { _leftTriggerAction,  makePath("/user/hand/left/input/select/click")  },
+        { _rightTriggerAction, makePath("/user/hand/right/input/select/click") },
+        { _menuAction,         makePath("/user/hand/left/input/menu/click")  },
+        { _leftVibrateAction,  makePath("/user/hand/left/output/haptic")     },
+        { _rightVibrateAction, makePath("/user/hand/right/output/haptic")    },
+    };
+    XrInteractionProfileSuggestedBinding simpleSuggestion = {
+        XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING
+    };
+    simpleSuggestion.interactionProfile     = simpleProfile;
+    simpleSuggestion.suggestedBindings      = simpleBindings;
+    simpleSuggestion.countSuggestedBindings =
+        (uint32_t)(sizeof(simpleBindings) / sizeof(simpleBindings[0]));
+    XrResult simpleResult = xrSuggestInteractionProfileBindings(instance, &simpleSuggestion);
+    if (XR_FAILED(simpleResult)) {
+        ALOGW("Simple controller bindings not accepted: %d", simpleResult);
+    }
+
+    if (!touchAccepted && XR_FAILED(simpleResult)) {
+        ALOGE("xrSuggestInteractionProfileBindings failed for every profile");
         return false;
     }
 
